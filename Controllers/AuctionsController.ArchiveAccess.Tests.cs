@@ -146,84 +146,26 @@ public class ArchiveSearchAccessTests : ArchiveAccessTests
 {
     private MemoryCache cache;
     private ArchiveResponse cached;
-    private HypixelContext context;
 
     [SetUp]
     public void Setup()
     {
         cache = new MemoryCache(new MemoryCacheOptions());
         cached = new ArchiveResponse();
-        context = new HypixelContext(new DbContextOptionsBuilder<HypixelContext>()
-            .UseInMemoryDatabase(nameof(ArchiveSearchAccessTests) + Guid.NewGuid()).Options);
     }
 
     [TearDown]
-    public void TearDown()
+    public void TearDown() => cache.Dispose();
+
+    /// <summary>Pages above 10 stay premium plus only, also when premium plus already loaded the page into the cache.</summary>
+    [Test]
+    public async Task Cached_deep_page_is_only_for_premium_plus()
     {
-        cache.Dispose();
-        context.Dispose();
-    }
+        var query = Query(1 * Day);
+        query["page"] = "11";
 
-    [TestCase("premium", 11)]
-    [TestCase("premium", 19_999)]
-    [TestCase("premium_plus", 20_000)]
-    public async Task Allowed_page_is_returned_from_the_cache(string tier, int page)
-        => await AssertAllowed(tier, Page(Query(1 * Day), page));
-
-    /// <summary>Also when premium plus already loaded the page into the cache.</summary>
-    [TestCase(true)]
-    [TestCase(false)]
-    public async Task First_page_after_the_premium_limit_is_rejected(bool isCached)
-    {
-        var query = Page(Query(1 * Day), 20_000);
-        if (isCached)
-            await AssertAllowed("premium_plus", query);
-
-        var error = Assert.ThrowsAsync<CoflnetException>(() => CreateController("premium").GetArchived(Tag, query, cache));
-
-        Assert.That(error.Slug, Is.EqualTo("max_page_exceeded"));
-        Assert.That(error.Message, Does.Contain("only allowed to query 20000 pages"));
-    }
-
-    /// <summary>
-    /// Pages 10 and 11 split 17 auctions that end in the same second, the highest id comes first.
-    /// Every check is a request to the payments service, so loading the page must not check again.
-    /// </summary>
-    [TestCase("premium", 11, "124,123,122,121,120")]
-    [TestCase("premium", 10, "136,135,134,133,132,131,130,129,128,127,126,125")]
-    [TestCase("premium", 19_999, "")]
-    [TestCase("premium_plus", 11, "124,123,122,121,120")]
-    [TestCase("premium_plus", 20_000, "")]
-    public async Task Allowed_page_is_loaded_if_it_is_not_cached(string tier, int page, string expected)
-    {
-        var now = DateTimeOffset.UtcNow;
-        await AddPagedAuctions(now);
-        var controller = CreateDatabaseController(tier, now);
-        var tierService = new SingleProductTierService(tier);
-        SetField(controller, "premiumTierService", tierService);
-
-        var result = await controller.GetArchived(Tag, Page(RealQuery(now), page), cache);
-
-        Assert.That(string.Join(",", result.Auctions.Select(a => a.Uuid)), Is.EqualTo(expected));
-        Assert.That(tierService.PremiumPlusChecks, Is.EqualTo(1));
-    }
-
-    [TestCase("recent")]
-    [TestCase("active")]
-    public async Task Other_searches_still_need_premium_plus_for_page_11(string search)
-    {
-        var now = DateTimeOffset.UtcNow;
-        await AddPagedAuctions(search == "active" ? now.AddDays(1) : now);
-        Task<List<ItemPrices.AuctionPreview>> Search(int page)
-        {
-            var controller = CreateDatabaseController("premium", now);
-            return search == "active" ? controller.GetActive(Tag, Page([], page)) : controller.GetRecent(Tag, Page([], page), null);
-        }
-
-        Assert.That(await Search(10), Has.Count.EqualTo(12));
-        var error = Assert.ThrowsAsync<CoflnetException>(() => Search(11));
-        Assert.That(error.Slug, Is.EqualTo("max_page_exceeded"));
-        Assert.That(error.Message, Does.Contain("only allowed to query 10 pages"));
+        await AssertAllowed("premium_plus", query);
+        AssertRejected("premium", query, "max_page_exceeded");
     }
 
     /// <summary>Every check is a request to the payments service.</summary>
@@ -247,12 +189,25 @@ public class ArchiveSearchAccessTests : ArchiveAccessTests
     public async Task Premium_search_only_returns_auctions_after_the_checked_date()
     {
         var now = DateTimeOffset.UtcNow;
+        var options = new DbContextOptionsBuilder<HypixelContext>().UseInMemoryDatabase(nameof(ArchiveSearchAccessTests) + Guid.NewGuid()).Options;
+        using var context = new HypixelContext(options);
         context.Auctions.Add(Auction(1, "recent", now.AddDays(-20)));
         context.Auctions.Add(Auction(2, "old", now.AddDays(-60)));
         await context.SaveChangesAsync();
-        var controller = CreateDatabaseController("premium", now);
+        var items = new ItemDetails(null);
+        items.TagLookup[Tag] = 5;
+        var names = new Mock<IPlayerNameApi> { DefaultValue = DefaultValue.Empty };
+        var controller = CreateController("premium", now);
+        SetField(controller, "context", context);
+        SetField(controller, "itemDetails", items);
+        SetField(controller, "fe", new FilterEngine(Mock.Of<INBT>()));
+        SetField(controller, "playerNameService", new Coflnet.Sky.PlayerName.PlayerNameService(names.Object, null));
 
-        var result = await controller.GetArchived(Tag, RealQuery(now));
+        var result = await controller.GetArchived(Tag, new Dictionary<string, string>
+        {
+            ["EndAfter"] = now.AddDays(-29).ToUnixTimeSeconds().ToString(),
+            ["EndBefore"] = now.ToUnixTimeSeconds().ToString()
+        });
 
         Assert.That(result.Auctions.Select(a => a.Uuid), Is.EqualTo(new[] { "recent" }));
     }
@@ -284,36 +239,6 @@ public class ArchiveSearchAccessTests : ArchiveAccessTests
 
         Assert.That(body, Does.Contain($"\"{expected}\"").And.Not.Contain("\"old\""));
     }
-
-    private AuctionsController CreateDatabaseController(string tier, DateTimeOffset now)
-    {
-        var items = new ItemDetails(null);
-        items.TagLookup[Tag] = 5;
-        var names = new Mock<IPlayerNameApi> { DefaultValue = DefaultValue.Empty };
-        var controller = CreateController(tier, now);
-        SetField(controller, "context", context);
-        SetField(controller, "itemDetails", items);
-        SetField(controller, "fe", new FilterEngine(Mock.Of<INBT>()));
-        SetField(controller, "playerNameService", new Coflnet.Sky.PlayerName.PlayerNameService(names.Object, null));
-        return controller;
-    }
-
-    /// <summary>11 full pages and 5 auctions on page 11, always 20 end in the same second. Uuid is the insertion position.</summary>
-    private async Task AddPagedAuctions(DateTimeOffset newest)
-    {
-        context.Auctions.AddRange(Enumerable.Range(0, 11 * 12 + 5)
-            .Select(i => Auction(i + 1, i.ToString(), newest.AddHours(-1 - i / 20))));
-        await context.SaveChangesAsync();
-    }
-
-    private static Dictionary<string, string> RealQuery(DateTimeOffset now) => new()
-    {
-        ["EndAfter"] = now.AddDays(-29).ToUnixTimeSeconds().ToString(),
-        ["EndBefore"] = now.ToUnixTimeSeconds().ToString()
-    };
-
-    private static Dictionary<string, string> Page(Dictionary<string, string> query, int page)
-        => new(query) { ["page"] = page.ToString() };
 
     private static ArchiveResponse Response(string uuid) => new() { Auctions = [new ItemPrices.AuctionPreview { Uuid = uuid }] };
 

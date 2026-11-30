@@ -67,13 +67,6 @@ namespace Coflnet.Sky.Api.Controller
         /// <summary>Added to <see cref="PremiumArchiveDays"/> so clock differences and slow requests don't reject a 30 day search</summary>
         private static readonly TimeSpan PremiumArchiveTolerance = TimeSpan.FromHours(1);
         private const int MaxPageWithoutPremiumPlus = 10;
-        private const int PreviewPageSize = 12;
-        /// <summary>
-        /// Archive search pages available with premium, the 0-based <c>page</c> can be 0 to 19,999.
-        /// Based on god potions (GOD_POTION_2) with room to grow: about 120,500 sales (10,050 pages) in 30 days,
-        /// 12,800 pages if every day was as busy as the peak day.
-        /// </summary>
-        private const int PremiumArchivePages = 20_000;
 
         /// <summary>Database query used while the replica is not ready, replaceable for tests</summary>
         internal Func<ActiveAuctionQuery, string[], Dictionary<string, string>, Task<ActiveAuctionQueryResult>> DbFallback;
@@ -493,18 +486,17 @@ namespace Coflnet.Sky.Api.Controller
             return preview;
         }
 
-        private Task<List<AuctionPreview>> GetRecentFor(string itemTag, IDictionary<string, string> query, int days)
-            => LoadEnded(itemTag, days, (itemId, ended) => ToPreview(query, itemId, ended.OrderByDescending(a => a.End)));
-
-        private async Task<List<AuctionPreview>> LoadEnded(string itemTag, int days, Func<int, IQueryable<SaveAuction>, Task<List<AuctionPreview>>> load)
+        private async Task<List<AuctionPreview>> GetRecentFor(string itemTag, IDictionary<string, string> query, int days)
         {
             try
             {
                 var minTime = DateTime.Now.Subtract(TimeSpan.FromDays(days));
                 var itemId = itemDetails.GetItemIdForTag(itemTag);
-                var ended = context.Auctions
-                            .Where(a => a.ItemId == itemId && a.End < DateTime.Now && a.End > minTime);
-                return await load(itemId, ended);
+                var baseSelect = context.Auctions
+                            .Where(a => a.ItemId == itemId && a.End < DateTime.Now && a.End > minTime)
+                            .OrderByDescending(a => a.End);
+                var preview = await ToPreview(query, itemId, baseSelect);
+                return preview;
             }
             catch (Exception e)
             {
@@ -517,12 +509,10 @@ namespace Coflnet.Sky.Api.Controller
         /// <summary>
         /// Longer time overview of auctions.
         /// Premium plus can search any date, premium only if EndAfter is within the last 30 days (older: premplus_required).
-        /// Every other user gets premplus_required. Each page has 12 auctions, newest first.
-        /// Premium can load the first 20,000 pages, <c>page</c> 0 to 19999 (higher: max_page_exceeded), premium plus has no page limit.
+        /// Every other user gets premplus_required. Pages above 10 need premium plus (max_page_exceeded).
         /// </summary>
         /// <param name="itemTag"></param>
         /// <param name="query">Item filters, has to contain EndAfter and EndBefore (unix timestamp in seconds).
-        /// <c>page</c> is optional and starts at 0.
         /// With premium these two names must not be repeated in another spelling (invalid_params).</param>
         /// <param name="cache"></param>
         /// <returns></returns>
@@ -533,8 +523,8 @@ namespace Coflnet.Sky.Api.Controller
         public async Task<ArchiveResponse> GetArchived(string itemTag, [FromQuery] IDictionary<string, string> query, [FromServices] IMemoryCache cache = null)
         {
             var hasPremiumPlus = await AssertArchiveAccess(query);
-            if (!hasPremiumPlus && GetPage(query) >= PremiumArchivePages) // has to run before the cache, it may hold a page loaded for premium plus
-                throw MaxPageExceeded(PremiumArchivePages);
+            if (!hasPremiumPlus && GetPage(query) > MaxPageWithoutPremiumPlus) // has to run before the cache, it may hold a page loaded for premium plus
+                throw MaxPageExceeded();
             return await cache.GetOrCreateShared(SharedResultCache.Key("archive-overview", query, itemTag),
                         TimeSpan.FromSeconds(120), () => LoadArchived(itemTag, query));
         }
@@ -542,7 +532,7 @@ namespace Coflnet.Sky.Api.Controller
         private async Task<ArchiveResponse> LoadArchived(string itemTag, IDictionary<string, string> query)
         {
             await Task.Delay(2000); // soft ratelimit for db
-            List<AuctionPreview> preview = await LoadEnded(itemTag, 1500, (itemId, ended) => ToArchivePreview(query, itemId, ended));
+            List<AuctionPreview> preview = await GetRecentFor(itemTag, query, 1500);
             return new ArchiveResponse()
             {
                 Auctions = preview,
@@ -655,48 +645,30 @@ namespace Coflnet.Sky.Api.Controller
         private async Task RequirePremiumPlusForDeepPages()
         {
             if (!await premiumTierService.HasPremiumPlus(this))
-                throw MaxPageExceeded(MaxPageWithoutPremiumPlus);
+                throw MaxPageExceeded();
             this.DisableResponseCaching();
         }
 
-        private static CoflnetException MaxPageExceeded(int pages)
-            => new("max_page_exceeded", $"Sorry you are only allowed to query {pages} pages");
+        private static CoflnetException MaxPageExceeded()
+            => new("max_page_exceeded", $"Sorry you are only allowed to query {MaxPageWithoutPremiumPlus} pages");
 
         private static int GetPage(IDictionary<string, string> query)
             => query.TryGetValue("page", out var value) && int.TryParse(value, out var page) ? page : 0;
 
         private async Task<List<AuctionPreview>> ToPreview(IDictionary<string, string> query, int itemId, IOrderedQueryable<SaveAuction> baseSelect)
         {
-            if (GetPage(query) > MaxPageWithoutPremiumPlus)
-                await RequirePremiumPlusForDeepPages();
-            return await MapToPreview(await SelectPage(query, itemId, baseSelect).ToListAsync());
-        }
-
-        /// <summary>
-        /// Loads an archive page, the caller has to check the page limit.
-        /// Many auctions end in the same second, the id keeps their order the same on every page.
-        /// Only the ids are paged so the skipped auctions can be read from the (ItemId, End) index, it also contains the id.
-        /// </summary>
-        private async Task<List<AuctionPreview>> ToArchivePreview(IDictionary<string, string> query, int itemId, IQueryable<SaveAuction> ended)
-        {
-            var ids = SelectPage(query, itemId, ended.OrderByDescending(a => a.End).ThenByDescending(a => a.Id)).Select(a => a.Id);
-            var auctions = ids.Join(context.Auctions, id => id, a => a.Id, (_, a) => a)
-                        .OrderByDescending(a => a.End).ThenByDescending(a => a.Id); // a join doesn't keep the order
-            return await MapToPreview(await auctions.ToListAsync());
-        }
-
-        private IQueryable<SaveAuction> SelectPage(IDictionary<string, string> query, int itemId, IOrderedQueryable<SaveAuction> baseSelect)
-        {
             var filter = new Dictionary<string, string>(query);
+            var page = GetPage(filter);
             filter.Remove("page");
+            if (page > MaxPageWithoutPremiumPlus)
+                await RequirePremiumPlusForDeepPages();
             filter["ItemId"] = itemId.ToString();
-            return fe.AddFilters(baseSelect, filter)
-                        .Skip(GetPage(query) * PreviewPageSize)
-                        .Take(PreviewPageSize);
-        }
+            var pageSize = 12;
+            var select = fe.AddFilters(baseSelect, filter)
+                        .Skip(page * pageSize)
+                        .Take(pageSize);
 
-        private async Task<List<AuctionPreview>> MapToPreview(List<SaveAuction> result)
-        {
+            var result = await select.ToListAsync();
             var names = await playerNameService.GetNames(result.Select(a => a.AuctioneerId).ToList());
             if (names == null)
                 names = new Dictionary<string, string>();
