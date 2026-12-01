@@ -60,6 +60,13 @@ namespace Coflnet.Sky.Api.Controller
         ActiveAuctionQueryService activeQueryService;
         ActiveSearchQueryResolver activeSearchResolver;
         ActiveAuctionHintService hintService;
+        private readonly TimeProvider time;
+
+        /// <summary>How far back the archive is available with premium, premium plus has no limit</summary>
+        private const int PremiumArchiveDays = 30;
+        /// <summary>Added to <see cref="PremiumArchiveDays"/> so clock differences and slow requests don't reject a 30 day search</summary>
+        private static readonly TimeSpan PremiumArchiveTolerance = TimeSpan.FromHours(1);
+        private const int MaxPageWithoutPremiumPlus = 10;
 
         /// <summary>Database query used while the replica is not ready, replaceable for tests</summary>
         internal Func<ActiveAuctionQuery, string[], Dictionary<string, string>, Task<ActiveAuctionQueryResult>> DbFallback;
@@ -83,6 +90,11 @@ namespace Coflnet.Sky.Api.Controller
         /// <param name="exportApi"></param>
         /// <param name="mapper"></param>
         /// <param name="itemDetails"></param>
+        /// <param name="activeReplica"></param>
+        /// <param name="activeQueryService"></param>
+        /// <param name="activeSearchResolver"></param>
+        /// <param name="hintService"></param>
+        /// <param name="time">Clock for the archive date limit</param>
         public AuctionsController(AuctionService auctionService,
                                   HypixelContext context,
                                   ILogger<AuctionsController> logger,
@@ -102,8 +114,10 @@ namespace Coflnet.Sky.Api.Controller
                                   ActiveAuctionReplica activeReplica,
                                   ActiveAuctionQueryService activeQueryService,
                                   ActiveSearchQueryResolver activeSearchResolver,
-                                  ActiveAuctionHintService hintService)
+                                  ActiveAuctionHintService hintService,
+                                  TimeProvider time)
         {
+            this.time = time;
             this.activeReplica = activeReplica;
             this.activeQueryService = activeQueryService;
             this.activeSearchResolver = activeSearchResolver;
@@ -493,20 +507,24 @@ namespace Coflnet.Sky.Api.Controller
         }
 
         /// <summary>
-        /// Longer time overview of auctions
+        /// Longer time overview of auctions.
+        /// Premium plus can search any date, premium only if EndAfter is within the last 30 days (older: premplus_required).
+        /// Every other user gets premplus_required. Pages above 10 need premium plus (max_page_exceeded).
         /// </summary>
         /// <param name="itemTag"></param>
-        /// <param name="query"></param>
+        /// <param name="query">Item filters, has to contain EndAfter and EndBefore (unix timestamp in seconds).
+        /// With premium these two names must not be repeated in another spelling (invalid_params).</param>
+        /// <param name="cache"></param>
         /// <returns></returns>
+        /// <exception cref="CoflnetException"></exception>
         [Route("auctions/tag/{itemTag}/archive/overview")]
         [HttpGet]
         [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
         public async Task<ArchiveResponse> GetArchived(string itemTag, [FromQuery] IDictionary<string, string> query, [FromServices] IMemoryCache cache = null)
         {
-            if (!await premiumTierService.HasPremiumPlus(this))
-                throw new CoflnetException("premplus_required",
-                           "Sorry but you need to be a premium plus member to access this data, Authorization header with google/account token");
-            AssertArchiveQuery(query);
+            var hasPremiumPlus = await AssertArchiveAccess(query);
+            if (!hasPremiumPlus && GetPage(query) > MaxPageWithoutPremiumPlus) // has to run before the cache, it may hold a page loaded for premium plus
+                throw MaxPageExceeded();
             return await cache.GetOrCreateShared(SharedResultCache.Key("archive-overview", query, itemTag),
                         TimeSpan.FromSeconds(120), () => LoadArchived(itemTag, query));
         }
@@ -522,9 +540,48 @@ namespace Coflnet.Sky.Api.Controller
             };
         }
 
+        /// <summary>
+        /// The access rule of the archive search and export: premium plus has no date limit, premium only covers the last days.
+        /// Premium plus is checked first because owning it doesn't have to include the premium product.
+        /// </summary>
+        /// <returns>true with premium plus, false with premium</returns>
+        private async Task<bool> AssertArchiveAccess(IDictionary<string, string> query)
+        {
+            if (await premiumTierService.HasPremiumPlus(this))
+            {
+                AssertArchiveQuery(query);
+                return true;
+            }
+            if (!await premiumTierService.HasPremium(this))
+                throw new CoflnetException("premplus_required",
+                           $"Sorry but you need to be a premium plus member to access this data (premium covers the last {PremiumArchiveDays} days), Authorization header with google/account token");
+            AssertArchiveQuery(query);
+            AssertUnambiguousDates(query);
+            AssertWithinPremiumArchive(long.Parse(query["EndAfter"]));
+            return false;
+        }
+
+        /// <summary>Filter names are matched ignoring case further down, so only the exact, checked keys may be present</summary>
+        private static void AssertUnambiguousDates(IDictionary<string, string> query)
+        {
+            if (query.Keys.Any(k => IsOtherSpelling(k, "EndAfter") || IsOtherSpelling(k, "EndBefore")))
+                throw new CoflnetException("invalid_params", "Please provide EndAfter and EndBefore only once and in exactly this spelling");
+        }
+
+        private static bool IsOtherSpelling(string key, string name)
+            => key != name && key.Trim().Equals(name, StringComparison.OrdinalIgnoreCase);
+
+        private void AssertWithinPremiumArchive(long endAfter)
+        {
+            var oldestAllowed = time.GetUtcNow() - TimeSpan.FromDays(PremiumArchiveDays) - PremiumArchiveTolerance;
+            if (endAfter < oldestAllowed.ToUnixTimeSeconds())
+                throw new CoflnetException("premplus_required",
+                           $"Premium covers the last {PremiumArchiveDays} days, you need premium plus to access older data");
+        }
+
         private static void AssertArchiveQuery(IDictionary<string, string> query)
         {
-            if (!query.ContainsKey("EndAfter") || !query.ContainsKey("EndBefore"))
+            if (query == null || !query.ContainsKey("EndAfter") || !query.ContainsKey("EndBefore"))
                 throw new CoflnetException("missing_params", "Please provide EndAfter and EndBefore filters in query");
             if (!long.TryParse(query["EndAfter"], out var after) || !long.TryParse(query["EndBefore"], out var before))
                 throw new CoflnetException("invalid_params", "Please provide valid dates in EndAfter and EndBefore filters in query (unix timestamp in seconds)");
@@ -534,19 +591,19 @@ namespace Coflnet.Sky.Api.Controller
         /// <summary>
         /// Request an export of auction data to discord webhook
         /// Export can contain contact details and inventory checks, access will be revoked if missuse is reported.
+        /// Premium plus can export any date, premium only if EndAfter is within the last 30 days (older: premplus_required).
+        /// Every other user gets premplus_required.
         /// </summary>
         /// <param name="itemTag"></param>
-        /// <param name="request"></param>
+        /// <param name="request">The filters have to contain EndAfter and EndBefore (unix timestamp in seconds).
+        /// With premium these two names must not be repeated in another spelling (invalid_params).</param>
         /// <returns></returns>
         /// <exception cref="CoflnetException"></exception>
         [Route("auctions/tag/{itemTag}/archive/export")]
         [HttpPost]
         public async Task<Auctions.Client.Model.ExportRequest> RequestExport(string itemTag, [FromBody] ExportRequestCreate request)
         {
-            if (!await premiumTierService.HasPremiumPlus(this))
-                throw new CoflnetException("premplus_required",
-                           "Sorry but you need to be a premium plus member to access this data, Authorization header with google/account token");
-            AssertArchiveQuery(request.Filters);
+            await AssertArchiveAccess(request.Filters);
             var mapped = mapper.Map<Auctions.Client.Model.ExportRequest>(request);
             mapped.ItemTag = itemTag;
             var user = await premiumTierService.GetUserOrDefault(this);
@@ -588,21 +645,23 @@ namespace Coflnet.Sky.Api.Controller
         private async Task RequirePremiumPlusForDeepPages()
         {
             if (!await premiumTierService.HasPremiumPlus(this))
-                throw new CoflnetException("max_page_exceeded", "Sorry you are only allowed to query 10 pages");
+                throw MaxPageExceeded();
             this.DisableResponseCaching();
         }
+
+        private static CoflnetException MaxPageExceeded()
+            => new("max_page_exceeded", $"Sorry you are only allowed to query {MaxPageWithoutPremiumPlus} pages");
+
+        private static int GetPage(IDictionary<string, string> query)
+            => query.TryGetValue("page", out var value) && int.TryParse(value, out var page) ? page : 0;
 
         private async Task<List<AuctionPreview>> ToPreview(IDictionary<string, string> query, int itemId, IOrderedQueryable<SaveAuction> baseSelect)
         {
             var filter = new Dictionary<string, string>(query);
-            int page = 0;
-            if (filter.ContainsKey("page"))
-            {
-                int.TryParse(filter["page"], out page);
-                filter.Remove("page");
-                if (page > 10)
-                    await RequirePremiumPlusForDeepPages();
-            }
+            var page = GetPage(filter);
+            filter.Remove("page");
+            if (page > MaxPageWithoutPremiumPlus)
+                await RequirePremiumPlusForDeepPages();
             filter["ItemId"] = itemId.ToString();
             var pageSize = 12;
             var select = fe.AddFilters(baseSelect, filter)
