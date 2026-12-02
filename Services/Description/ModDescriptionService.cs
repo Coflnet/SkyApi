@@ -328,7 +328,7 @@ public partial class ModDescriptionService : IDisposable
             ProduceInventory(inventoryData.ChestName, playerId, userId, items, inventoryData.Position, inventoryData.HeldSlot);
             return items;
         }
-        catch (Exception e)
+        catch (Exception e) when (e is not OutOfMemoryException)
         {
             logger.LogError(e, "failed to parse inventory");
             foreach (var item in InventoryToItems(inventoryData))
@@ -379,49 +379,85 @@ public partial class ModDescriptionService : IDisposable
     {
         // Reuse the description parser for special shard IDs; preserve other inventory IDs.
         auctionRepresent ??= ConvertToAuctions(modDescription);
-        return NBT.File(Convert.FromBase64String(modDescription.FullInventoryNbt)).RootTag.Get<NbtList>("i").Select((t, index) =>
+        var budget = new NbtReadBudget();
+        var items = NBT.File(Convert.FromBase64String(modDescription.FullInventoryNbt), budget).RootTag.Get<NbtList>("i")
+            ?? throw new CoflnetException("invalid_nbt", "The NBT data is malformed");
+        budget.ChargeItems(items.Count);
+        var failures = new NbtItemFailures();
+        var petInfo = new ParsedPetInfoAllowance();
+        var result = new List<Item>(items.Count);
+        for (var index = 0; index < items.Count; index++)
         {
             try
             {
-                var compound = t as NbtCompound;
-                if (compound.Count == 0)
-                    return new Item();
-
-                var parsedTag = auctionRepresent[index].auction?.Tag;
-                var item = new Item()
-                { // order of parsing is important
-                    Enchantments = NBT.GetEnchants(compound),
-                    Tag = parsedTag?.StartsWith("SHARD_") == true ? parsedTag : NBT.ItemID(compound),
-                    ItemName = NBT.GetName(compound),
-                    Description = string.Join('\n', NBT.GetLore(compound)),
-                    Color = NBT.GetColor(compound),
-                    Count = (byte)NBT.Count(compound),
-                    ExtraAttributes = GetRemainingAttributes(compound)
-                };
-                if (!item.ExtraAttributes?.TryGetValue("tier", out _) ?? false)
-                {
-                    foreach (var line in NBT.GetLore(compound).Reverse())
-                    {
-                        if (NBT.TryFindTierInString(line, out Tier tier))
-                            item.ExtraAttributes["tier"] = tier;
-                    }
-                }
-                itemSkinHandler.StoreIfNeeded(item.Tag, compound);
-
-                return item;
+                var compound = (NbtCompound)items[index];
+                result.Add(compound.Count == 0 ? new Item() : InventoryItemFromNbt(compound, auctionRepresent[index].auction?.Tag, petInfo));
             }
-            catch (Exception e)
+            catch (Exception e) when (e is not OutOfMemoryException)
             {
-                logger.LogError(e, "parsing nbt to item");
-                return new Item();
+                failures.Add(e, index, items[index]);
+                result.Add(new Item());
             }
-        }).ToList();
+        }
+        failures.Log(logger, "item", items.Count);
+        return result;
     }
 
-    private static Dictionary<string, object> GetRemainingAttributes(NbtCompound compound)
+    private Item InventoryItemFromNbt(NbtCompound compound, string parsedTag, ParsedPetInfoAllowance petInfo)
+    {
+        List<string> lore = null;
+        var item = new Item()
+        { // order of parsing is important
+            Enchantments = NBT.GetEnchants(compound),
+            Tag = parsedTag?.StartsWith("SHARD_") == true ? parsedTag : NBT.ItemID(compound),
+            ItemName = NBT.GetName(compound),
+            Description = string.Join('\n', lore = NBT.GetLore(compound).ToList()),
+            Color = NBT.GetColor(compound),
+            Count = (byte)NBT.Count(compound),
+            ExtraAttributes = GetRemainingAttributes(compound, petInfo)
+        };
+        if (!item.ExtraAttributes?.TryGetValue("tier", out _) ?? false)
+        {
+            foreach (var line in Enumerable.Reverse(lore))
+            {
+                if (NBT.TryFindTierInString(line, out Tier tier))
+                    item.ExtraAttributes["tier"] = tier;
+            }
+        }
+        itemSkinHandler.StoreIfNeeded(item.Tag, compound);
+
+        return item;
+    }
+
+    /// <summary>
+    /// Total petInfo characters parsed per <see cref="InventoryToItems"/> call. Parsed json stays in the items for the whole
+    /// request (about 60 bytes per value). The largest real petInfo is 352 characters, so a full 90 slot view uses about 32,000.
+    /// </summary>
+    internal const int MaxParsedPetInfoCharsPerCall = 131_072;
+
+    /// <summary>Remaining parsed petInfo characters of one <see cref="InventoryToItems"/> call.</summary>
+    internal sealed class ParsedPetInfoAllowance
+    {
+        private int remaining = MaxParsedPetInfoCharsPerCall;
+
+        /// <summary>True and charges the length if it still fits, false otherwise.</summary>
+        public bool TryCharge(int length)
+        {
+            if (length > remaining)
+                return false;
+            remaining -= length;
+            return true;
+        }
+    }
+
+    private const int MaxChestNameTagLength = 200;
+    private const int MaxLoggedChestNbtLength = 50_000;
+
+    private static Dictionary<string, object> GetRemainingAttributes(NbtCompound compound, ParsedPetInfoAllowance petInfo)
     {
         var extraAttributes = NbtData.AsDictonary(NBT.GetReducedExtra(compound));
-        if (extraAttributes != null && extraAttributes.TryGetValue("petInfo", out var pet) && pet is string petString)
+        // parsed json is kept for the whole request as one token per value, long ones stay raw
+        if (extraAttributes != null && extraAttributes.TryGetValue("petInfo", out var pet) && pet is string { Length: <= NBT.MaxParsedPetInfoLength } petString && petInfo.TryCharge(petString.Length))
         {
             var info = JsonConvert.DeserializeObject<Dictionary<string, object>>(petString);
             if (info.TryGetValue("extraData", out var extra) && extra is Newtonsoft.Json.Linq.JObject jobj)
@@ -445,7 +481,7 @@ public partial class ModDescriptionService : IDisposable
     public async Task<IEnumerable<IEnumerable<DescModification>>> GetModifications(InventoryDataWithSettings inventory, string mcName, string sessionId)
     {
         using var activity = ActivitySource.StartActivity("description.modifications", ActivityKind.Internal);
-        activity?.SetTag("description.chest_name", inventory.ChestName);
+        activity?.SetTag("description.chest_name", inventory.ChestName?.Truncate(MaxChestNameTagLength));
         if (mcName == "23jxhnny")
         {
             logger.LogInformation("23jxhnny content: " + JsonConvert.SerializeObject(inventory));
@@ -598,7 +634,7 @@ public partial class ModDescriptionService : IDisposable
                     await goalService.OnInventory(userInfo.UserId, mcName, items, inventory.ForceGoalRefresh, inventory.Settings,
                         auctionRepresent.Select(a => a.auction?.Tag).ToList());
             }
-            catch (Exception e)
+            catch (Exception e) when (e is not OutOfMemoryException)
             {
                 logger.LogError(e, "failed to publish inventory");
             }
@@ -2086,7 +2122,7 @@ public partial class ModDescriptionService : IDisposable
         var nbtString = inventory.FullInventoryNbt;
         if (inventory.ChestName == "Obsidian Chest")
         {
-            Console.WriteLine("Obsidian Chest received: " + nbtString);
+            Console.WriteLine("Obsidian Chest received: " + nbtString.Truncate(MaxLoggedChestNbtLength));
         }
         return GetAuctionsFromNbt(nbtString);
     }
@@ -2098,101 +2134,134 @@ public partial class ModDescriptionService : IDisposable
     /// <returns>A list of tuples, each containing an auction and its description lines.</returns>
     public List<(SaveAuction auction, string[] desc)> GetAuctionsFromNbt(string nbtString)
     {
-        var nbt = NBT.File(Convert.FromBase64String(nbtString));
-        var auctionRepresent = nbt.RootTag.Get<NbtList>("i").Select(t =>
-        {
-            try
-            {
-                var compound = t as NbtCompound;
-                if (compound.Count == 0)
-                    return (null, new string[0]);
-                string placeAuctionTag = null;
-                if (NBT.ItemID(compound) == null)
-                {
-                    // TODO: maybe parse "§aRabbit Dog§8 - §7[21§7] §aEmployee" and "§9Rabbit Cousin§8 - §7[75§7] §9Assistant"
-                    var name = NBT.GetName(compound);
-                    var typeId = compound?.Get<NbtString>("id").StringValue;
-                    if (typeId == "minecraft:black_stained_glass_pane" || name == null)
-                    {
-                        // empty slot in menu
-                        return (null, []);
-                    }
-                    if (typeId == "minecraft:arrow" && (name == "§aGo Back" || name == "Go Back"))
-                    {
-                        // this is the go back arrow of the menu, use it as marker
-                        return (new SaveAuction() { Tag = "GO_BACK", ItemName = "§aGo Back" }, new string[0]);
-                    }
-                    if (typeId == "minecraft:enchanted_book")
-                    {
-                        // continue for bazaar orders (they don't have an id) we create a virtual one
-                    }
-                    else if (name.EndsWith(" Essence"))
-                    {
-                        placeAuctionTag = name; // bazaar essence
-                    }
-                    else if (name.Contains(" Essence §8x"))
-                    { // dugeons essence (rward chest)
-                        var parts = name.Substring(2).Split(" Essence §8x");
-                        return (new() { Tag = "ESSENCE_" + parts.First().ToUpper(), Count = int.Parse(parts.Last().Replace(",", "")) }, NBT.GetLore(compound).ToArray());
-                    }
-                    else if (name == "§aOpen Reward Chest")
-                    {
-                        return (new() { Tag = "SKYBLOCK_CLAIM_CHEST" }, NBT.GetLore(compound).ToArray());
-                    }
-                    else if (name?.EndsWith("Scaffolding") ?? false)
-                    {
-                        return (new SaveAuction() { Tag = "SKYBLOCK_MENU", ItemName = name }, new string[0]);
-                    }
-                    else if (name == "§aFlip Order")
-                    {
-                        return (null, NBT.GetLore(compound).ToArray());
-                    }
-                    else if (name.EndsWith(" Shard"))
-                    {
-                        if (TryGetShardTagFromName(name, out var tag))
-                            return (new SaveAuction() { Tag = tag, ItemName = name }, NBT.GetLore(compound).ToArray());
-                    }
-                    else if (!name?.StartsWith("§8Quiver ") ?? true) // special variats are §8Quiver Flint Arrow
-                        return (null, string.IsNullOrWhiteSpace(name) ? [] : NBT.GetLore(compound).ToArray()); // skip all items without id
-                    else
-                        // quiver arrow when selected a bow
-                        return (new SaveAuction() { Tag = "SKYBLOCK_MENU", ItemName = "§8Quiver Arrow" }, new string[0]);
-                }
-                if (NBT.GetName(compound) == null)
-                    return (null, []); // hidden gui decoration with an id but no name (hide_tooltip)
-                var auction = new SaveAuction();
-                auction.Context = new Dictionary<string, string>();
-                NBT.FillFromTag(auction, compound, true);
-                if (auction.ItemName == "§a§lYour Score Summary")
-                {
-                    // dungeon completion menu
-                    return (new SaveAuction() { Tag = "SKYBLOCK_MENU", ItemName = "Dungeons" }, new string[0]);
-                }
-                if (placeAuctionTag != null)
-                    auction.Tag = "ESSENCE_" + EssenceNameCleanup.Replace(placeAuctionTag, "").ToUpper();
+        return GetAuctionsFromNbt(nbtString, new NbtReadBudget());
+    }
 
-                if (auction.Tag == "ATTRIBUTE_SHARD")
-                {
-                    // this is a new attribute shard, we need to set the tag
-                    if (TryGetShardTagFromName(auction.ItemName, out var tag))
-                        auction.Tag = tag;
-                }
-                if (auction.Tier == Tier.UNKNOWN && (auction.Tag?.StartsWith("PET_") ?? false))
-                {
-                    var tier = auction.FlatenedNBT.Where(kv => kv.Key == "tier").Select(kv => kv.Value).FirstOrDefault();
-                    if (tier != default && Enum.TryParse<Tier>(tier, true, out var parsedTier))
-                        auction.Tier = parsedTier;
-                }
-                var desc = NBT.GetLore(compound);
-                return (auction, desc.ToArray());
-            }
-            catch (Exception e)
-            {
-                logger.LogError(e, "parsing nbt to auction: " + t);
-                return (null, new string[0]);
-            }
-        }).ToList();
+    /// <summary>
+    /// Parses a base64-encoded NBT string and charges it to <paramref name="budget"/>, which can be shared by several calls.
+    /// Throws a <see cref="CoflnetException"/> (nbt_too_large, invalid_nbt) when the budget is exceeded or the data is malformed.
+    /// </summary>
+    public List<(SaveAuction auction, string[] desc)> GetAuctionsFromNbt(string nbtString, NbtReadBudget budget)
+    {
+        var tagsBefore = budget.RemainingTags;
+        var nbt = NBT.File(Convert.FromBase64String(nbtString), budget);
+        // flattened entries are derived objects like tags, together with the decoded tags they stay within the per-payload limit
+        var derivedAllowed = NbtReadBudget.MaxTagsPerPayload - (tagsBefore - budget.RemainingTags);
+        var items = nbt.RootTag.Get<NbtList>("i") ?? throw new CoflnetException("invalid_nbt", "The NBT data is malformed");
+        budget.ChargeItems(items.Count);
+        var failures = new NbtItemFailures();
+        var auctionRepresent = new List<(SaveAuction auction, string[] desc)>(items.Count);
+        long derived = 0;
+        for (var index = 0; index < items.Count; index++)
+        {
+            var parsed = ParseNbtItemOrNull(items[index], index, failures);
+            auctionRepresent.Add(parsed);
+            var entries = parsed.auction?.FlatenedNBT?.Count ?? 0;
+            derived += entries;
+            if (derived > derivedAllowed)
+                throw new CoflnetException("nbt_too_large", "The NBT data exceeds the allowed size, tag count or nesting depth");
+            budget.ChargeDerivedTags(entries);
+        }
+        failures.Log(logger, "auction", items.Count);
         return auctionRepresent;
+    }
+
+    private (SaveAuction auction, string[] desc) ParseNbtItemOrNull(NbtTag item, int index, NbtItemFailures failures)
+    {
+        try
+        {
+            return ParseNbtItem((NbtCompound)item);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            failures.Add(e, index, item);
+            return (null, new string[0]);
+        }
+    }
+
+    private (SaveAuction auction, string[] desc) ParseNbtItem(NbtCompound compound)
+    {
+        if (compound.Count == 0)
+            return (null, new string[0]);
+        string placeAuctionTag = null;
+        if (NBT.ItemID(compound) == null)
+        {
+            // TODO: maybe parse "§aRabbit Dog§8 - §7[21§7] §aEmployee" and "§9Rabbit Cousin§8 - §7[75§7] §9Assistant"
+            var name = NBT.GetName(compound);
+            var typeId = compound?.Get<NbtString>("id").StringValue;
+            if (typeId == "minecraft:black_stained_glass_pane" || name == null)
+            {
+                // empty slot in menu
+                return (null, []);
+            }
+            if (typeId == "minecraft:arrow" && (name == "§aGo Back" || name == "Go Back"))
+            {
+                // this is the go back arrow of the menu, use it as marker
+                return (new SaveAuction() { Tag = "GO_BACK", ItemName = "§aGo Back" }, new string[0]);
+            }
+            if (typeId == "minecraft:enchanted_book")
+            {
+                // continue for bazaar orders (they don't have an id) we create a virtual one
+            }
+            else if (name.EndsWith(" Essence"))
+            {
+                placeAuctionTag = name; // bazaar essence
+            }
+            else if (name.Contains(" Essence §8x"))
+            { // dugeons essence (rward chest)
+                var parts = name.Substring(2).Split(" Essence §8x");
+                return (new() { Tag = "ESSENCE_" + parts.First().ToUpper(), Count = int.Parse(parts.Last().Replace(",", "")) }, NBT.GetLore(compound).ToArray());
+            }
+            else if (name == "§aOpen Reward Chest")
+            {
+                return (new() { Tag = "SKYBLOCK_CLAIM_CHEST" }, NBT.GetLore(compound).ToArray());
+            }
+            else if (name?.EndsWith("Scaffolding") ?? false)
+            {
+                return (new SaveAuction() { Tag = "SKYBLOCK_MENU", ItemName = name }, new string[0]);
+            }
+            else if (name == "§aFlip Order")
+            {
+                return (null, NBT.GetLore(compound).ToArray());
+            }
+            else if (name.EndsWith(" Shard"))
+            {
+                if (TryGetShardTagFromName(name, out var tag))
+                    return (new SaveAuction() { Tag = tag, ItemName = name }, NBT.GetLore(compound).ToArray());
+            }
+            else if (!name?.StartsWith("§8Quiver ") ?? true) // special variats are §8Quiver Flint Arrow
+                return (null, string.IsNullOrWhiteSpace(name) ? [] : NBT.GetLore(compound).ToArray()); // skip all items without id
+            else
+                // quiver arrow when selected a bow
+                return (new SaveAuction() { Tag = "SKYBLOCK_MENU", ItemName = "§8Quiver Arrow" }, new string[0]);
+        }
+        if (NBT.GetName(compound) == null)
+            return (null, []); // hidden gui decoration with an id but no name (hide_tooltip)
+        var auction = new SaveAuction();
+        auction.Context = new Dictionary<string, string>();
+        NBT.FillFromTag(auction, compound, true);
+        if (auction.ItemName == "§a§lYour Score Summary")
+        {
+            // dungeon completion menu
+            return (new SaveAuction() { Tag = "SKYBLOCK_MENU", ItemName = "Dungeons" }, new string[0]);
+        }
+        if (placeAuctionTag != null)
+            auction.Tag = "ESSENCE_" + EssenceNameCleanup.Replace(placeAuctionTag, "").ToUpper();
+
+        if (auction.Tag == "ATTRIBUTE_SHARD")
+        {
+            // this is a new attribute shard, we need to set the tag
+            if (TryGetShardTagFromName(auction.ItemName, out var tag))
+                auction.Tag = tag;
+        }
+        if (auction.Tier == Tier.UNKNOWN && (auction.Tag?.StartsWith("PET_") ?? false))
+        {
+            var tier = auction.FlatenedNBT.Where(kv => kv.Key == "tier").Select(kv => kv.Value).FirstOrDefault();
+            if (tier != default && Enum.TryParse<Tier>(tier, true, out var parsedTier))
+                auction.Tier = parsedTier;
+        }
+        var desc = NBT.GetLore(compound);
+        return (auction, desc.ToArray());
     }
 
     /// <summary>
@@ -2206,21 +2275,31 @@ public partial class ModDescriptionService : IDisposable
         if (TryGetExactShardTagFromName(name, out tag))
             return true;
         var clearedname = ShardNameCleanup.Replace(name, "");
-        Console.WriteLine($"unknown shard name {name}, {clearedname}");
+        ExpectedFailureLog.Shared.Log(ExpectedFailureLog.ShardName, () => $"unknown shard name {name}, {clearedname}");
+        // only a distance below MaxShardNameDistance is accepted, so names that much longer than every key can't match
+        if (clearedname.Length > Constants.ShardNames.Keys.Max(k => k.Length) + MaxShardNameDistance - 1)
+        {
+            ExpectedFailureLog.Shared.Log(ExpectedFailureLog.ShardName, () => $"unknown shard name {name}, not using it");
+            tag = null;
+            return false;
+        }
         var closestDistance = Constants.ShardNames
             .Select(s => (s, Distance: Fastenshtein.Levenshtein.Distance(clearedname.Replace(' ', '_'), s.Key)))
             .OrderBy(x => x.Distance)
             .FirstOrDefault();
-        if (closestDistance.Distance < 3)
+        if (closestDistance.Distance < MaxShardNameDistance)
         {
-            tag = "SHARD_" + closestDistance.s.Value.ToUpper();
-            Console.WriteLine($"using closest shard name {tag} for {name}");
+            var matched = "SHARD_" + closestDistance.s.Value.ToUpper();
+            tag = matched;
+            ExpectedFailureLog.Shared.Log(ExpectedFailureLog.ShardName, () => $"using closest shard name {matched} for {name}");
             return true;
         }
-        Console.WriteLine($"unknown shard name {name}, not using it");
+        ExpectedFailureLog.Shared.Log(ExpectedFailureLog.ShardName, () => $"unknown shard name {name}, not using it");
         tag = null;
         return false;
     }
+
+    private const int MaxShardNameDistance = 3;
 
     /// <summary>
     /// Resolves a shard tag from its display name only when the name is known exactly (shard name mapping or bazaar product), never by fuzzy matching.

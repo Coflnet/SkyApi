@@ -8,6 +8,17 @@ namespace Coflnet.Sky.Api.Services;
 /// <summary>Provides networth operations.</summary>
 public class NetworthService
 {
+    /// <summary>Decompressed NBT bytes all inventories of one request may have together.</summary>
+    public const long MaxNbtBytesPerRequest = 16 * 1024 * 1024;
+    /// <summary>
+    /// NBT tags all inventories of one request may have together. The gateway caps request bodies at 1 MiB and our most
+    /// compressible real sample has 2,535 tags in 6,100 base64 characters, so a full body holds about 436,000 tags.
+    /// That is an estimate from one sample, not a guarantee.
+    /// </summary>
+    public const long MaxNbtTagsPerRequest = 600_000;
+    /// <summary>Item slots (empty ones included) of all inventories and nested backpacks of one request.</summary>
+    public const long MaxItemSlotsPerRequest = 20_000;
+
     private readonly ModDescriptionService modDescriptionService;
 
     /// <summary>Initializes a new instance of the <see cref="NetworthService"/> class.</summary>
@@ -20,9 +31,10 @@ public class NetworthService
     public async Task<NetworthBreakDown> GetNetworth(Profile profile)
     {
         var networth = new NetworthBreakDown();
+        var budget = CreateRequestBudget();
         foreach (var member in profile.members)
         {
-            var value = await GetMemberValue(member.Value);
+            var value = await GetMemberValue(member.Value, budget);
             networth.Member.Add(member.Key, value);
         }
         networth.FullValue = networth.Member.Sum(m => m.Value.FullValue);
@@ -33,10 +45,12 @@ public class NetworthService
         return networth;
     }
 
-    private async Task<MemberValue> GetMemberValue(Member member)
+    private static NbtReadBudget CreateRequestBudget() => new(MaxNbtBytesPerRequest, MaxNbtTagsPerRequest, MaxItemSlotsPerRequest);
+
+    private async Task<MemberValue> GetMemberValue(Member member, NbtReadBudget budget)
     {
         MemberValue networth = new();
-        List<(string Key, SaveAuction auction)> flatten = GetItemsInInventories(member);
+        List<(string Key, SaveAuction auction)> flatten = GetItemsInInventories(member, budget);
         var prices = await modDescriptionService.GetPrices(flatten.Select(f => f.auction).ToList());
         var combined = flatten.Zip(prices, (f, p) => (f.Key, f.auction, p)).ToList();
         var breakDownDict = networth.ValuePerCategory;
@@ -102,6 +116,12 @@ public class NetworthService
     /// <summary>Gets items in inventories.</summary>
     public List<(string Key, SaveAuction auction)> GetItemsInInventories(Member member)
     {
+        return GetItemsInInventories(member, CreateRequestBudget());
+    }
+
+    /// <summary>Gets items in inventories, charging all decoded NBT (including nested backpacks) to <paramref name="budget"/>.</summary>
+    public List<(string Key, SaveAuction auction)> GetItemsInInventories(Member member, NbtReadBudget budget)
+    {
         var inventories = new Dictionary<string, InventoryElem>();
         AddInventory(inventories, member.inventory);
         var riftInenvotry = new Dictionary<string, InventoryElem>();
@@ -111,7 +131,7 @@ public class NetworthService
             inventories.Add($"rift {item.Key}", item.Value);
         }
         var flatten = inventories.Where(i => !string.IsNullOrEmpty(i.Value?.data))
-            .SelectMany(i => modDescriptionService.GetAuctionsFromNbt(i.Value.data).Select(a => (i.Key, a.auction)))
+            .SelectMany(i => modDescriptionService.GetAuctionsFromNbt(i.Value.data, budget).Select(a => (i.Key, a.auction)))
             .ToList();
         foreach (var item in flatten.ToList())
         {
@@ -120,7 +140,7 @@ public class NetworthService
             var data = item.auction.FlatenedNBT.Where(f => f.Key.EndsWith("backpack_data")).FirstOrDefault();
             if (data.Key == null)
                 continue;
-            var backpack = modDescriptionService.GetAuctionsFromNbt(data.Value);
+            var backpack = modDescriptionService.GetAuctionsFromNbt(data.Value, budget);
             foreach (var backpackItem in backpack)
             {
                 flatten.Add((item.Key + "->backpack", backpackItem.auction));
