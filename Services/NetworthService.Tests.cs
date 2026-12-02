@@ -40,7 +40,7 @@ public class NetworthServiceTests
         var playerNameService = new PlayerNameService(playerNameApi, Mock.Of<ILogger<PlayerNameService>>());
         DiHandler.OverrideService<SettingsService, SettingsService>(settingsService);
         sniper = new Mock<ISniperClient>();
-        sniper.Setup(s => s.GetPrices(It.IsAny<IEnumerable<SaveAuction>>(), It.IsAny<bool>()))
+        sniper.Setup(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), It.IsAny<bool>()))
             .ReturnsAsync((IEnumerable<SaveAuction> auctions, bool _) => auctions.Select(_ => (Coflnet.Sky.Sniper.Client.Model.PriceEstimate)null).ToList());
         var descriptions = new ModDescriptionService(new Mock<ICraftsApi>().Object, settingsService, Mock.Of<IdConverter>(), Mock.Of<IServiceScopeFactory>(),
             Mock.Of<BazaarApi>(), playerNameService, Mock.Of<ILogger<ModDescriptionService>>(), Mock.Of<IConfiguration>(), new Mock<IStateUpdateService>().Object,

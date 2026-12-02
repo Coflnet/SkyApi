@@ -924,6 +924,8 @@ public partial class ModDescriptionService : IDisposable
                 .Select(a => a.auction.FlatenedNBT?.GetValueOrDefault("uid")).Where(v => v != null)
                 .Distinct()
                 .ToDictionary(uid => GetUidFromString(uid));
+        if (numericIds.Count == 0)
+            return Array.Empty<ListingSum>().ToLookup(a => "");
         var key = DiHandler.GetService<NBT>().GetKeyId("uid");
         using var scope = scopeFactory.CreateScope();
         using var context = scope.ServiceProvider.GetRequiredService<HypixelContext>();
@@ -2368,7 +2370,7 @@ public partial class ModDescriptionService : IDisposable
         using var timeout = new CancellationTokenSource(sniperTimeout);
         try
         {
-            return await sniperClient.GetPrices(auctions, includeAi).WaitAsync(timeout.Token);
+            return await sniperClient.GetInventoryPrices(auctions, includeAi).WaitAsync(timeout.Token);
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested)
         {

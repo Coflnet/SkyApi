@@ -149,11 +149,11 @@ public class ModDescriptionServiceTests
         UpdateMessage produced = null;
         stateUpdates.Setup(s => s.Produce("player", It.IsAny<UpdateMessage>())).Callback<string, UpdateMessage>((_, m) => produced = m);
         SaveAuction pricedBoots = null;
-        sniperClient.Setup(s => s.GetPrices(It.IsAny<IEnumerable<SaveAuction>>(), It.IsAny<bool>()))
+        sniperClient.Setup(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), It.IsAny<bool>()))
             .Returns<IEnumerable<SaveAuction>, bool>((auctions, _) =>
             {
                 var slots = auctions.ToList();
-                pricedBoots = slots[1];
+                pricedBoots = slots.Single(a => a?.Tag == "SPEED_WITHER_BOOTS");
                 return Task.FromResult(slots.Select(_ => new Coflnet.Sky.Sniper.Client.Model.PriceEstimate()).ToList());
             });
 
@@ -171,13 +171,33 @@ public class ModDescriptionServiceTests
             .And.Contain("uid", "000000000001").And.NotContainKey("color");
     }
 
-    private static string TwoSlotInventoryNbt()
+    [Test]
+    public async Task PricePaidWithoutItemUidsReturnsZeroSummaryWithoutHistoryServices()
+    {
+        SetupSignedOutUser();
+        service.DeserializedCache.LastUpdate = DateTime.UtcNow;
+        var inventory = new InventoryDataWithSettings
+        {
+            ChestName = "Inventory",
+            FullInventoryNbt = TwoSlotInventoryNbt("SKYBLOCK_MENU"),
+            Settings = new DescriptionSetting { Fields = [[DescriptionField.PRICE_PAID]] }
+        };
+
+        var result = (await service.GetModifications(inventory, "player", "")).ToList();
+
+        Assert.That(result[1].Select(mod => mod.Value), Does.Contain($"Price Paid summary: {Coflnet.Sky.Commands.MC.McColorCodes.YELLOW}0"));
+    }
+
+    private static string TwoSlotInventoryNbt(string itemId = "THEORETICAL_HOE_WHEAT_3")
     {
         var hoe = new fNbt.Tags.NbtCompound() {
             new fNbt.Tags.NbtString("id", "minecraft:diamond_hoe"), new fNbt.Tags.NbtByte("Count", 1),
             new fNbt.Tags.NbtCompound("tag") {
-                new fNbt.Tags.NbtCompound("ExtraAttributes") { new fNbt.Tags.NbtString("id", "THEORETICAL_HOE_WHEAT_3") },
-                new fNbt.Tags.NbtCompound("display") { new fNbt.Tags.NbtString("Name", "§9Wheat Hoe") }
+                new fNbt.Tags.NbtCompound("ExtraAttributes") { new fNbt.Tags.NbtString("id", itemId) },
+                new fNbt.Tags.NbtCompound("display") {
+                    new fNbt.Tags.NbtString("Name", "§9Wheat Hoe"),
+                    new fNbt.Tags.NbtList("Lore", new[] { new fNbt.Tags.NbtString(null, "§9RARE") })
+                }
             }
         };
         var nbt = new fNbt.NbtFile(new fNbt.Tags.NbtCompound("") {
@@ -318,7 +338,7 @@ public class ModDescriptionServiceTests
 
         var price = new Coflnet.Sky.Sniper.Client.Model.PriceEstimate { Median = 1000000, ItemKey = "item_key", MedianKey = "median_key" };
 
-        sniperClient.Setup(s => s.GetPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
+        sniperClient.Setup(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
             .Returns<IEnumerable<SaveAuction>, bool>((s, ai) => Task.FromResult(Enumerable.Repeat(price, s.Count()).ToList()));
 
         var res = await service.GetModifications(GetMockInventory(), "test", "test");
@@ -340,7 +360,7 @@ public class ModDescriptionServiceTests
             .ReturnsAsync(new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(System.Net.HttpStatusCode.NoContent, null));
         settingsApi.Setup(api => api.GetSettingWithHttpInfoAsync(It.IsAny<string>(), "userId", It.IsAny<int>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(System.Net.HttpStatusCode.OK, "\"\\\"preview-user\\\"\""));
-        sniperClient.Setup(s => s.GetPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
+        sniperClient.Setup(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
             .Returns<IEnumerable<SaveAuction>, bool>((s, ai) => Task.FromResult(s.Select(_ => new Coflnet.Sky.Sniper.Client.Model.PriceEstimate()).ToList()));
 
         await service.GetModifications(inventory, "test", "test");
@@ -363,7 +383,7 @@ public class ModDescriptionServiceTests
 
         Assert.That(result, Is.Not.Empty);
         Assert.That(result.All(modifications => !modifications.Any()), Is.True);
-        sniperClient.Verify(s => s.GetPrices(It.IsAny<IEnumerable<SaveAuction>>(), It.IsAny<bool>()), Times.Never);
+        sniperClient.Verify(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), It.IsAny<bool>()), Times.Never);
     }
 
     [TearDown]
@@ -375,7 +395,7 @@ public class ModDescriptionServiceTests
         ModDescriptionService.IsDevMode = false;
         settingsApi.Setup(api => api.GetSettingWithHttpInfoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(System.Net.HttpStatusCode.NoContent, null));
-        sniperClient.Setup(s => s.GetPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
+        sniperClient.Setup(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
             .Returns<IEnumerable<SaveAuction>, bool>((s, ai) => Task.FromResult(s.Select(_ => new Coflnet.Sky.Sniper.Client.Model.PriceEstimate()).ToList()));
     }
 
@@ -786,7 +806,7 @@ public class ModDescriptionServiceTests
         if (reverseRecipes)
             recipes.Reverse();
         craftsApi.Setup(api => api.GetAllAsync(It.IsAny<int>(), It.IsAny<CancellationToken>())).ReturnsAsync(recipes);
-        sniperClient.Setup(s => s.GetPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
+        sniperClient.Setup(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
             .Returns<IEnumerable<SaveAuction>, bool>((items, _) => Task.FromResult(items.Select(_ => new Coflnet.Sky.Sniper.Client.Model.PriceEstimate()).ToList()));
 
         await service.GetModifications(inventory, "test", "");
@@ -809,7 +829,7 @@ public class ModDescriptionServiceTests
         {
             Fields = [[DescriptionField.TAG, DescriptionField.NONE, DescriptionField.MEDIAN_KEY, DescriptionField.ITEM_KEY]]
         };
-        sniperClient.Setup(s => s.GetPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
+        sniperClient.Setup(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
             .Returns<IEnumerable<SaveAuction>, bool>((items, _) => Task.FromResult(items.Select(_ =>
                 new Coflnet.Sky.Sniper.Client.Model.PriceEstimate { MedianKey = "median_key", ItemKey = "item_key" }).ToList()));
 
