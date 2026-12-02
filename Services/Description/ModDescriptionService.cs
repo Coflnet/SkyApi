@@ -24,6 +24,7 @@ using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using SkyApi.Services.Description;
 using static Coflnet.Sky.Core.Services.ExoticColorService;
 
@@ -483,6 +484,7 @@ public partial class ModDescriptionService : IDisposable
     /// <returns></returns>
     public async Task<IEnumerable<IEnumerable<DescModification>>> GetModifications(InventoryDataWithSettings inventory, string mcName, string sessionId)
     {
+        ValidateLoreLayout(inventory.Settings?.Fields);
         using var activity = ActivitySource.StartActivity("description.modifications", ActivityKind.Internal);
         activity?.SetTag("description.chest_name", inventory.ChestName?.Truncate(MaxChestNameTagLength));
         if (mcName == "23jxhnny")
@@ -504,28 +506,35 @@ public partial class ModDescriptionService : IDisposable
         {
             // compute descriptions and return everything computed on error
             await ComputeDescriptions(inventory, mcName, sessionId, auctionRepresent, itemTags, result);
-            if (inventory.ChestName != null && inventory.Settings?.HighlightInfo?.Chestname == inventory.ChestName &&
-                (inventory.Settings.HighlightInfo.Position == null ||
-                (inventory.Settings.HighlightInfo?.Position?.Equals(inventory.Position) ?? false)))
+            if (inventory.Settings?.HighlightInfo is { SlotId: >= 0 } highlight &&
+                highlight.SlotId < auctionRepresent.Count && highlight.SlotId < result.Count &&
+                inventory.ChestName != null && highlight.Chestname == inventory.ChestName &&
+                (highlight.Position == null || highlight.Position.Equals(inventory.Position)))
             {
-                // add info about the chestname
-                var slotId = inventory.Settings.HighlightInfo.SlotId;
-                // ensure the result list has enough slots
-                while (result.Count <= slotId)
-                {
-                    result.Add(new List<DescModification>());
-                }
-                result[slotId].Add(new(DescModification.ModType.HIGHLIGHT, 0, inventory.Settings.HighlightInfo.HexColor));
-                Console.WriteLine($"Highlighting {inventory.Settings.HighlightInfo.Chestname} at {inventory.Settings.HighlightInfo.Position} with color {inventory.Settings.HighlightInfo.HexColor}");
+                // Empty slots can share a modification list. Only change the selected slot.
+                result[highlight.SlotId] = [.. result[highlight.SlotId], new(DescModification.ModType.HIGHLIGHT, 0, highlight.HexColor)];
             }
         }
-        catch (Exception e)
+        catch (Exception e) when (e is not CoflnetException { Slug: "invalid_lore_layout" })
         {
             activity?.SetStatus(ActivityStatusCode.Error, e.Message);
             logger.LogError(e, "failed to compute descriptions");
         }
         ApplyCustomSettings(inventory, result);
         return result;
+    }
+
+    private const int MaxLoreFields = 64;
+
+    private static void ValidateLoreLayout(List<List<DescriptionField>>? fields)
+    {
+        if (fields == null)
+            return;
+
+        // Bound both the outer loop and the total number of fields rendered per item.
+        if (fields.Count > MaxLoreFields ||
+            fields.Sum(line => line == null ? MaxLoreFields + 1L : line.Count) > MaxLoreFields)
+            throw new CoflnetException("invalid_lore_layout", $"Lore layouts support up to {MaxLoreFields} lines and {MaxLoreFields} fields in total, with an array of fields for each line");
     }
 
     private static void ApplyCustomSettings(InventoryDataWithSettings inventory, List<List<DescModification>> result)
@@ -537,26 +546,27 @@ public partial class ModDescriptionService : IDisposable
                 item.RemoveAll(m => m.Type == DescModification.ModType.HIGHLIGHT);
             }
         }
-        if (inventory.Settings?.ReplaceAquaWith != null
-        || inventory.Settings?.ReplaceGoldWith != null
-        || inventory.Settings?.ReplaceWhiteWith != null
-        || inventory.Settings?.ReplaceYellowWith != null
-        || inventory.Settings?.ReplaceGrayWith != null)
+        // A replacement is one Minecraft formatting character, so the generated text cannot grow.
+        if (inventory.Settings?.ReplaceAquaWith is { Length: 1 }
+        || inventory.Settings?.ReplaceGoldWith is { Length: 1 }
+        || inventory.Settings?.ReplaceWhiteWith is { Length: 1 }
+        || inventory.Settings?.ReplaceYellowWith is { Length: 1 }
+        || inventory.Settings?.ReplaceGrayWith is { Length: 1 })
         {
             var startTime = DateTime.Now;
             foreach (var item in result)
             {
                 foreach (var mod in item)
                 {
-                    if (!string.IsNullOrEmpty(inventory.Settings?.ReplaceAquaWith))
+                    if (inventory.Settings?.ReplaceAquaWith is { Length: 1 })
                         mod.Value = mod.Value.Replace(McColorCodes.AQUA, "§" + inventory.Settings.ReplaceAquaWith);
-                    if (!string.IsNullOrEmpty(inventory.Settings?.ReplaceGoldWith))
+                    if (inventory.Settings?.ReplaceGoldWith is { Length: 1 })
                         mod.Value = mod.Value.Replace(McColorCodes.GOLD, "§" + inventory.Settings.ReplaceGoldWith);
-                    if (!string.IsNullOrEmpty(inventory.Settings?.ReplaceWhiteWith))
+                    if (inventory.Settings?.ReplaceWhiteWith is { Length: 1 })
                         mod.Value = mod.Value.Replace(McColorCodes.WHITE, "§" + inventory.Settings.ReplaceWhiteWith);
-                    if (!string.IsNullOrEmpty(inventory.Settings?.ReplaceYellowWith))
+                    if (inventory.Settings?.ReplaceYellowWith is { Length: 1 })
                         mod.Value = mod.Value.Replace(McColorCodes.YELLOW, "§" + inventory.Settings.ReplaceYellowWith);
-                    if (!string.IsNullOrEmpty(inventory.Settings?.ReplaceGrayWith))
+                    if (inventory.Settings?.ReplaceGrayWith is { Length: 1 })
                         mod.Value = mod.Value.Replace(McColorCodes.GRAY, "§" + inventory.Settings.ReplaceGrayWith);
                 }
             }
@@ -624,8 +634,11 @@ public partial class ModDescriptionService : IDisposable
         CheckUpToDateCache();
 
         var (userSettings, userInfoTask) = await GetSettingForConid(mcName, sessionId, inventory.Settings);
-        inventory.Settings = inventory.Settings?.Fields != null ? inventory.Settings : userSettings;
-        inventory.Settings ??= DescriptionSetting.Default;
+        if (inventory.Settings?.Fields == null)
+        {
+            inventory.Settings = userSettings ?? DescriptionSetting.Default;
+            ValidateLoreLayout(inventory.Settings.Fields);
+        }
         var pricesTask = inventory.Settings.Disabled ? null
             : GetPrices(auctionRepresent.Select(a => a.auction), NeedsAiValues(inventory.Settings, matchingModifiers.Select(m => m.Modifier)));
         var userInfo = await userInfoTask;
@@ -2128,9 +2141,16 @@ public partial class ModDescriptionService : IDisposable
         {
             throw new CoflnetException("invalid_inventory", "Please only provide `fullInventoryNbt` (hypixel api item bytes format, aka gzipped base64 encoded nbt) or `jsonNbt` (mineflayer or chattriggers json of full inventory)");
         }
-        if (inventory.JsonNbt != null)
+        if (inventory.JsonNbt is object jsonNbt)
         {
-            return ((new InventoryParser().Parse(inventory.JsonNbt) as IEnumerable<SaveAuction>)
+            if (jsonNbt is JValue { Value: string jsonValue })
+                jsonNbt = jsonValue;
+            if (jsonNbt is string json)
+                jsonNbt = JsonConvert.DeserializeObject(json);
+            var slots = jsonNbt as JArray ?? (jsonNbt as JObject)?["slots"] as JContainer;
+            if (slots != null)
+                new NbtReadBudget().ChargeItems(slots.Count);
+            return (new InventoryParser().Parse(jsonNbt)
                     .Select(a => (a, a?.Context?.GetValueOrDefault("lore")?.Split("\n") ?? new string[0])).ToList(), null);
         }
         var nbtString = inventory.FullInventoryNbt;

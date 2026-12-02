@@ -13,6 +13,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Moq;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using NUnit.Framework;
 using System.IO;
 using System.Threading.Tasks;
@@ -171,8 +172,10 @@ public class ModDescriptionServiceTests
             .And.Contain("uid", "000000000001").And.NotContainKey("color");
     }
 
-    [Test]
-    public async Task PricePaidWithoutItemUidsReturnsZeroSummaryWithoutHistoryServices()
+    [TestCase(null, "§e")]
+    [TestCase("b", "§b")]
+    [TestCase("ab", "§e")]
+    public async Task PricePaidWithoutItemUidsReturnsZeroSummaryWithoutHistoryServices(string colorSetting, string expectedColor)
     {
         SetupSignedOutUser();
         service.DeserializedCache.LastUpdate = DateTime.UtcNow;
@@ -180,12 +183,81 @@ public class ModDescriptionServiceTests
         {
             ChestName = "Inventory",
             FullInventoryNbt = TwoSlotInventoryNbt("SKYBLOCK_MENU"),
-            Settings = new DescriptionSetting { Fields = [[DescriptionField.PRICE_PAID]] }
+            Settings = new DescriptionSetting { Fields = [[DescriptionField.PRICE_PAID]], ReplaceYellowWith = colorSetting }
         };
 
         var result = (await service.GetModifications(inventory, "player", "")).ToList();
 
-        Assert.That(result[1].Select(mod => mod.Value), Does.Contain($"Price Paid summary: {Coflnet.Sky.Commands.MC.McColorCodes.YELLOW}0"));
+        Assert.That(result[1].Select(mod => mod.Value), Does.Contain($"Price Paid summary: {expectedColor}0"));
+    }
+
+    [TestCase(-1)]
+    [TestCase(0)]
+    [TestCase(1)]
+    [TestCase(2)]
+    [TestCase(3)]
+    public async Task HighlightOnlySelectsExistingInventorySlots(int slot)
+    {
+        SetupSignedOutUser();
+        service.DeserializedCache.LastUpdate = DateTime.UtcNow;
+        var inventory = new InventoryDataWithSettings
+        {
+            ChestName = "Storage Menu", Version = 2,
+            FullInventoryNbt = TwoSlotInventoryNbt("SKYBLOCK_MENU"),
+            Settings = new DescriptionSetting { Fields = [], Disabled = true,
+                HighlightInfo = new() { Chestname = "Storage Menu", SlotId = slot } }
+        };
+
+        var result = (await service.GetModifications(inventory, "player", "")).ToList();
+
+        Assert.That(result, Has.Count.EqualTo(3)); // two inventory slots and the lore settings panel
+        var highlighted = result.Select((mods, i) => (mods, i))
+            .Where(row => row.mods.Any(mod => mod.Type == DescModification.ModType.HIGHLIGHT)).Select(row => row.i);
+        Assert.That(highlighted, Is.EqualTo(slot is 0 or 1 ? new[] { slot } : Array.Empty<int>()));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void JsonInventoryUsesTheBinarySlotLimit(bool serialize)
+    {
+        var slots = new JArray(Enumerable.Repeat(JValue.CreateNull(), NbtReadBudget.MaxItemsPerPayload));
+        var inventory = new InventoryData
+        {
+            JsonNbt = serialize ? new JObject { ["slots"] = slots }.ToString(Formatting.None) : new JObject { ["slots"] = slots }
+        };
+        Assert.That(service.ConvertToAuctions(inventory), Has.Count.EqualTo(NbtReadBudget.MaxItemsPerPayload));
+
+        slots.Add(JValue.CreateNull());
+        inventory.JsonNbt = serialize ? slots.ToString(Formatting.None) : slots;
+        var exception = Assert.Throws<CoflnetException>(() => service.ConvertToAuctions(inventory));
+        Assert.That(exception.Slug, Is.EqualTo("nbt_too_large"));
+    }
+
+    [TestCase(64, 1, true)]
+    [TestCase(65, 0, false)]
+    [TestCase(2, 33, false)]
+    public async Task LoreLayoutBoundsLinesAndTotalFields(int lines, int fieldsPerLine, bool valid)
+    {
+        SetupSignedOutUser();
+        service.DeserializedCache.LastUpdate = DateTime.UtcNow;
+        var inventory = new InventoryDataWithSettings
+        {
+            ChestName = "Inventory", FullInventoryNbt = TwoSlotInventoryNbt("SKYBLOCK_MENU"),
+            Settings = new DescriptionSetting { Fields = Enumerable.Range(0, lines)
+                .Select(_ => Enumerable.Repeat(DescriptionField.TAG, fieldsPerLine).ToList()).ToList() }
+        };
+
+        if (valid)
+        {
+            var result = (await service.GetModifications(inventory, "player", "")).ToList();
+            Assert.That(result[1].Count(mod => mod.Value.Contains("SKYBLOCK_MENU")), Is.EqualTo(lines));
+        }
+        else
+        {
+            var exception = Assert.ThrowsAsync<CoflnetException>(() => service.GetModifications(inventory, "player", ""));
+            Assert.That(exception.Slug, Is.EqualTo("invalid_lore_layout"));
+            sniperClient.Verify(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), It.IsAny<bool>()), Times.Never);
+        }
     }
 
     private static string TwoSlotInventoryNbt(string itemId = "THEORETICAL_HOE_WHEAT_3")

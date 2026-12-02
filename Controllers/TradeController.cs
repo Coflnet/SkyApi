@@ -1,5 +1,6 @@
 using System.Linq;
 #nullable enable
+using System.ComponentModel.DataAnnotations;
 using System.Threading.Tasks;
 using AutoMapper;
 using Coflnet.Sky.Api.Models;
@@ -103,10 +104,14 @@ public class TradeController : ControllerBase
     /// <summary>
     /// Returns trades based on the given filters
     /// </summary>
+    /// <param name="filters">Trade filters</param>
+    /// <param name="page">Zero-based page number, from 0 to 1000</param>
+    /// <param name="pageSize">Number of trades per page, from 1 to 100</param>
     [Route("trades")]
     [ResponseCache(Duration = 30, Location = ResponseCacheLocation.Any, NoStore = false, VaryByQueryKeys = new string[] { "*" })]
     [HttpGet]
-    public async Task<List<TradeRequest>> GetTrades(Dictionary<string, string>? filters = null, int page = 0, int pageSize = 10)
+    public async Task<List<TradeRequest>> GetTrades(Dictionary<string, string>? filters = null,
+        [Range(0, 1000)] int page = 0, [Range(1, 100)] int pageSize = 10)
     {
         var requests = await tradeApi.ApiTradesGetTradesByFiltersGetAsync(filters, pageSize, page);
         var mapped = mapper.Map<List<TradeRequest>>(requests);
