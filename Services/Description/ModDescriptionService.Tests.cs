@@ -106,6 +106,71 @@ public class ModDescriptionServiceTests
         copy.Chest.HeldSlot.Should().Be(7);
     }
 
+    [Test]
+    public async Task BinaryDescriptionRequestKeepsPublishedItemAttributesAndPricingAuctionsIndependent()
+    {
+        var boots = new fNbt.Tags.NbtCompound {
+            new fNbt.Tags.NbtString("id", "minecraft:leather_boots"),
+            new fNbt.Tags.NbtByte("Count", 1),
+            new fNbt.Tags.NbtCompound("tag") {
+                new fNbt.Tags.NbtCompound("ExtraAttributes") {
+                    new fNbt.Tags.NbtString("id", "SPEED_WITHER_BOOTS"),
+                    new fNbt.Tags.NbtString("uuid", "00000000-0000-0000-0000-000000000001"),
+                    new fNbt.Tags.NbtString("modifier", "fierce"),
+                    new fNbt.Tags.NbtInt("hot_potato_count", 10),
+                    new fNbt.Tags.NbtCompound("enchantments") { new fNbt.Tags.NbtInt("growth", 5) }
+                },
+                new fNbt.Tags.NbtCompound("display") {
+                    new fNbt.Tags.NbtString("Name", "§6Maxor's Boots"),
+                    new fNbt.Tags.NbtInt("color", 0x123456),
+                    new fNbt.Tags.NbtList("Lore", new[] { new fNbt.Tags.NbtString(null, "§6LEGENDARY BOOTS") })
+                }
+            }
+        };
+        var menu = new fNbt.Tags.NbtCompound {
+            new fNbt.Tags.NbtString("id", "minecraft:nether_star"),
+            new fNbt.Tags.NbtByte("Count", 1),
+            new fNbt.Tags.NbtCompound("tag") {
+                new fNbt.Tags.NbtCompound("ExtraAttributes") { new fNbt.Tags.NbtString("id", "SKYBLOCK_MENU") },
+                new fNbt.Tags.NbtCompound("display") { new fNbt.Tags.NbtString("Name", "§aSkyBlock Menu") }
+            }
+        };
+        var nbt = new fNbt.NbtFile(new fNbt.Tags.NbtCompound("") {
+            new fNbt.Tags.NbtList("i", new[] { new fNbt.Tags.NbtCompound(), boots, menu }) });
+        using var stream = new MemoryStream();
+        nbt.SaveToStream(stream, fNbt.NbtCompression.GZip);
+        var inventory = new InventoryDataWithSettings
+        {
+            ChestName = "Inventory",
+            FullInventoryNbt = Convert.ToBase64String(stream.ToArray()),
+            Settings = new DescriptionSetting { Fields = [[DescriptionField.TAG]] }
+        };
+        service.DeserializedCache.LastUpdate = DateTime.UtcNow;
+        UpdateMessage produced = null;
+        stateUpdates.Setup(s => s.Produce("player", It.IsAny<UpdateMessage>())).Callback<string, UpdateMessage>((_, m) => produced = m);
+        SaveAuction pricedBoots = null;
+        sniperClient.Setup(s => s.GetPrices(It.IsAny<IEnumerable<SaveAuction>>(), It.IsAny<bool>()))
+            .Returns<IEnumerable<SaveAuction>, bool>((auctions, _) =>
+            {
+                var slots = auctions.ToList();
+                pricedBoots = slots[1];
+                return Task.FromResult(slots.Select(_ => new Coflnet.Sky.Sniper.Client.Model.PriceEstimate()).ToList());
+            });
+
+        var descriptions = (await service.GetModifications(inventory, "player", "")).ToList();
+
+        descriptions.Should().HaveCount(3);
+        descriptions[0].Should().BeEmpty();
+        descriptions[1].Single().Value.Should().Contain("SPEED_WITHER_BOOTS");
+        pricedBoots.Reforge.Should().Be(ItemReferences.Reforge.Fierce);
+        pricedBoots.FlatenedNBT.Should().Contain("hpc", "10").And.Contain("color", "18:52:86");
+        var publishedBoots = produced.Chest.Items[1];
+        publishedBoots.Tag.Should().Be("SPEED_WITHER_BOOTS");
+        publishedBoots.Enchantments.Should().Contain("growth", (byte)5);
+        publishedBoots.ExtraAttributes.Should().Contain("modifier", "fierce").And.Contain("hot_potato_count", 10)
+            .And.Contain("uid", "000000000001").And.NotContainKey("color");
+    }
+
     private static string TwoSlotInventoryNbt()
     {
         var hoe = new fNbt.Tags.NbtCompound() {
@@ -294,13 +359,11 @@ public class ModDescriptionServiceTests
             .ReturnsAsync(new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(System.Net.HttpStatusCode.NoContent, null));
         settingsApi.Setup(api => api.GetSettingWithHttpInfoAsync(It.IsAny<string>(), "userId", It.IsAny<int>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(System.Net.HttpStatusCode.OK, "\"\\\"preview-user\\\"\""));
-        sniperClient.Setup(s => s.GetPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
-            .Returns<IEnumerable<SaveAuction>, bool>((s, ai) => Task.FromResult(s.Select(_ => new Coflnet.Sky.Sniper.Client.Model.PriceEstimate { Median = 100 }).ToList()));
-
         var result = (await service.GetModifications(inventory, "test", "test")).ToList();
 
         Assert.That(result, Is.Not.Empty);
         Assert.That(result.All(modifications => !modifications.Any()), Is.True);
+        sniperClient.Verify(s => s.GetPrices(It.IsAny<IEnumerable<SaveAuction>>(), It.IsAny<bool>()), Times.Never);
     }
 
     [TearDown]

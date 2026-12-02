@@ -40,10 +40,11 @@ public class FishFamilyCalculator : ICustomModifier
     /// <inheritdoc/>
     public void Modify(ModDescriptionService.PreRequestContainer preRequest)
     {
-        var nbt = NBT.File(Convert.FromBase64String(preRequest.inventory.FullInventoryNbt));
+        if (preRequest.ItemTags == null)
+            return;
         var existing = preRequest.auctionRepresent.Take(5 * 9).Where(a => a.auction?.Tag != null).GroupBy(a => a.auction.Tag)
             .Select(g => g.First()).ToDictionary(x => x.auction.Tag);
-        var auctionRepresent = nbt.RootTag.Get<NbtList>("i").Select(t =>
+        var auctionRepresent = preRequest.ItemTags.Select(t =>
         {
             var compound = t as NbtCompound;
             var name = NBT.GetName(compound);

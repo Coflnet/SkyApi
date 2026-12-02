@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Runtime.CompilerServices;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -316,12 +315,13 @@ public partial class ModDescriptionService : IDisposable
     /// <param name="auctionRepresent">Already parsed descriptions whose canonical item IDs should be forwarded.</param>
     /// <returns>A list of processed <see cref="Item"/> objects with descriptions applied.</returns>
     public List<Item> ProduceInventory(InventoryData inventoryData, string playerId, string userId, List<(SaveAuction auction, string[] desc)> auctionRepresent = null)
+        => PublishInventory(inventoryData, playerId, userId, InventoryToItems(inventoryData, auctionRepresent));
+
+    private List<Item> PublishInventory(InventoryData inventoryData, string playerId, string userId, List<Item> items)
     {
         try
         {
-            var items = InventoryToItems(inventoryData, auctionRepresent);
             ahListChecker.CheckItems(items, playerId);
-            var inventoryhash = SHA256.Create().ComputeHash(Encoding.UTF8.GetBytes(inventoryData.FullInventoryNbt));
             // anonymous player only ineresting if ah contains seller
             if (playerId == null && !items.Any(i => i?.Description?.Contains("Seller") ?? false))
                 return items;
@@ -331,7 +331,7 @@ public partial class ModDescriptionService : IDisposable
         catch (Exception e) when (e is not OutOfMemoryException)
         {
             logger.LogError(e, "failed to parse inventory");
-            foreach (var item in InventoryToItems(inventoryData))
+            foreach (var item in items)
             {
                 try
                 {
@@ -377,12 +377,15 @@ public partial class ModDescriptionService : IDisposable
 
     internal List<Item> InventoryToItems(InventoryData modDescription, List<(SaveAuction auction, string[] desc)> auctionRepresent = null)
     {
-        // Reuse the description parser for special shard IDs; preserve other inventory IDs.
-        auctionRepresent ??= ConvertToAuctions(modDescription);
-        var budget = new NbtReadBudget();
-        var items = NBT.File(Convert.FromBase64String(modDescription.FullInventoryNbt), budget).RootTag.Get<NbtList>("i")
-            ?? throw new CoflnetException("invalid_nbt", "The NBT data is malformed");
-        budget.ChargeItems(items.Count);
+        NbtList items = null;
+        if (auctionRepresent == null)
+            (auctionRepresent, items) = ParseInventory(modDescription, keepItemTags: true);
+        items ??= ReadItemTags(modDescription.FullInventoryNbt, new NbtReadBudget());
+        return InventoryItems(items, auctionRepresent);
+    }
+
+    private List<Item> InventoryItems(NbtList items, List<(SaveAuction auction, string[] desc)> auctionRepresent)
+    {
         var failures = new NbtItemFailures();
         var petInfo = new ParsedPetInfoAllowance();
         var result = new List<Item>(items.Count);
@@ -486,7 +489,7 @@ public partial class ModDescriptionService : IDisposable
         {
             logger.LogInformation("23jxhnny content: " + JsonConvert.SerializeObject(inventory));
         }
-        var auctionRepresent = ConvertToAuctions(inventory);
+        var (auctionRepresent, itemTags) = ParseInventory(inventory, keepItemTags: inventory.ChestName != "Game Menu");
         activity?.SetTag("description.item_count", auctionRepresent.Count);
         var hasSkyblockMenu = auctionRepresent.Any(a => a.auction?.Tag == "SKYBLOCK_MENU");
         if (inventory.ChestName == "Game Menu" || !hasSkyblockMenu)
@@ -500,7 +503,7 @@ public partial class ModDescriptionService : IDisposable
         try
         {
             // compute descriptions and return everything computed on error
-            await ComputeDescriptions(inventory, mcName, sessionId, auctionRepresent, result);
+            await ComputeDescriptions(inventory, mcName, sessionId, auctionRepresent, itemTags, result);
             if (inventory.ChestName != null && inventory.Settings?.HighlightInfo?.Chestname == inventory.ChestName &&
                 (inventory.Settings.HighlightInfo.Position == null ||
                 (inventory.Settings.HighlightInfo?.Position?.Equals(inventory.Position) ?? false)))
@@ -571,6 +574,7 @@ public partial class ModDescriptionService : IDisposable
         /// The auction representations derived from the inventory NBT.
         /// </summary>
         public List<(SaveAuction auction, string[] desc)>? auctionRepresent;
+        internal NbtList? ItemTags;
         /// <summary>
         /// The resulting description modifications per auction.
         /// </summary>
@@ -594,12 +598,13 @@ public partial class ModDescriptionService : IDisposable
         internal readonly TaskCompletionSource<string?> userIdSource = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
-    private async Task ComputeDescriptions(InventoryDataWithSettings inventory, string mcName, string sessionId, List<(SaveAuction auction, string[] desc)> auctionRepresent, List<List<DescModification>> result)
+    private async Task ComputeDescriptions(InventoryDataWithSettings inventory, string mcName, string sessionId, List<(SaveAuction auction, string[] desc)> auctionRepresent, NbtList? itemTags, List<List<DescModification>> result)
     {
         var matchingModifiers = GetMatchingModifiers(inventory.ChestName);
         var preRequest = new PreRequestContainer()
         {
             auctionRepresent = auctionRepresent,
+            ItemTags = itemTags,
             result = result,
             inventory = inventory,
             mcName = mcName,
@@ -615,21 +620,25 @@ public partial class ModDescriptionService : IDisposable
                 logger.LogError(e, "failed to use custom pre modifier " + item.ChestName);
             }
         }
+        preRequest.ItemTags = null;
         CheckUpToDateCache();
 
         var (userSettings, userInfoTask) = await GetSettingForConid(mcName, sessionId, inventory.Settings);
         inventory.Settings = inventory.Settings?.Fields != null ? inventory.Settings : userSettings;
         inventory.Settings ??= DescriptionSetting.Default;
-        var pricesTask = GetPrices(auctionRepresent.Select(a => a.auction), NeedsAiValues(inventory.Settings, matchingModifiers.Select(m => m.Modifier)));
+        var pricesTask = inventory.Settings.Disabled ? null
+            : GetPrices(auctionRepresent.Select(a => a.auction), NeedsAiValues(inventory.Settings, matchingModifiers.Select(m => m.Modifier)));
         var userInfo = await userInfoTask;
         preRequest.userIdSource.TrySetResult(userInfo.UserId);
 
         List<Item> items = new();
-        using (ActivitySource.StartActivity("inventory.publish", ActivityKind.Internal))
+        if (itemTags != null)
         {
+            using var publishActivity = ActivitySource.StartActivity("inventory.publish", ActivityKind.Internal);
             try
             {
-                items = ProduceInventory(inventory, mcName, userInfo.UserId, auctionRepresent);
+                items = PublishInventory(inventory, mcName, userInfo.UserId, InventoryItems(itemTags, auctionRepresent));
+                itemTags = null;
                 if (!string.IsNullOrEmpty(userInfo.UserId) && goalService != null)
                     await goalService.OnInventory(userInfo.UserId, mcName, items, inventory.ForceGoalRefresh, inventory.Settings,
                         auctionRepresent.Select(a => a.auction?.Tag).ToList());
@@ -640,7 +649,7 @@ public partial class ModDescriptionService : IDisposable
             }
         }
 
-        if (inventory.Settings.Disabled)
+        if (pricesTask == null)
         {
             result.AddRange(Enumerable.Repeat(new List<DescModification>(), auctionRepresent.Count));
             if (inventory.Version >= 2 && (inventory.ChestName?.EndsWith("Menu") ?? false))
@@ -2109,6 +2118,9 @@ public partial class ModDescriptionService : IDisposable
     /// <param name="inventory"></param>
     /// <returns></returns>
     public List<(SaveAuction auction, string[] desc)> ConvertToAuctions(InventoryData inventory)
+        => ParseInventory(inventory, keepItemTags: false).Auctions;
+
+    private (List<(SaveAuction auction, string[] desc)> Auctions, NbtList ItemTags) ParseInventory(InventoryData inventory, bool keepItemTags)
     {
         if (inventory.JsonNbt != null && inventory.FullInventoryNbt != null)
         {
@@ -2116,15 +2128,15 @@ public partial class ModDescriptionService : IDisposable
         }
         if (inventory.JsonNbt != null)
         {
-            return (new InventoryParser().Parse(inventory.JsonNbt) as IEnumerable<SaveAuction>)
-                    .Select(a => (a, a?.Context?.GetValueOrDefault("lore")?.Split("\n") ?? new string[0])).ToList();
+            return ((new InventoryParser().Parse(inventory.JsonNbt) as IEnumerable<SaveAuction>)
+                    .Select(a => (a, a?.Context?.GetValueOrDefault("lore")?.Split("\n") ?? new string[0])).ToList(), null);
         }
         var nbtString = inventory.FullInventoryNbt;
         if (inventory.ChestName == "Obsidian Chest")
         {
             Console.WriteLine("Obsidian Chest received: " + nbtString.Truncate(MaxLoggedChestNbtLength));
         }
-        return GetAuctionsFromNbt(nbtString);
+        return ParseBinaryInventory(nbtString, new NbtReadBudget(), keepItemTags);
     }
 
     /// <summary>
@@ -2142,19 +2154,28 @@ public partial class ModDescriptionService : IDisposable
     /// Throws a <see cref="CoflnetException"/> (nbt_too_large, invalid_nbt) when the budget is exceeded or the data is malformed.
     /// </summary>
     public List<(SaveAuction auction, string[] desc)> GetAuctionsFromNbt(string nbtString, NbtReadBudget budget)
+        => ParseBinaryInventory(nbtString, budget, keepItemTags: false).Auctions;
+
+    private static NbtList ReadItemTags(string encoded, NbtReadBudget budget)
     {
-        var tagsBefore = budget.RemainingTags;
-        var nbt = NBT.File(Convert.FromBase64String(nbtString), budget);
-        // flattened entries are derived objects like tags, together with the decoded tags they stay within the per-payload limit
-        var derivedAllowed = NbtReadBudget.MaxTagsPerPayload - (tagsBefore - budget.RemainingTags);
+        var nbt = NBT.File(Convert.FromBase64String(encoded), budget);
         var items = nbt.RootTag.Get<NbtList>("i") ?? throw new CoflnetException("invalid_nbt", "The NBT data is malformed");
         budget.ChargeItems(items.Count);
+        return items;
+    }
+
+    private (List<(SaveAuction auction, string[] desc)> Auctions, NbtList ItemTags) ParseBinaryInventory(string nbtString, NbtReadBudget budget, bool keepItemTags)
+    {
+        var tagsBefore = budget.RemainingTags;
+        var items = ReadItemTags(nbtString, budget);
+        // Flattened entries share the per-payload limit with the decoded tags.
+        var derivedAllowed = NbtReadBudget.MaxTagsPerPayload - (tagsBefore - budget.RemainingTags);
         var failures = new NbtItemFailures();
         var auctionRepresent = new List<(SaveAuction auction, string[] desc)>(items.Count);
         long derived = 0;
         for (var index = 0; index < items.Count; index++)
         {
-            var parsed = ParseNbtItemOrNull(items[index], index, failures);
+            var parsed = ParseNbtItemOrNull(items[index], index, failures, keepItemTags);
             auctionRepresent.Add(parsed);
             var entries = parsed.auction?.FlatenedNBT?.Count ?? 0;
             derived += entries;
@@ -2163,14 +2184,14 @@ public partial class ModDescriptionService : IDisposable
             budget.ChargeDerivedTags(entries);
         }
         failures.Log(logger, "auction", items.Count);
-        return auctionRepresent;
+        return (auctionRepresent, keepItemTags ? items : null);
     }
 
-    private (SaveAuction auction, string[] desc) ParseNbtItemOrNull(NbtTag item, int index, NbtItemFailures failures)
+    private (SaveAuction auction, string[] desc) ParseNbtItemOrNull(NbtTag item, int index, NbtItemFailures failures, bool keepItemTags)
     {
         try
         {
-            return ParseNbtItem((NbtCompound)item);
+            return ParseNbtItem((NbtCompound)item, keepItemTags);
         }
         catch (Exception e) when (e is not OutOfMemoryException)
         {
@@ -2179,7 +2200,7 @@ public partial class ModDescriptionService : IDisposable
         }
     }
 
-    private (SaveAuction auction, string[] desc) ParseNbtItem(NbtCompound compound)
+    private (SaveAuction auction, string[] desc) ParseNbtItem(NbtCompound compound, bool keepItemTags)
     {
         if (compound.Count == 0)
             return (null, new string[0]);
@@ -2239,7 +2260,8 @@ public partial class ModDescriptionService : IDisposable
             return (null, []); // hidden gui decoration with an id but no name (hide_tooltip)
         var auction = new SaveAuction();
         auction.Context = new Dictionary<string, string>();
-        NBT.FillFromTag(auction, compound, true);
+        // FillFromTag rewrites ExtraAttributes. Keep the decoded slot intact for PlayerState.
+        NBT.FillFromTag(auction, keepItemTags ? (NbtCompound)compound.Clone() : compound, true);
         if (auction.ItemName == "§a§lYour Score Summary")
         {
             // dungeon completion menu
