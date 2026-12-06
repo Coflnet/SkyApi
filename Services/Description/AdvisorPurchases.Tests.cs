@@ -249,6 +249,20 @@ public class AdvisorPurchasesTests
         api.Verify(a => a.RecommendationPlayerPlayerIdFocusStoredGetAsync("n5", 0, It.IsAny<CancellationToken>()), Times.Once);
     }
 
+    /// <summary>Regression: when the name cache is full a new account is not admitted, so the per account name cap can not be skipped.</summary>
+    [Test]
+    public async Task FullNameCache_DoesNotAdmitNewAccounts()
+    {
+        purchases = new AdvisorPurchases(api.Object, verified.Object, cookies.Object, time, NullLogger<AdvisorPurchases>.Instance, maxEntries: 2);
+
+        await purchases.GetOpen("u1", "n1", "bazaar");
+        await purchases.GetOpen("u2", "n2", "bazaar");
+        await purchases.GetOpen("u3", "n3", "bazaar");
+
+        api.Verify(a => a.RecommendationPlayerPlayerIdFocusStoredGetAsync("n2", 0, It.IsAny<CancellationToken>()), Times.Once);
+        api.Verify(a => a.RecommendationPlayerPlayerIdFocusStoredGetAsync("n3", 0, It.IsAny<CancellationToken>()), Times.Never);
+    }
+
     /// <summary>The open order count is a placeholder until PlayerState client 0.28.0 carries StepPurchase.OnOrder: update this test when wiring it.</summary>
     [Test]
     public void OnOrderOf_IsNullUntilTheClientCarriesIt()
@@ -313,6 +327,22 @@ public class AdvisorPurchasesTests
     public void BuyCost_InstantCheaper_ShowsNegativeDifference()
         => BazaarBuyCost.Of(Prices(110, 100), "MOONDEW", 10).ExtraText.Should().Be("-9%, -100");
 
+    /// <summary>Regression: an order total of 0 or an instant buy above ten times the order shows no prices.</summary>
+    [TestCase(0.01, 1.0, 12)]
+    [TestCase(100, 1_001, 1)]
+    public void BuyCost_ImplausiblePrices_AreNone(double sellPrice, double buyPrice, long amount)
+        => BazaarBuyCost.Of(Prices(sellPrice, buyPrice), "MOONDEW", amount).Should().Be(BazaarBuyCost.None);
+
+    /// <summary>Regression: the percent text is capped and huge totals never overflow.</summary>
+    [Test]
+    public void BuyCost_PercentCapped_NoOverflow()
+    {
+        new BazaarBuyCost(1, 100_000).ExtraPercentText.Should().Be(">999%");
+        new BazaarBuyCost(1, long.MaxValue).ExtraPercent.Should().Be(1000);
+        BazaarBuyCost.Of(Prices(1e300, 1e300), "MOONDEW", 12).Should().Be(BazaarBuyCost.None);
+        BazaarBuyCost.Of(Prices(100, 1_000), "MOONDEW", 1).ExtraPercentText.Should().Be("+900%");
+    }
+
     private static List<LoreComponent> Components(IEnumerable<DescModification> lines)
         => lines.Select(l => l.Value).Where(v => v.StartsWith("[")).SelectMany(v => System.Text.Json.JsonSerializer.Deserialize<List<LoreComponent>>(v)).ToList();
 
@@ -366,6 +396,7 @@ public class AdvisorPurchasesTests
 
         Texts(lines).Should().Equal("For your advisor task:", "● Moondew: Waiting for your buy order: 5 left · buy the rest now for 560.0K (+12%)");
         Components(lines).Single().OnClick.Should().Be("/cofl bazaarsearch Moondew");
+        Components(lines).Single().Hover.Should().Contain(AdvisorPanel.CancelOrderNote);
     }
 
     /// <summary>Without an amount the entry only searches.</summary>
@@ -681,6 +712,82 @@ public class AdvisorPurchasesTests
 
         IsHighlighted(data, 16).Should().BeTrue();
         PanelText(data).Should().Contain("Custom Amount -> enter 12");
+    }
+
+    private static DataContainer WithProducts(DataContainer data, params string[] tags)
+    {
+        data.bazaarPrices = tags.ToImmutableDictionary(t => t, _ => new Coflnet.Sky.Bazaar.Client.Model.ItemPrice { SellPrice = 10, BuyPrice = 11 });
+        return data;
+    }
+
+    /// <summary>Regression: the Instant Buy screen of a longer named item ("Moondew Block") is not the advisor item's, nothing is filled.</summary>
+    [Test]
+    public async Task Modifier_InstantBuyScreenOfLongerName_IsNotFilled()
+    {
+        Stored(Step("todo", "MOONDEW", "Moondew", 12, "bazaar"));
+        var modifier = await LoadedModifier();
+        var data = GuideScreen("Moondew Block ➜ Instant Buy", (16, "§aCustom Amount", null));
+
+        modifier.Apply(data);
+
+        IsHighlighted(data, 16).Should().BeFalse();
+        PanelText(data).Should().NotContain("Custom Amount -> enter");
+    }
+
+    /// <summary>Regression: a product page showing another product in its item slot is not offered, even when its title contains the name.</summary>
+    [Test]
+    public async Task Modifier_ProductPageOfOtherProduct_IsNotOffered()
+    {
+        Stored(Step("todo", "MOONDEW", "Moondew", 12, "bazaar"));
+        var modifier = await LoadedModifier();
+        var data = WithProducts(GuideScreen("Farming ➜ Moondew Block", (10, "§aBuy Instantly", null), (13, "§aMoondew Block", "MOONDEW_BLOCK"), (15, "§6Create Buy Order", null)),
+            "MOONDEW", "MOONDEW_BLOCK");
+
+        modifier.Apply(data);
+
+        IsHighlighted(data, 10).Should().BeFalse();
+        IsHighlighted(data, 15).Should().BeFalse();
+    }
+
+    /// <summary>Regression: the Confirm Instant Buy screen of another product is not guided as the advisor's purchase.</summary>
+    [TestCase("MOONDEW", "Moondew", true)]
+    [TestCase("MOONDEW_BLOCK", "Moondew Block", false)]
+    public async Task Modifier_ConfirmInstantBuy_OnlyForTheItem(string tag, string name, bool guided)
+    {
+        Stored(Step("todo", "MOONDEW", "Moondew", 12, "bazaar"));
+        var modifier = await LoadedModifier();
+        var data = WithProducts(GuideScreen("Confirm Instant Buy", (13, name, tag), (11, "Confirm", null)), "MOONDEW", "MOONDEW_BLOCK");
+
+        modifier.Apply(data);
+
+        PanelText(data).Contains("Confirm the purchase").Should().Be(guided);
+    }
+
+    /// <summary>Regression: confirming a purchase of the advisor item drops the loaded purchases, the next bazaar screen reads a fresh snapshot.</summary>
+    [TestCase("Confirm Buy Order")]
+    [TestCase("Confirm Instant Buy")]
+    public async Task Modifier_ConfirmOfAdvisorItem_RefreshesSnapshot(string title)
+    {
+        Stored(Step("todo", "MOONDEW", "Moondew", 12, "bazaar"));
+        var modifier = await LoadedModifier();
+
+        modifier.Apply(WithProducts(GuideScreen(title, (13, "Moondew", "MOONDEW")), "MOONDEW"));
+
+        purchases.GetCachedOpen("u1", "Ekwav", "bazaar").Purchases.Should().BeEmpty();
+        await purchases.GetOpen("u1", "Ekwav", "bazaar");
+        ApiCalls(Times.Exactly(2));
+    }
+
+    /// <summary>A confirm screen of another product keeps the loaded purchases.</summary>
+    [Test]
+    public async Task Modifier_ConfirmOfOtherProduct_KeepsCache()
+    {
+        Stored(Step("todo", "MOONDEW", "Moondew", 12, "bazaar"));
+        var modifier = await LoadedModifier();
+
+        modifier.Apply(WithProducts(GuideScreen("Confirm Buy Order", (13, "Moondew Block", "MOONDEW_BLOCK")), "MOONDEW", "MOONDEW_BLOCK"));
+
+        purchases.GetCachedOpen("u1", "Ekwav", "bazaar").Purchases.Should().HaveCount(1);
     }
 
     /// <summary>While the buy order fills, the guide only offers buying the rest instantly.</summary>

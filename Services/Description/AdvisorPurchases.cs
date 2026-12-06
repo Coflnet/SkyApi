@@ -58,6 +58,9 @@ public interface IAdvisorPurchases
 
     /// <summary>Open purchases already loaded by <see cref="GetOpen"/>, no network. Empty when not loaded or expired.</summary>
     AdvisorOpen GetCachedOpen(string userId, string mcName, string market);
+
+    /// <summary>Drops the loaded purchases of the name, the next <see cref="GetOpen"/> reads a fresh snapshot.</summary>
+    void Forget(string userId, string mcName);
 }
 
 /// <summary>Who may see the advisor in descriptions: prem+ with a running subscription.</summary>
@@ -97,8 +100,8 @@ public class AdvisorPurchases : IAdvisorPurchases
     private readonly IBoosterCookieService cookies;
     private readonly TimeProvider time;
     private readonly ILogger<AdvisorPurchases> logger;
-    private readonly MemoryCache cache = new(new MemoryCacheOptions { SizeLimit = MaxEntries });
-    private readonly MemoryCache names = new(new MemoryCacheOptions { SizeLimit = MaxEntries });
+    private readonly MemoryCache cache;
+    private readonly MemoryCache names;
     private readonly object flightLock = new();
     private readonly object namesLock = new();
 
@@ -111,7 +114,15 @@ public class AdvisorPurchases : IAdvisorPurchases
 
     /// <summary>Creates the service.</summary>
     public AdvisorPurchases(IRecommendationApi api, IVerifiedMcNames verified, IBoosterCookieService cookies, TimeProvider time, ILogger<AdvisorPurchases> logger)
+        : this(api, verified, cookies, time, logger, MaxEntries)
     {
+    }
+
+    /// <summary>Creates the service with smaller caches (tests).</summary>
+    internal AdvisorPurchases(IRecommendationApi api, IVerifiedMcNames verified, IBoosterCookieService cookies, TimeProvider time, ILogger<AdvisorPurchases> logger, int maxEntries)
+    {
+        cache = new(new MemoryCacheOptions { SizeLimit = maxEntries });
+        names = new(new MemoryCacheOptions { SizeLimit = maxEntries });
         this.api = api;
         this.verified = verified;
         this.cookies = cookies;
@@ -136,6 +147,13 @@ public class AdvisorPurchases : IAdvisorPurchases
         if (flight.Task is not { IsCompletedSuccessfully: true } done || flight.Expires <= time.GetUtcNow())
             return AdvisorOpen.None;
         return View(done.Result, market);
+    }
+
+    /// <inheritdoc/>
+    public void Forget(string userId, string mcName)
+    {
+        if (IsValid(userId, mcName))
+            cache.Remove(FlightKey(userId, mcName));
     }
 
     private static bool IsValid(string userId, string mcName) => !string.IsNullOrWhiteSpace(mcName) && !string.IsNullOrEmpty(userId);
@@ -213,20 +231,24 @@ public class AdvisorPurchases : IAdvisorPurchases
     private static AdvisorOpen View(Loaded loaded, string market)
         => new(loaded.Open.Where(p => string.Equals(p.Market, market, StringComparison.OrdinalIgnoreCase)).ToList(), loaded.Cookie);
 
-    /// <summary>One account may only use a few names, so it can not fill the caches.</summary>
+    /// <summary>One account may only use a few names, so it can not fill the caches. Not admitted while the name cache is full.</summary>
     private bool Admit(string userId, string mcName)
     {
         var name = mcName.ToLowerInvariant();
         lock (namesLock)
         {
-            var seen = names.GetOrCreate(userId, entry =>
-            {
-                entry.Size = 1;
-                entry.SlidingExpiration = NamesFor;
-                return new HashSet<string>();
-            });
-            return seen.Contains(name) || (seen.Count < MaxNamesPerUser && seen.Add(name));
+            var seen = NamesOf(userId);
+            return seen != null && (seen.Contains(name) || (seen.Count < MaxNamesPerUser && seen.Add(name)));
         }
+    }
+
+    /// <summary>The names the user looked up, null when the cache is full and could not keep a new set (the cap would not hold).</summary>
+    private HashSet<string> NamesOf(string userId)
+    {
+        if (names.TryGetValue(userId, out HashSet<string> seen))
+            return seen;
+        names.Set(userId, new HashSet<string>(), new MemoryCacheEntryOptions { Size = 1, SlidingExpiration = NamesFor });
+        return names.TryGetValue(userId, out seen) ? seen : null;
     }
 }
 

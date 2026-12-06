@@ -11,6 +11,8 @@ namespace Coflnet.Sky.Api.Services.Description;
 /// <see cref="ItemPrice.BuyPrice"/> the lowest sell offer, i.e. what an instant buy pays per unit
 /// (see <see cref="DataContainer.GetItemprice(string, bool)"/> and <see cref="BazaarPriceSelector"/>).
 /// The instant cost is amount × the lowest offer: a large instant buy walks up the book and pays a bit more.
+/// Implausible prices (an order total of 0, an instant buy above <see cref="MaxSpread"/> times the order) give
+/// <see cref="None"/>, so nothing misleading is shown.
 /// </summary>
 /// <param name="Order">Approximate cost of a buy order, null without a buy order price</param>
 /// <param name="Instant">Cost of buying instantly, null without a sell offer</param>
@@ -19,22 +21,34 @@ public sealed record BazaarBuyCost(long? Order, long? Instant)
     /// <summary>No price known.</summary>
     public static readonly BazaarBuyCost None = new(null, null);
 
+    /// <summary>An instant buy costing more than this many times the order means a broken or empty book.</summary>
+    internal const int MaxSpread = 10;
+    private const int MaxPercent = 999;
+
     /// <summary>Costs of <paramref name="amount"/> of the item, <see cref="None"/> without an amount or a price.</summary>
     public static BazaarBuyCost Of(IReadOnlyDictionary<string, ItemPrice> prices, string tag, long amount)
     {
         if (amount <= 0 || tag == null || prices == null || !prices.TryGetValue(tag, out var price) || price == null)
             return None;
-        return new(Total(price.SellPrice, amount), Total(price.BuyPrice, amount));
+        var cost = new BazaarBuyCost(Total(price.SellPrice, amount), Total(price.BuyPrice, amount));
+        return cost.IsPlausible ? cost : None;
     }
 
-    private static long? Total(double unitPrice, long amount) => unitPrice > 0 ? (long)Math.Round(unitPrice * amount) : null;
+    /// <summary>Null without a price, and for totals a long can not hold.</summary>
+    private static long? Total(double unitPrice, long amount)
+    {
+        var total = Math.Round(unitPrice * amount);
+        return unitPrice > 0 && double.IsFinite(total) && total < long.MaxValue ? (long)total : null;
+    }
+
+    private bool IsPlausible => Order is not 0 && !(Order is { } order && Instant is { } instant && instant / (double)order > MaxSpread);
 
     /// <summary>Coins an instant buy costs more than the order, null when a side is missing.</summary>
     public long? Extra => Order is { } order && Instant is { } instant ? instant - order : null;
 
-    /// <summary>The extra cost in percent of the order, null when a side is missing.</summary>
+    /// <summary>The extra cost in percent of the order (at most 1000, so the text can say "&gt;999%"), null when a side is missing.</summary>
     public int? ExtraPercent => Order is long order && order > 0 && Instant is { } instant
-        ? (int)Math.Round((instant - order) * 100.0 / order, MidpointRounding.AwayFromZero)
+        ? (int)Math.Min(Math.Round((instant - (double)order) * 100 / order, MidpointRounding.AwayFromZero), MaxPercent + 1)
         : null;
 
     /// <summary>"~1.2M", null without an order price.</summary>
@@ -44,7 +58,13 @@ public sealed record BazaarBuyCost(long? Order, long? Instant)
     public string InstantText => Instant is { } instant ? BazaarInfo.FormatCoins(instant) : null;
 
     /// <summary>"+12%", null when a side is missing.</summary>
-    public string ExtraPercentText => ExtraPercent is { } percent ? (percent < 0 ? $"{percent}%" : $"+{percent}%") : null;
+    public string ExtraPercentText => ExtraPercent switch
+    {
+        null => null,
+        > MaxPercent => $">{MaxPercent}%",
+        < 0 and var negative => $"{negative}%",
+        var percent => $"+{percent}%"
+    };
 
     /// <summary>"+12%, +150.0K", null when a side is missing.</summary>
     public string ExtraText => Extra is { } extra && ExtraPercentText is { } percent

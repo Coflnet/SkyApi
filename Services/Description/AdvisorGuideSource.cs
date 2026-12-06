@@ -25,6 +25,9 @@ public interface IAdvisorGuideSource : IGoalGuideSource
 
     /// <summary>First actionable step for the screen: the advisor purchase on bazaar screens, otherwise the goal's.</summary>
     GoalGuideContext GetGuideContext(GuideRequest request);
+
+    /// <summary>The player confirms a purchase of the advisor's item: the next bazaar screen loads a fresh snapshot.</summary>
+    void Refresh(GuideRequest request);
 }
 
 /// <summary>
@@ -79,9 +82,17 @@ public class AdvisorGuideSource : IAdvisorGuideSource
             : ToContext(item, BoosterCookieService.HasCookie(request.Settings, open.Cookie));
     }
 
+    /// <inheritdoc/>
+    public void Refresh(GuideRequest request) => advisor.Forget(request.UserId, request.McName);
+
+    /// <summary>The step is an advisor purchase, not a goal step.</summary>
+    internal static bool IsAdvisorStep(GoalGuideContext context) => context?.Step?.Id == AdvisorStepId;
+
     /// <summary>The advisor's buy step, the player chooses between a buy order and buying instantly.</summary>
-    internal static bool OffersInstantBuy(GoalGuideContext context)
-        => context?.Step?.Id == AdvisorStepId && context.Kind == StepKind.BuyOrder;
+    internal static bool OffersInstantBuy(GoalGuideContext context) => IsAdvisorStep(context) && context.Kind == StepKind.BuyOrder;
+
+    /// <summary>The advisor's instant buy of what the player's open buy order has not filled yet.</summary>
+    internal static bool BuysRestOfOrder(GoalGuideContext context) => IsAdvisorStep(context) && context.Kind == StepKind.InstaBuy;
 
     /// <summary>The bazaar and the order screens the goal guide handles, advisor purchases are not guided anywhere else.</summary>
     internal static bool IsBazaarScreen(string chestName)

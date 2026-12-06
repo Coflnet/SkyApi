@@ -79,8 +79,22 @@ public class GoalGuideModifier : ICustomModifier
     {
         if (source is not IAdvisorGuideSource advisorSource)
             return source?.GetGuideContext(data.mcName);
-        var request = new GuideRequest(data.userId, data.mcName, data.inventory?.ChestName, data.accountInfo, data.inventory?.Settings);
-        return advisorSource.GetGuideContext(request);
+        return advisorSource.GetGuideContext(Request(data));
+    }
+
+    private static GuideRequest Request(DataContainer data)
+        => new(data.userId, data.mcName, data.inventory?.ChestName, data.accountInfo, data.inventory?.Settings);
+
+    /// <summary>
+    /// The player is about to buy the advisor's item: forget the loaded purchases so the next bazaar screen reads a
+    /// fresh snapshot (SkyUserState counts the order from chat) instead of the cached amount.
+    /// </summary>
+    private static void RefreshOnConfirm(IGoalGuideSource source, Screen s, GoalGuideContext ctx, DataContainer data)
+    {
+        if (source is not IAdvisorGuideSource advisorSource || !AdvisorGuideSource.IsAdvisorStep(ctx))
+            return;
+        if ((s.Is("Confirm Buy Order") || s.Is("Confirm Instant Buy")) && s.MatchesItem(ctx))
+            advisorSource.Refresh(Request(data));
     }
 
     /// <inheritdoc/>
@@ -90,14 +104,17 @@ public class GoalGuideModifier : ICustomModifier
         {
             if (string.IsNullOrEmpty(data?.mcName) || data.mods == null)
                 return;
-            var ctx = GetContext(sourceFactory(), data);
+            var source = sourceFactory();
+            var ctx = GetContext(source, data);
             if (ctx == null)
                 return;
             var screen = new Screen(data);
+            RefreshOnConfirm(source, screen, ctx, data);
             var guide = ctx.Kind switch
             {
                 StepKind.BuyOrder when AdvisorGuideSource.OffersInstantBuy(ctx) => OrderOrInstant(screen, ctx, data),
                 StepKind.BuyOrder => BuyOrder(screen, ctx, data),
+                StepKind.InstaBuy when AdvisorGuideSource.BuysRestOfOrder(ctx) => WithCancelOrderNote(InstaBuy(screen, ctx)),
                 StepKind.InstaBuy => InstaBuy(screen, ctx),
                 StepKind.Auction => Auction(screen, ctx),
                 StepKind.Npc => new Guide($"Buy {ctx.Quantity}x {ctx.ItemName} from the NPC" + (string.IsNullOrEmpty(ctx.Step.Note) ? "" : $" ({ctx.Step.Note})")),
@@ -156,6 +173,14 @@ public class GoalGuideModifier : ICustomModifier
         return true;
     }
 
+    /// <summary>Buying the rest of a filling buy order instantly: the order has to be cancelled first.</summary>
+    private static Guide WithCancelOrderNote(Guide guide)
+        => guide with
+        {
+            Hint = guide.Hint + $" {McColorCodes.RED}(cancel your buy order first)",
+            Hover = (guide.Hover == null ? "" : guide.Hover + "\n") + AdvisorPanel.CancelOrderNote
+        };
+
     /// <summary>Same warning as the hud line when the buy price leaves no margin after the sell tax.</summary>
     private static Guide WithMarginWarning(Guide guide, GoalGuideContext ctx)
         => ctx.Kind == StepKind.BuyOrder && BazaarFlipProgress.NoMargin(ctx.Plan, ctx.Step.UnitPrice)
@@ -204,7 +229,7 @@ public class GoalGuideModifier : ICustomModifier
     {
         if (s.IsProductPage && s.IsProductOf(ctx))
             return ChooseHowToBuy(s, ctx, BazaarBuyCost.Of(data.bazaarPrices, ctx.Step.ItemTag, ctx.Quantity));
-        if ((s.IsInstantBuyAmount && s.IsProductOf(ctx)) || s.Is("Confirm Instant Buy"))
+        if ((s.IsInstantBuyAmount && s.IsProductOf(ctx)) || (s.Is("Confirm Instant Buy") && s.MatchesItem(ctx)))
             return InstaBuy(s, ctx);
         return BuyOrder(s, ctx, data);
     }
@@ -417,11 +442,30 @@ public class GoalGuideModifier : ICustomModifier
             return -1;
         }
 
-        /// <summary>Product page / instant buy screen of the item the step is about.</summary>
+        /// <summary>
+        /// Product page / instant buy screen of the item the step is about. A product shown in the item slot decides by
+        /// tag; otherwise a title segment must be exactly the item name ("Enchanted Diamond Block ➜ Instant Buy" is
+        /// not "Enchanted Diamond"), or the item is the tag most items on the screen carry.
+        /// </summary>
         public bool IsProductOf(GoalGuideContext ctx)
-            => TagAt(13) == ctx.Step.ItemTag || title.Contains(Strip(ctx.ItemName ?? "~"), StringComparison.OrdinalIgnoreCase)
-            || (Data.auctionRepresent?.Select(a => a.auction?.Tag).Where(t => !string.IsNullOrEmpty(t))
-                .GroupBy(t => t).OrderByDescending(g => g.Count()).FirstOrDefault()?.Key == ctx.Step.ItemTag && ctx.Step.ItemTag != null);
+        {
+            var shown = TagAt(13);
+            if (shown != null && (shown == ctx.Step.ItemTag || IsBazaarProduct(shown)))
+                return shown == ctx.Step.ItemTag;
+            return TitleNames(ctx.ItemName) || (ctx.Step.ItemTag != null && MostShownTag() == ctx.Step.ItemTag);
+        }
+
+        private bool TitleNames(string itemName)
+        {
+            var name = Strip(itemName).Trim();
+            return name.Length > 0 && title.Split('➜').Any(part => part.Trim().Equals(name, StringComparison.OrdinalIgnoreCase));
+        }
+
+        private string MostShownTag()
+            => Data.auctionRepresent?.Select(a => a.auction?.Tag).Where(t => !string.IsNullOrEmpty(t))
+                .GroupBy(t => t).OrderByDescending(g => g.Count()).FirstOrDefault()?.Key;
+
+        private bool IsBazaarProduct(string tag) => Data.bazaarPrices?.ContainsKey(tag) ?? false;
 
         /// <summary>
         /// Screens without the item in the title: true when the item is shown, or when the screen shows
@@ -435,10 +479,14 @@ public class GoalGuideModifier : ICustomModifier
                 var tag = TagAt(i);
                 if (tag != null && tag == ctx.Step.ItemTag)
                     return true;
+                if (tag != null && IsBazaarProduct(tag))
+                {
+                    // another product whose name contains ours ("Enchanted Diamond Block") is not our item
+                    otherProduct = true;
+                    continue;
+                }
                 if (NameAt(i) is { } n && ctx.ItemName != null && Strip(n).Contains(Strip(ctx.ItemName), StringComparison.OrdinalIgnoreCase))
                     return true;
-                if (tag != null && (Data.bazaarPrices?.ContainsKey(tag) ?? false))
-                    otherProduct = true;
             }
             return !otherProduct;
         }

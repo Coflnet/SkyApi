@@ -10,11 +10,16 @@ namespace Coflnet.Sky.Api.Services.Description;
 /// <summary>
 /// The "For your advisor task:" part of the bazaar panel. Per item: an order entry (same command as the goal flow),
 /// the cost of ordering compared to buying instantly, and an instant buy entry for players who do not want to wait.
-/// While the player's buy order is still filling only buying the rest instantly is offered.
+/// While the player's buy order is still filling only buying the rest instantly is offered. The instant buy entries
+/// search the item on the bazaar (<c>/cofl bazaarsearch</c> fills the bazaar search, the player opens the item from
+/// the results); the guide then offers both ways to buy on the item's page.
 /// </summary>
 internal static class AdvisorPanel
 {
     internal const string Header = "For your advisor task:";
+    /// <summary>Shown wherever buying the rest of a filling buy order instantly is offered.</summary>
+    internal const string CancelOrderNote = "Cancel your open buy order first, or you will end up with extra items";
+    private const string SearchThenBuy = "Click to search it in the bazaar,\nthen open it and Buy Instantly";
     private const int MaxNameLength = 22;
 
     /// <summary>Panel lines, empty when nothing is to do.</summary>
@@ -45,12 +50,12 @@ internal static class AdvisorPanel
         yield return Line($"{McColorCodes.YELLOW}  » buy {item.BuyAmount}x instantly", InstantHover(cost), InstantCommand(item));
     }
 
-    /// <summary>"● Moondew: Waiting for your buy order: 5 left · buy the rest now for 1.4M (+12%)", clicking opens the product page.</summary>
+    /// <summary>"● Moondew: Waiting for your buy order: 5 left · buy the rest now for 1.4M (+12%)", clicking searches the item on the bazaar.</summary>
     private static DescModification Waiting(AdvisorItem item, BazaarBuyCost cost)
     {
         var price = cost.InstantText == null ? "" : $" for {cost.InstantText}" + (cost.ExtraPercentText == null ? "" : $" ({cost.ExtraPercentText})");
         var text = $"§a● §6{Short(item.Name)}{McColorCodes.GRAY}: Waiting for your buy order: {item.OnOrder} left · {McColorCodes.YELLOW}buy the rest now{price}";
-        var hover = "Click to open the bazaar page and buy the rest instantly\nCancel your open buy order as well, or it keeps buying";
+        var hover = SearchThenBuy + "\n" + CancelOrderNote;
         return Line(text, hover, InstantCommand(item));
     }
 
@@ -58,12 +63,12 @@ internal static class AdvisorPanel
         => Line($"§a● §6search {Short(item.Name)}", "Click to search it in the bazaar", InstantCommand(item));
 
     private static string InstantHover(BazaarBuyCost cost)
-        => "Click to open the bazaar page and buy instantly" + (cost.ExtraText == null ? "" : $"\nCosts {cost.ExtraText} compared to the order");
+        => SearchThenBuy + (cost.ExtraText == null ? "" : $"\nCosts {cost.ExtraText} compared to the order");
 
     private static string OrderCommand(AdvisorItem item, bool hasCookie)
         => hasCookie ? $"/cofl bzorder {item.BuyAmount} {item.Search}" : $"/cofl bzorder search {item.BuyAmount} {item.Search}";
 
-    /// <summary>Opens the product page, where the guide offers both ways to buy.</summary>
+    /// <summary>Fills the bazaar search with the item; from the results the player opens its page, where the guide offers both ways to buy.</summary>
     internal static string InstantCommand(AdvisorItem item) => $"/cofl bazaarsearch {item.Search}";
 
     private static string Short(string name) => name.Truncate(MaxNameLength);

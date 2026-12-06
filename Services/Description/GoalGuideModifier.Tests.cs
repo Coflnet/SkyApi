@@ -108,6 +108,41 @@ public class GoalGuideModifierTests
             Panel(data).Should().Contain("enter how many you need");
     }
 
+    /// <summary>Regression: the Instant Buy screen of a longer named item is not the step's, its title only contains the name.</summary>
+    [Test]
+    public void InstantBuyScreen_OfLongerName_IsNotFilled()
+    {
+        WithStep(StepKind.InstaBuy, 64);
+        var data = Screen("Enchanted Diamond Block ➜ Instant Buy", (16, "§aCustom Amount", null));
+        modifier.Apply(data);
+        Highlighted(data).Should().BeNull();
+        Panel(data).Should().NotContain("fillsign:");
+    }
+
+    /// <summary>The title fallback still finds the item when no slot carries a tag.</summary>
+    [Test]
+    public void InstantBuyScreen_ExactTitleName_IsFilled()
+    {
+        WithStep(StepKind.InstaBuy, 64);
+        var data = Screen("Enchanted Diamond ➜ Instant Buy", (16, "§aCustom Amount", null));
+        modifier.Apply(data);
+        Highlighted(data).Should().Be(16);
+    }
+
+    /// <summary>Regression: buying the rest of a filling advisor buy order says to cancel the order first, in the hint and the hover.</summary>
+    [Test]
+    public void AdvisorRestOfOrder_SaysToCancelTheOrder()
+    {
+        source.Setup(s => s.GetGuideContext("Ekwav")).Returns(AdvisorGuideSource.ToContext(new AdvisorItem(Tag, "Enchanted Diamond", 0, 5), true));
+        var data = Screen("Enchanted Diamond ➜ Instant Buy", (13, "§aEnchanted Diamond", Tag), (16, "§aCustom Amount", null));
+
+        modifier.Apply(data);
+
+        var step = System.Text.Json.JsonSerializer.Deserialize<List<LoreComponent>>(data.mods[54][0].Value).Single();
+        step.Text.Should().Contain("enter 5").And.Contain("cancel your buy order first");
+        step.Hover.Should().Contain(AdvisorPanel.CancelOrderNote);
+    }
+
     /// <summary>When the name is missing the known slot index is used.</summary>
     [Test]
     public void AmountScreen_NameMissing_FallsBackToSlot16()
