@@ -623,9 +623,12 @@ public partial class ModDescriptionService : IDisposable
         /// Task resolving the Coflnet user id of the requesting player (null if unknown). Set once the settings lookup started.
         /// </summary>
         public Task<string?>? userId => userIdSource.Task;
+        /// <summary>Task resolving the subscription of the requesting user (empty info if unknown), set together with <see cref="userId"/>.</summary>
+        public Task<AccountInfo?>? accountInfo => accountInfoSource.Task;
         /// <summary>When the request arrived, used for the published update so it can't be reordered by lookup latency.</summary>
         internal readonly DateTime ReceivedAt = DateTime.UtcNow;
         internal readonly TaskCompletionSource<string?> userIdSource = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource<AccountInfo?> accountInfoSource = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
     private async Task ComputeDescriptions(InventoryDataWithSettings inventory, string mcName, string sessionId, List<(SaveAuction auction, string[] desc)> auctionRepresent, NbtList? itemTags, List<List<DescModification>> result)
@@ -664,6 +667,7 @@ public partial class ModDescriptionService : IDisposable
         var userInfo = await userInfoTask;
         // the response content (userIdSource, DataContainer.userId) intentionally keeps userInfo.UserId, only the publish uses the bound user
         preRequest.userIdSource.TrySetResult(userInfo.UserId);
+        preRequest.accountInfoSource.TrySetResult(userInfo);
 
         List<Item> items = new();
         if (itemTags != null)

@@ -25,7 +25,7 @@ public class GoalGuideModifier : ICustomModifier
     private readonly Func<IGoalGuideSource> sourceFactory;
 
     /// <summary>Creates a modifier resolving the goal service lazily from DI.</summary>
-    public GoalGuideModifier() : this(() => DiHandler.GetService<GoalService>())
+    public GoalGuideModifier() : this(() => new AdvisorGuideSource(DiHandler.GetService<GoalService>(), DiHandler.GetService<IAdvisorPurchases>()))
     {
     }
 
@@ -55,13 +55,33 @@ public class GoalGuideModifier : ICustomModifier
                 return "";
             var userId = await idTask;
             if (!string.IsNullOrEmpty(userId))
-                await sourceFactory().EnsureLoaded(userId, preRequest.mcName);
+                await Load(sourceFactory(), userId, preRequest);
         }
         catch (Exception ex)
         {
             Console.WriteLine("Error loading goal guide: " + ex.Message);
         }
         return "";
+    }
+
+    private static async Task Load(IGoalGuideSource source, string userId, ModDescriptionService.PreRequestContainer preRequest)
+    {
+        if (source is not IAdvisorGuideSource advisorSource)
+        {
+            await source.EnsureLoaded(userId, preRequest.mcName);
+            return;
+        }
+        var account = await AdvisorAccess.WithTimeout(preRequest.accountInfo, TimeSpan.FromSeconds(1));
+        await advisorSource.EnsureLoaded(userId, preRequest.mcName, account, preRequest.inventory?.ChestName);
+    }
+
+    private static GoalGuideContext GetContext(IGoalGuideSource source, DataContainer data, out GuideRequest request)
+    {
+        request = null;
+        if (source is not IAdvisorGuideSource advisorSource)
+            return source?.GetGuideContext(data.mcName);
+        request = new GuideRequest(data.userId, data.mcName, data.inventory?.ChestName, data.accountInfo, data.inventory?.Settings);
+        return advisorSource.GetGuideContext(request);
     }
 
     /// <inheritdoc/>
@@ -71,10 +91,13 @@ public class GoalGuideModifier : ICustomModifier
         {
             if (string.IsNullOrEmpty(data?.mcName) || data.mods == null)
                 return;
-            var ctx = sourceFactory()?.GetGuideContext(data.mcName);
+            var source = sourceFactory();
+            var ctx = GetContext(source, data, out var request);
             if (ctx == null)
                 return;
             var screen = new Screen(data);
+            if (request != null && screen.IsConfirmOf(ctx))
+                ((IAdvisorGuideSource)source).NoteOrdered(request, ctx, screen.ShownAmount());
             var guide = ctx.Kind switch
             {
                 StepKind.BuyOrder => BuyOrder(screen, ctx, data),
@@ -117,10 +140,12 @@ public class GoalGuideModifier : ICustomModifier
     {
         var qty = ctx.Quantity;
         if (s.IsProductPage && s.IsProductOf(ctx))
-            return new Guide($"Click Create Buy Order ({qty}x {ctx.ItemName})", s.Find("Create Buy Order", 15));
+            return new Guide($"Click Create Buy Order ({AmountOf(ctx)})", s.Find("Create Buy Order", 15));
         if (s.Is("How many do you want?") && s.MatchesItem(ctx))
         {
             var slot = s.Find("Custom Amount", 16);
+            if (qty <= 0)
+                return new Guide("Custom Amount -> enter how many you need", slot);
             return new Guide($"Custom Amount -> enter {qty}", slot, Fill: FillSign(data, s, qty, slot, $"{McColorCodes.GRAY}[set {McColorCodes.YELLOW}{qty:N0}{McColorCodes.GRAY}]"));
         }
         if (s.Is("How much do you want to pay?") && s.MatchesItem(ctx))
@@ -137,10 +162,13 @@ public class GoalGuideModifier : ICustomModifier
         }
         if (s.Is("Confirm Buy Order") && s.MatchesItem(ctx))
             return new Guide("Confirm the order", s.FindConfirm());
-        return ctx.HasCookie
+        return ctx.HasCookie && qty > 0
             ? new Guide($"Open the bazaar page: /cofl bzorder {qty} {ctx.SearchName}", OnClick: $"/cofl bzorder {qty} {ctx.SearchName}", Hover: "Click to open the bazaar page")
             : new Guide("Open the bazaar and use the search", OnClick: $"/cofl bazaarsearch {ctx.SearchName}", Hover: $"Click to search {ctx.ItemName}");
     }
+
+    /// <summary>"12x Moondew", just the name when the amount is not known.</summary>
+    private static string AmountOf(GoalGuideContext ctx) => ctx.Quantity > 0 ? $"{ctx.Quantity}x {ctx.ItemName}" : ctx.ItemName;
 
     private static Guide InstaBuy(Screen s, GoalGuideContext ctx)
     {
@@ -259,6 +287,36 @@ public class GoalGuideModifier : ICustomModifier
 
         public bool Is(string name) => title.Equals(name, StringComparison.OrdinalIgnoreCase);
         public bool Contains(string part) => title.Contains(part, StringComparison.OrdinalIgnoreCase);
+        /// <summary>The confirm screen of the order or instant buy of the item the context is about.</summary>
+        public bool IsConfirmOf(GoalGuideContext ctx) => (Is("Confirm Buy Order") || Is("Confirm Instant Buy")) && ShowsItem(ctx);
+
+        /// <summary>True only when a slot positively shows the item (tag or name), an unknown screen is never the item's.</summary>
+        public bool ShowsItem(GoalGuideContext ctx)
+        {
+            for (int i = 0; i < Count; i++)
+            {
+                if (ctx.Step.ItemTag != null && TagAt(i) == ctx.Step.ItemTag)
+                    return true;
+                if (ctx.ItemName != null && NameAt(i) is { } n && Strip(n).Contains(Strip(ctx.ItemName), StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+            return false;
+        }
+
+        /// <summary>The amount the screen shows ("Amount: 64x" / "Order: 64x" in a slot text), null when there is none.</summary>
+        public long? ShownAmount()
+        {
+            for (int i = 0; i < Count; i++)
+            {
+                var match = AmountLine.Match(Strip(TextAt(i)));
+                if (match.Success && long.TryParse(match.Groups[1].Value.Replace(",", ""), NumberStyles.None, CultureInfo.InvariantCulture, out var amount) && amount > 0)
+                    return amount;
+            }
+            return null;
+        }
+
+        private static readonly Regex AmountLine = new(@"(?:amount|order)\s*:\s*([\d,]+)\s*x", RegexOptions.IgnoreCase);
+
         public bool IsInstantBuyAmount => title.Contains('➜') && title.TrimEnd().EndsWith("Instant Buy", StringComparison.OrdinalIgnoreCase);
 
         public bool IsProductPage => title.Contains('➜') && !IsInstantBuyAmount

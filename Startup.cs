@@ -347,6 +347,10 @@ namespace Coflnet.Sky.Api
                 new PlayerState.Client.Api.TaskApi(Configuration["PLAYERSTATE_BASE_URL"]));
             services.AddSingleton<PlayerState.Client.Api.ITaskGearApi>(p =>
                 new PlayerState.Client.Api.TaskGearApi(Configuration["PLAYERSTATE_BASE_URL"]));
+            services.AddSingleton<PlayerState.Client.Api.IRecommendationApi>(p =>
+                new PlayerState.Client.Api.RecommendationApi(Configuration["PLAYERSTATE_BASE_URL"]));
+            services.AddSingleton<Coflnet.Sky.Api.Services.Description.IAdvisorPurchases, Coflnet.Sky.Api.Services.Description.AdvisorPurchases>();
+            services.AddSingleton<Coflnet.Sky.Api.Services.Description.IVerifiedMcNames, Coflnet.Sky.Api.Services.Description.VerifiedMcNames>();
             services.AddSingleton(TimeProvider.System);
             services.AddSingleton<Coflnet.Sky.Api.Services.Tasks.IPublicTaskService, Coflnet.Sky.Api.Services.Tasks.PublicTaskService>();
             services.AddSingleton<Coflnet.Sky.Api.Services.Tasks.Setups.IItemPriceSource, Coflnet.Sky.Api.Services.Tasks.Setups.PricesServiceSource>();

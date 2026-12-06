@@ -27,6 +27,7 @@ public class BazaarInfo : ICustomModifier
     private const string PurseLoadKey = "bazaarInfoPurse";
     private const string PendingLoadKey = "pendingBzSearch";
     private const string GoalPanelLoadKey = "goalPanel";
+    private const string AdvisorPanelLoadKey = "advisorPanel";
 
     /// <summary>A craft candidate ranked by profit, carrying the adjusted sell price used for display.</summary>
     internal record CraftCandidate(ProfitableCraft Craft, double SellPrice, long Profit);
@@ -87,6 +88,7 @@ public class BazaarInfo : ICustomModifier
 
         var display = new List<DescModification>();
         data.mods.Add(display);
+        AddAdvisorPanel(data, display);
         if (topCrafts.Count > 0)
             display.Add(new LoreBuilder().AddText($"{McColorCodes.GOLD}SkyC{McColorCodes.AQUA}ofl {McColorCodes.GRAY}● §7Top Bazaar Crafts:  ").BuildLine());
         foreach (var craft in topCrafts)
@@ -150,25 +152,46 @@ public class BazaarInfo : ICustomModifier
         }
 
         AddPendingSearches(data, display);
-        AddGoalPanel(data, display);
+        AddPanel(data, display, GoalPanelLoadKey, "For your goal:");
     }
 
-    private static void AddGoalPanel(DataContainer data, List<DescModification> display)
+    private static void AddPanel(DataContainer data, List<DescModification> display, string loadKey, string header)
     {
-        if (data.Loaded == null || !data.Loaded.TryGetValue(GoalPanelLoadKey, out var panelTask)
-            || panelTask.Result is not { Length: > 0 } json)
+        if (!TryGetLoaded(data, loadKey, out var json))
             return;
-        var panel = JsonConvert.DeserializeObject<GoalPanelData>(json);
+        AddEntries(display, JsonConvert.DeserializeObject<GoalPanelData>(json), header);
+    }
+
+    private static void AddAdvisorPanel(DataContainer data, List<DescModification> display)
+    {
+        if (!TryGetLoaded(data, AdvisorPanelLoadKey, out var json))
+            return;
+        var loaded = JsonConvert.DeserializeObject<AdvisorPanelLoad>(json);
+        var hasCookie = BoosterCookieService.HasCookie(data.inventory?.Settings, loaded.Cookie);
+        AddEntries(display, BuildAdvisorPanel(loaded.Purchases, hasCookie), "For your advisor task:");
+    }
+
+    private static bool TryGetLoaded(DataContainer data, string loadKey, out string json)
+    {
+        json = null;
+        if (data.Loaded == null || !data.Loaded.TryGetValue(loadKey, out var panelTask) || panelTask.Result is not { Length: > 0 } result)
+            return false;
+        json = result;
+        return true;
+    }
+
+    private static void AddEntries(List<DescModification> display, GoalPanelData panel, string header)
+    {
         if (panel?.Entries == null || panel.Entries.Count == 0)
             return;
-        display.Add(new($"{McColorCodes.GRAY}For your goal:"));
+        display.Add(new($"{McColorCodes.GRAY}{header}"));
         if (!string.IsNullOrEmpty(panel.FirstAuctionName))
             display.Add(new($"{McColorCodes.YELLOW}First buy {panel.FirstAuctionName} on the auction house"));
         foreach (var entry in panel.Entries)
         {
-            var builder = new LoreBuilder()
-                .AddText($"§a● §6order {entry.Amount}x {entry.Name.Truncate(22)}", "Click to set the amount and open the bazaar page", entry.Command);
-            display.Add(new(builder.Build()));
+            var label = entry.Amount > 0 ? $"order {entry.Amount}x {entry.Name.Truncate(22)}" : $"search {entry.Name.Truncate(22)}";
+            var hover = entry.Amount > 0 ? "Click to set the amount and open the bazaar page" : "Click to search it in the bazaar";
+            display.Add(new(new LoreBuilder().AddText($"§a● §6{label}", hover, entry.Command).Build()));
         }
     }
 
@@ -216,6 +239,8 @@ public class BazaarInfo : ICustomModifier
             preRequest.ToLoad[PendingLoadKey] = LoadPending(preRequest);
         if (preRequest.userId != null && !string.IsNullOrWhiteSpace(preRequest.mcName))
             preRequest.ToLoad[GoalPanelLoadKey] = LoadGoalPanel(preRequest);
+        if (!string.IsNullOrWhiteSpace(preRequest.mcName))
+            preRequest.ToLoad[AdvisorPanelLoadKey] = LoadAdvisorPanel(preRequest);
         preRequest.ToLoad[nameof(BazaarInfo)] = Task.Run(async () =>
         {
             try
@@ -230,6 +255,59 @@ public class BazaarInfo : ICustomModifier
                 return "[]";
             }
         });
+    }
+
+    /// <summary>What the preload hands to <see cref="Apply"/>: the cookie decision needs the settings only known there.</summary>
+    internal class AdvisorPanelLoad
+    {
+        /// <summary>Open purchases of the task</summary>
+        public List<PlayerState.Client.Model.StepPurchase> Purchases { get; set; } = new();
+        /// <summary>Booster cookie state</summary>
+        public CookieState Cookie { get; set; }
+    }
+
+    /// <summary>
+    /// The advisor's open bazaar purchases as goal panel entries (same order command as the goal flow). Without an
+    /// amount there is nothing to prefill, the entry only opens the bazaar search.
+    /// </summary>
+    internal static GoalPanelData BuildAdvisorPanel(IEnumerable<PlayerState.Client.Model.StepPurchase> purchases, bool hasCookie)
+    {
+        var panel = new GoalPanelData();
+        foreach (var purchase in purchases.Where(p => !string.IsNullOrWhiteSpace(p.Name)))
+        {
+            var search = BazaarUtils.GetSearchValue(purchase.Tag, purchase.Name);
+            panel.Entries.Add(new GoalPanelEntry
+            {
+                Name = purchase.Name,
+                Amount = purchase.Amount ?? 0,
+                Command = OrderCommand(purchase.Amount, search, hasCookie)
+            });
+        }
+        return panel;
+    }
+
+    private static string OrderCommand(int? amount, string search, bool hasCookie)
+        => amount is not > 0 ? $"/cofl bazaarsearch {search}"
+            : hasCookie ? $"/cofl bzorder {amount} {search}" : $"/cofl bzorder search {amount} {search}";
+
+    private static async Task<string> LoadAdvisorPanel(ModDescriptionService.PreRequestContainer preRequest)
+    {
+        try
+        {
+            var userId = await AdvisorAccess.WithTimeout(preRequest.userId, TimeSpan.FromSeconds(3));
+            var account = await AdvisorAccess.WithTimeout(preRequest.accountInfo, TimeSpan.FromSeconds(1));
+            if (!AdvisorAccess.IsPremPlus(account))
+                return "";
+            var open = await DiHandler.GetService<IAdvisorPurchases>().GetOpen(userId, preRequest.mcName, "bazaar");
+            if (open.Purchases.Count == 0)
+                return "";
+            return JsonConvert.SerializeObject(new AdvisorPanelLoad { Purchases = open.Purchases.ToList(), Cookie = open.Cookie });
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine("Error loading advisor panel: " + ex.Message);
+            return "";
+        }
     }
 
     private static async Task<string> LoadGoalPanel(ModDescriptionService.PreRequestContainer preRequest)
