@@ -26,7 +26,7 @@ public interface IAdvisorGuideSource : IGoalGuideSource
     /// <summary>First actionable step for the screen: the advisor purchase on bazaar screens, otherwise the goal's.</summary>
     GoalGuideContext GetGuideContext(GuideRequest request);
 
-    /// <summary>The player confirms a purchase of the advisor's item: the next bazaar screen loads a fresh snapshot.</summary>
+    /// <summary>The player confirms a purchase of the advisor's item: the bazaar screens of the next seconds load fresh snapshots.</summary>
     void Refresh(GuideRequest request);
 }
 
@@ -83,7 +83,7 @@ public class AdvisorGuideSource : IAdvisorGuideSource
     }
 
     /// <inheritdoc/>
-    public void Refresh(GuideRequest request) => advisor.Forget(request.UserId, request.McName);
+    public void Refresh(GuideRequest request) => advisor.ReadFresh(request.UserId, request.McName);
 
     /// <summary>The step is an advisor purchase, not a goal step.</summary>
     internal static bool IsAdvisorStep(GoalGuideContext context) => context?.Step?.Id == AdvisorStepId;

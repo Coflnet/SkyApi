@@ -86,8 +86,9 @@ public class GoalGuideModifier : ICustomModifier
         => new(data.userId, data.mcName, data.inventory?.ChestName, data.accountInfo, data.inventory?.Settings);
 
     /// <summary>
-    /// The player is about to buy the advisor's item: forget the loaded purchases so the next bazaar screen reads a
-    /// fresh snapshot (SkyUserState counts the order from chat) instead of the cached amount.
+    /// The player is about to buy the advisor's item: the bazaar screens of the next seconds read fresh snapshots
+    /// (SkyUserState counts the order from chat) instead of the cached amount, the confirm screen itself is shown
+    /// before the click.
     /// </summary>
     private static void RefreshOnConfirm(IGoalGuideSource source, Screen s, GoalGuideContext ctx, DataContainer data)
     {

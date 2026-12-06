@@ -59,8 +59,11 @@ public interface IAdvisorPurchases
     /// <summary>Open purchases already loaded by <see cref="GetOpen"/>, no network. Empty when not loaded or expired.</summary>
     AdvisorOpen GetCachedOpen(string userId, string mcName, string market);
 
-    /// <summary>Drops the loaded purchases of the name, the next <see cref="GetOpen"/> reads a fresh snapshot.</summary>
-    void Forget(string userId, string mcName);
+    /// <summary>
+    /// The player is confirming a purchase: for the next <see cref="AdvisorPurchases.FreshFor"/> every <see cref="GetOpen"/>
+    /// of the name reads a fresh snapshot instead of the cached one, so the screens after the purchase show the new amount.
+    /// </summary>
+    void ReadFresh(string userId, string mcName);
 }
 
 /// <summary>Who may see the advisor in descriptions: prem+ with a running subscription.</summary>
@@ -91,6 +94,8 @@ public class AdvisorPurchases : IAdvisorPurchases
     internal static readonly TimeSpan CookieTimeout = TimeSpan.FromMilliseconds(150);
     /// <summary>How long the names an account looked up are remembered for the name cap.</summary>
     private static readonly TimeSpan NamesFor = TimeSpan.FromMinutes(30);
+    /// <summary>How long after a confirm screen the snapshot cache is bypassed.</summary>
+    internal static readonly TimeSpan FreshFor = TimeSpan.FromSeconds(10);
     private const int MaxNamesPerUser = 5;
     private const int MaxEntries = 20_000;
     private const string DoneStatus = "done";
@@ -102,6 +107,8 @@ public class AdvisorPurchases : IAdvisorPurchases
     private readonly ILogger<AdvisorPurchases> logger;
     private readonly MemoryCache cache;
     private readonly MemoryCache names;
+    /// <summary>Until when the snapshot of a user and name is read fresh, by <see cref="FlightKey"/>.</summary>
+    private readonly MemoryCache freshUntil;
     private readonly object flightLock = new();
     private readonly object namesLock = new();
 
@@ -123,6 +130,7 @@ public class AdvisorPurchases : IAdvisorPurchases
     {
         cache = new(new MemoryCacheOptions { SizeLimit = maxEntries });
         names = new(new MemoryCacheOptions { SizeLimit = maxEntries });
+        freshUntil = new(new MemoryCacheOptions { SizeLimit = maxEntries });
         this.api = api;
         this.verified = verified;
         this.cookies = cookies;
@@ -150,11 +158,19 @@ public class AdvisorPurchases : IAdvisorPurchases
     }
 
     /// <inheritdoc/>
-    public void Forget(string userId, string mcName)
+    public void ReadFresh(string userId, string mcName)
     {
-        if (IsValid(userId, mcName))
-            cache.Remove(FlightKey(userId, mcName));
+        if (!IsValid(userId, mcName))
+            return;
+        var options = new MemoryCacheEntryOptions { Size = 1, AbsoluteExpirationRelativeToNow = FreshFor };
+        freshUntil.Set(FlightKey(userId, mcName), time.GetUtcNow() + FreshFor, options);
     }
+
+    private bool MustReadFresh(string key) => freshUntil.TryGetValue(key, out DateTimeOffset until) && until > time.GetUtcNow();
+
+    /// <summary>A running load is always shared (single flight), a finished one only while it is fresh and no confirm asked for a new read.</summary>
+    private bool CanReuse(Flight flight, string key)
+        => flight.Task is not { IsCompleted: true } || (flight.Expires > time.GetUtcNow() && !MustReadFresh(key));
 
     private static bool IsValid(string userId, string mcName) => !string.IsNullOrWhiteSpace(mcName) && !string.IsNullOrEmpty(userId);
 
@@ -165,7 +181,7 @@ public class AdvisorPurchases : IAdvisorPurchases
         var key = FlightKey(userId, mcName);
         lock (flightLock)
         {
-            if (cache.TryGetValue(key, out Flight existing) && (existing.Task is not { IsCompleted: true } || existing.Expires > time.GetUtcNow()))
+            if (cache.TryGetValue(key, out Flight existing) && CanReuse(existing, key))
                 return existing;
             var flight = new Flight();
             flight.Task = Task.Run(() => Run(flight, userId, mcName));

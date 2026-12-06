@@ -763,22 +763,34 @@ public class AdvisorPurchasesTests
         PanelText(data).Contains("Confirm the purchase").Should().Be(guided);
     }
 
-    /// <summary>Regression: confirming a purchase of the advisor item drops the loaded purchases, the next bazaar screen reads a fresh snapshot.</summary>
+    /// <summary>
+    /// Regression: the confirm screen is shown before the click, so a cache drop there was re-filled with the old amount.
+    /// For ten seconds after a confirm screen every load reads fresh, then normal caching resumes.
+    /// </summary>
     [TestCase("Confirm Buy Order")]
     [TestCase("Confirm Instant Buy")]
-    public async Task Modifier_ConfirmOfAdvisorItem_RefreshesSnapshot(string title)
+    public async Task Modifier_ConfirmOfAdvisorItem_ReadsFreshForTenSeconds(string title)
     {
         Stored(Step("todo", "MOONDEW", "Moondew", 12, "bazaar"));
         var modifier = await LoadedModifier();
-
         modifier.Apply(WithProducts(GuideScreen(title, (13, "Moondew", "MOONDEW")), "MOONDEW"));
-
-        purchases.GetCachedOpen("u1", "Ekwav", "bazaar").Purchases.Should().BeEmpty();
+        // the confirm screen's own next request still sees the pre-purchase snapshot and caches it
         await purchases.GetOpen("u1", "Ekwav", "bazaar");
-        ApiCalls(Times.Exactly(2));
+
+        Stored(Step("todo", "MOONDEW", "Moondew", 7, "bazaar"));
+        time.Advance(TimeSpan.FromSeconds(2));
+        (await purchases.GetOpen("u1", "Ekwav", "bazaar")).Purchases.Single().Amount.Should().Be(7);
+        purchases.GetCachedOpen("u1", "Ekwav", "bazaar").Purchases.Single().Amount.Should().Be(7);
+        ApiCalls(Times.Exactly(3));
+
+        time.Advance(AdvisorPurchases.FreshFor);
+        await purchases.GetOpen("u1", "Ekwav", "bazaar");
+        Stored(Step("todo", "MOONDEW", "Moondew", 3, "bazaar"));
+        (await purchases.GetOpen("u1", "Ekwav", "bazaar")).Purchases.Single().Amount.Should().Be(7, "the snapshot is cached again");
+        ApiCalls(Times.Exactly(4));
     }
 
-    /// <summary>A confirm screen of another product keeps the loaded purchases.</summary>
+    /// <summary>A confirm screen of another product keeps the cached snapshot.</summary>
     [Test]
     public async Task Modifier_ConfirmOfOtherProduct_KeepsCache()
     {
@@ -786,8 +798,9 @@ public class AdvisorPurchasesTests
         var modifier = await LoadedModifier();
 
         modifier.Apply(WithProducts(GuideScreen("Confirm Buy Order", (13, "Moondew Block", "MOONDEW_BLOCK")), "MOONDEW", "MOONDEW_BLOCK"));
+        await purchases.GetOpen("u1", "Ekwav", "bazaar");
 
-        purchases.GetCachedOpen("u1", "Ekwav", "bazaar").Purchases.Should().HaveCount(1);
+        ApiCalls(Times.Once());
     }
 
     /// <summary>While the buy order fills, the guide only offers buying the rest instantly.</summary>
