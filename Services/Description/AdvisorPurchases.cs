@@ -31,9 +31,8 @@ public sealed record AdvisorItem(string Tag, string Name, int? Amount, int OnOrd
     /// <summary>Reads a purchase of the snapshot.</summary>
     public static AdvisorItem From(StepPurchase purchase) => new(purchase.Tag, purchase.Name, purchase.Amount, OnOrderOf(purchase) ?? 0);
 
-    /// <summary>Unfilled items on the player's open buy orders, null while the client does not carry them.</summary>
-    // TODO PlayerState client 0.28.0 (StepPurchase.OnOrder): replace the body with `=> purchase.OnOrder;`
-    internal static int? OnOrderOf(StepPurchase purchase) => null;
+    /// <summary>Unfilled items on the player's open buy orders that count toward this step (capped at its need), null when none.</summary>
+    internal static int? OnOrderOf(StepPurchase purchase) => purchase.OnOrder;
 
     /// <summary>Everything is ordered and the order is still filling: only buying the rest instantly is left.</summary>
     public bool IsWaiting => Amount <= 0 && OnOrder > 0;

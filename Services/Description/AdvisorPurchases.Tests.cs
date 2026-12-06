@@ -263,14 +263,15 @@ public class AdvisorPurchasesTests
         api.Verify(a => a.RecommendationPlayerPlayerIdFocusStoredGetAsync("n3", 0, It.IsAny<CancellationToken>()), Times.Never);
     }
 
-    /// <summary>The open order count is a placeholder until PlayerState client 0.28.0 carries StepPurchase.OnOrder: update this test when wiring it.</summary>
     [Test]
-    public void OnOrderOf_IsNullUntilTheClientCarriesIt()
+    public void OnOrder_IsReadFromTheSnapshot()
     {
-        var purchase = new StepPurchase { Tag = "MOONDEW", Name = "Moondew", Amount = 0 };
+        var waiting = new StepPurchase { Tag = "MOONDEW", Name = "Moondew", Amount = 0, OnOrder = 24 };
+        var none = new StepPurchase { Tag = "MOONDEW", Name = "Moondew", Amount = 12 };
 
-        AdvisorItem.OnOrderOf(purchase).Should().BeNull();
-        AdvisorItem.From(purchase).Should().Be(new AdvisorItem("MOONDEW", "Moondew", 0, 0));
+        AdvisorItem.From(waiting).Should().Be(new AdvisorItem("MOONDEW", "Moondew", 0, 24));
+        AdvisorItem.From(waiting).IsWaiting.Should().BeTrue();
+        AdvisorItem.From(none).Should().Be(new AdvisorItem("MOONDEW", "Moondew", 12, 0));
     }
 
     /// <summary>Amount 0 with an open order waits for it and buys the unfilled rest, amount 0 without one is nothing to do.</summary>
