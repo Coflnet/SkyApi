@@ -118,7 +118,6 @@ public class BazaarOrderAdjust : ICustomModifier
             try
             {
                 _ = DiHandler.GetService<Services.Mod.GoalService>().OnBazaarOrders(data.userId, orders);
-                DiHandler.GetService<IAdvisorPurchases>().NoteOpenBuyOrders(data.userId, data.mcName, orders);
             }
             catch (Exception e)
             {

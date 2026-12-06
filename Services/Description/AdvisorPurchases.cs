@@ -13,12 +13,39 @@ using Microsoft.Extensions.Logging;
 namespace Coflnet.Sky.Api.Services.Description;
 
 /// <summary>Open purchases of the advisor task plus the cookie state the order command depends on.</summary>
-/// <param name="Purchases">Purchases still to order, already reduced by what the player ordered</param>
+/// <param name="Purchases">Purchases still to buy, as the snapshot states them (SkyUserState subtracts the open buy orders)</param>
 /// <param name="Cookie">Booster cookie state, <see cref="CookieState.Unknown"/> when it could not be read in time</param>
 public record AdvisorOpen(IReadOnlyList<StepPurchase> Purchases, CookieState Cookie)
 {
     /// <summary>Nothing to show.</summary>
     public static readonly AdvisorOpen None = new(Array.Empty<StepPurchase>(), CookieState.Unknown);
+}
+
+/// <summary>An open advisor purchase as the bazaar panel and the guide show it.</summary>
+/// <param name="Tag">Item tag</param>
+/// <param name="Name">Display name</param>
+/// <param name="Amount">Still to buy beyond the player's open buy orders, null when the plan does not know it</param>
+/// <param name="OnOrder">Items still unfilled on the player's open buy orders of the item</param>
+public sealed record AdvisorItem(string Tag, string Name, int? Amount, int OnOrder)
+{
+    /// <summary>Reads a purchase of the snapshot.</summary>
+    public static AdvisorItem From(StepPurchase purchase) => new(purchase.Tag, purchase.Name, purchase.Amount, OnOrderOf(purchase) ?? 0);
+
+    /// <summary>Unfilled items on the player's open buy orders, null while the client does not carry them.</summary>
+    // TODO PlayerState client 0.28.0 (StepPurchase.OnOrder): replace the body with `=> purchase.OnOrder;`
+    internal static int? OnOrderOf(StepPurchase purchase) => null;
+
+    /// <summary>Everything is ordered and the order is still filling: only buying the rest instantly is left.</summary>
+    public bool IsWaiting => Amount <= 0 && OnOrder > 0;
+
+    /// <summary>Nothing to order and nothing waiting.</summary>
+    public bool NothingToDo => Amount <= 0 && OnOrder <= 0;
+
+    /// <summary>What buying now covers: the amount still to order, while waiting the unfilled rest of the order; 0 when unknown.</summary>
+    public int BuyAmount => IsWaiting ? OnOrder : Math.Max(Amount ?? 0, 0);
+
+    /// <summary>Name to search for on the bazaar.</summary>
+    public string Search => BazaarUtils.GetSearchValue(Tag, Name);
 }
 
 /// <summary>Open purchases of the prem+ advisor's focused task, read from the stored focus snapshot.</summary>
@@ -31,12 +58,6 @@ public interface IAdvisorPurchases
 
     /// <summary>Open purchases already loaded by <see cref="GetOpen"/>, no network. Empty when not loaded or expired.</summary>
     AdvisorOpen GetCachedOpen(string userId, string mcName, string market);
-
-    /// <summary>Remembers that the player is ordering <paramref name="amount"/> of the tag (0 when unknown), so it is not offered again until the snapshot catches up.</summary>
-    void NoteOrdered(string userId, string mcName, string tag, long amount);
-
-    /// <summary>Verifies the remembered orders against the open buy orders of the player's order overview: they are summed per item, records without an open order are dropped as cancelled.</summary>
-    void NoteOpenBuyOrders(string userId, string mcName, IEnumerable<(string tag, bool isBuy, long amount)> orders);
 }
 
 /// <summary>Who may see the advisor in descriptions: prem+ with a running subscription.</summary>
@@ -55,26 +76,21 @@ public static class AdvisorAccess
 /// Reads the stored advisor focus (one cheap redis read in SkyUserState, never evaluates the plan) with a hard
 /// timeout and a short cache so a chest description never waits on it. Loads are single flight per user and name,
 /// so the bazaar panel and the guide share one request; unverified and missing results are cached longer than errors.
+/// The purchase amounts are shown as the snapshot states them: SkyUserState tracks the player's bazaar orders from chat.
 /// </summary>
 public class AdvisorPurchases : IAdvisorPurchases
 {
-    internal static readonly TimeSpan CacheDuration = TimeSpan.FromSeconds(10);
+    /// <summary>Short, so a freshly placed order shows up quickly.</summary>
+    internal static readonly TimeSpan CacheDuration = TimeSpan.FromSeconds(5);
     internal static readonly TimeSpan NoSnapshotDuration = TimeSpan.FromSeconds(60);
     internal static readonly TimeSpan ErrorDuration = TimeSpan.FromSeconds(10);
     internal static readonly TimeSpan Timeout = TimeSpan.FromMilliseconds(250);
     internal static readonly TimeSpan CookieTimeout = TimeSpan.FromMilliseconds(150);
-    /// <summary>How long a placed order hides its purchase when the snapshot does not show progress.</summary>
-    internal static readonly TimeSpan OrderedFor = TimeSpan.FromMinutes(30);
-    /// <summary>How long a record from a confirm screen lives when no overview or snapshot progress confirmed it.</summary>
-    internal static readonly TimeSpan UnverifiedFor = TimeSpan.FromMinutes(10);
-    /// <summary>Records younger than this are not treated as cancelled by an overview that does not list them yet.</summary>
-    internal static readonly TimeSpan CancelGrace = TimeSpan.FromSeconds(5);
-    private static readonly TimeSpan SameOrderWindow = TimeSpan.FromSeconds(3);
+    /// <summary>How long the names an account looked up are remembered for the name cap.</summary>
+    private static readonly TimeSpan NamesFor = TimeSpan.FromMinutes(30);
     private const int MaxNamesPerUser = 5;
-    private const int MaxRecordsPerUser = 50;
     private const int MaxEntries = 20_000;
     private const string DoneStatus = "done";
-    private const long EverythingOrdered = long.MaxValue;
 
     private readonly IRecommendationApi api;
     private readonly IVerifiedMcNames verified;
@@ -82,23 +98,15 @@ public class AdvisorPurchases : IAdvisorPurchases
     private readonly TimeProvider time;
     private readonly ILogger<AdvisorPurchases> logger;
     private readonly MemoryCache cache = new(new MemoryCacheOptions { SizeLimit = MaxEntries });
-    private readonly MemoryCache users = new(new MemoryCacheOptions { SizeLimit = MaxEntries });
+    private readonly MemoryCache names = new(new MemoryCacheOptions { SizeLimit = MaxEntries });
     private readonly object flightLock = new();
-    private readonly object usersLock = new();
+    private readonly object namesLock = new();
 
     private sealed record Loaded(IReadOnlyList<StepPurchase> Open, CookieState Cookie, TimeSpan Ttl);
     private sealed class Flight
     {
         public Task<Loaded> Task;
         public DateTimeOffset Expires = DateTimeOffset.MaxValue;
-    }
-    private sealed record OrderedRecord(long Amount, int? Baseline, DateTimeOffset At, bool Verified);
-    /// <summary>Orders and names of one user, every read-modify-write holds <see cref="Gate"/>.</summary>
-    private sealed class UserOrders
-    {
-        public readonly object Gate = new();
-        public readonly Dictionary<string, OrderedRecord> Records = new();
-        public readonly HashSet<string> Names = new();
     }
 
     /// <summary>Creates the service.</summary>
@@ -117,7 +125,7 @@ public class AdvisorPurchases : IAdvisorPurchases
         if (!IsValid(userId, mcName) || !Admit(userId, mcName))
             return AdvisorOpen.None;
         var loaded = await GetFlight(userId, mcName).Task;
-        return View(userId, mcName, loaded, market);
+        return View(loaded, market);
     }
 
     /// <inheritdoc/>
@@ -127,14 +135,12 @@ public class AdvisorPurchases : IAdvisorPurchases
             return AdvisorOpen.None;
         if (flight.Task is not { IsCompletedSuccessfully: true } done || flight.Expires <= time.GetUtcNow())
             return AdvisorOpen.None;
-        return View(userId, mcName, done.Result, market);
+        return View(done.Result, market);
     }
 
     private static bool IsValid(string userId, string mcName) => !string.IsNullOrWhiteSpace(mcName) && !string.IsNullOrEmpty(userId);
 
     private static string FlightKey(string userId, string mcName) => "open:" + userId + ":" + mcName.ToLowerInvariant();
-
-    private static string OrderedKey(string userId, string mcName, string tag) => "ordered:" + userId + ":" + mcName.ToLowerInvariant() + ":" + tag;
 
     private Flight GetFlight(string userId, string mcName)
     {
@@ -197,153 +203,30 @@ public class AdvisorPurchases : IAdvisorPurchases
         }
     }
 
-    /// <summary>Purchases of the focus steps that are not done yet.</summary>
+    /// <summary>Purchases of the focus steps that are not done and still need something: an amount of 0 means nothing to order.</summary>
     internal static IReadOnlyList<StepPurchase> OpenPurchases(FocusSnapshot snapshot)
         => snapshot?.Focus?.Steps?
-            .Where(s => s.Purchase != null && s.Status != DoneStatus)
+            .Where(s => s.Purchase != null && s.Status != DoneStatus && !AdvisorItem.From(s.Purchase).NothingToDo)
             .Select(s => s.Purchase)
             .ToList() ?? new List<StepPurchase>();
 
-    private AdvisorOpen View(string userId, string mcName, Loaded loaded, string market)
-    {
-        var onMarket = loaded.Open.Where(p => string.Equals(p.Market, market, StringComparison.OrdinalIgnoreCase));
-        var user = User(userId);
-        return new AdvisorOpen(onMarket.Select(p => Remaining(user, mcName, p)).Where(p => p != null).ToList(), loaded.Cookie);
-    }
-
-    private UserOrders User(string userId)
-    {
-        lock (usersLock)
-        {
-            if (users.TryGetValue(userId, out UserOrders existing))
-                return existing;
-            var created = new UserOrders();
-            users.Set(userId, created, new MemoryCacheEntryOptions { Size = 1, SlidingExpiration = OrderedFor });
-            return created;
-        }
-    }
+    private static AdvisorOpen View(Loaded loaded, string market)
+        => new(loaded.Open.Where(p => string.Equals(p.Market, market, StringComparison.OrdinalIgnoreCase)).ToList(), loaded.Cookie);
 
     /// <summary>One account may only use a few names, so it can not fill the caches.</summary>
     private bool Admit(string userId, string mcName)
     {
-        var user = User(userId);
-        lock (user.Gate)
-            return user.Names.Contains(mcName.ToLowerInvariant()) || (user.Names.Count < MaxNamesPerUser && user.Names.Add(mcName.ToLowerInvariant()));
-    }
-
-    private static string RecordKey(string mcName, string tag) => mcName.ToLowerInvariant() + ":" + tag;
-
-    /// <summary>The purchase minus what the player still has outstanding, null when nothing is left to order.</summary>
-    private StepPurchase Remaining(UserOrders user, string mcName, StepPurchase purchase)
-    {
-        if (purchase.Tag == null)
-            return purchase;
-        lock (user.Gate)
+        var name = mcName.ToLowerInvariant();
+        lock (namesLock)
         {
-            if (!TryGetOrdered(user, RecordKey(mcName, purchase.Tag), out var ordered))
-                return purchase;
-            if (purchase.Amount is not { } amount)
-                return null;
-            var outstanding = ordered.Amount - Progress(ordered, amount);
-            if (outstanding <= 0)
+            var seen = names.GetOrCreate(userId, entry =>
             {
-                user.Records.Remove(RecordKey(mcName, purchase.Tag));
-                return purchase;
-            }
-            var left = amount - outstanding;
-            return left > 0 ? new StepPurchase(purchase.Tag, purchase.Name, (int)left, purchase.Market) : null;
+                entry.Size = 1;
+                entry.SlidingExpiration = NamesFor;
+                return new HashSet<string>();
+            });
+            return seen.Contains(name) || (seen.Count < MaxNamesPerUser && seen.Add(name));
         }
-    }
-
-    /// <summary>What the snapshot already received since the order was recorded, those items are not outstanding any more.</summary>
-    private static long Progress(OrderedRecord ordered, int current)
-        => ordered.Baseline is { } baseline && current < baseline ? baseline - current : 0;
-
-    private bool TryGetOrdered(UserOrders user, string key, out OrderedRecord ordered)
-    {
-        if (user.Records.TryGetValue(key, out ordered) && ordered.At + (ordered.Verified ? OrderedFor : UnverifiedFor) > time.GetUtcNow())
-            return true;
-        user.Records.Remove(key);
-        ordered = null;
-        return false;
-    }
-
-    /// <inheritdoc/>
-    public void NoteOrdered(string userId, string mcName, string tag, long amount)
-    {
-        if (!IsValid(userId, mcName) || string.IsNullOrEmpty(tag) || !Admit(userId, mcName))
-            return;
-        var user = User(userId);
-        lock (user.Gate)
-        {
-            var now = time.GetUtcNow();
-            var key = RecordKey(mcName, tag);
-            var ordered = amount > 0 ? amount : EverythingOrdered;
-            TryGetOrdered(user, key, out var previous);
-            if (previous != null && previous.Amount == ordered && now - previous.At < SameOrderWindow)
-                return;
-            if (previous == null && !HasRoomForRecord(user))
-                return;
-            var total = previous == null ? ordered : Add(previous.Amount, ordered);
-            user.Records[key] = new OrderedRecord(total, previous?.Baseline ?? CachedPurchase(userId, mcName, tag)?.Amount, now, false);
-        }
-        cache.Remove(FlightKey(userId, mcName));
-    }
-
-    private bool HasRoomForRecord(UserOrders user)
-    {
-        if (user.Records.Count < MaxRecordsPerUser)
-            return true;
-        foreach (var key in user.Records.Keys.ToList())
-            TryGetOrdered(user, key, out _);
-        return user.Records.Count < MaxRecordsPerUser;
-    }
-
-    private static long Add(long a, long b) => a >= EverythingOrdered - b ? EverythingOrdered : a + b;
-
-    /// <inheritdoc/>
-    public void NoteOpenBuyOrders(string userId, string mcName, IEnumerable<(string tag, bool isBuy, long amount)> orders)
-    {
-        if (!IsValid(userId, mcName) || orders == null)
-            return;
-        var open = orders.Where(o => o.isBuy && o.tag != null && o.amount > 0)
-            .GroupBy(o => o.tag).ToDictionary(g => g.Key, g => g.Sum(o => o.amount));
-        var user = User(userId);
-        lock (user.Gate)
-        {
-            var now = time.GetUtcNow();
-            DropCancelled(user, mcName, open, now);
-            foreach (var (tag, sum) in open)
-                RecordOpenOrder(user, userId, mcName, tag, sum, now);
-        }
-    }
-
-    /// <summary>Records of this name that the overview does not list (and that are not brand new) were cancelled or are done.</summary>
-    private void DropCancelled(UserOrders user, string mcName, Dictionary<string, long> open, DateTimeOffset now)
-    {
-        var prefix = mcName.ToLowerInvariant() + ":";
-        foreach (var (key, record) in user.Records.ToList())
-            if (key.StartsWith(prefix) && !open.ContainsKey(key[prefix.Length..]) && now - record.At >= CancelGrace)
-                user.Records.Remove(key);
-    }
-
-    private void RecordOpenOrder(UserOrders user, string userId, string mcName, string tag, long sum, DateTimeOffset now)
-    {
-        var key = RecordKey(mcName, tag);
-        TryGetOrdered(user, key, out var existing);
-        var purchase = CachedPurchase(userId, mcName, tag);
-        if (existing == null && (purchase == null || !HasRoomForRecord(user)))
-            return;
-        // the open amount excludes what is filled already, so progress is counted from the current snapshot amount
-        user.Records[key] = new OrderedRecord(sum, purchase?.Amount, now, true);
-    }
-
-    /// <summary>The loaded purchase of the tag (before subtracting orders).</summary>
-    private StepPurchase CachedPurchase(string userId, string mcName, string tag)
-    {
-        if (!cache.TryGetValue(FlightKey(userId, mcName), out Flight flight) || flight.Task is not { IsCompletedSuccessfully: true } done)
-            return null;
-        return done.Result.Open.FirstOrDefault(p => p.Tag == tag);
     }
 }
 

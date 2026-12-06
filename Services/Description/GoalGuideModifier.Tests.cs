@@ -94,6 +94,20 @@ public class GoalGuideModifierTests
         Panel(data).Should().Contain("fillsign:").And.Contain("to order").And.Contain("\\u0022value\\u0022:\\u002264\\u0022");
     }
 
+    /// <summary>The Instant Buy screen fills the step amount, an unknown amount is never filled as 0.</summary>
+    [TestCase(64, true)]
+    [TestCase(0, false)]
+    public void InstantBuyScreen_FillsOnlyAKnownAmount(long qty, bool fills)
+    {
+        WithStep(StepKind.InstaBuy, qty);
+        var data = Screen("Enchanted Diamond ➜ Instant Buy", (13, "§aEnchanted Diamond", Tag), (16, "§aCustom Amount", null));
+        modifier.Apply(data);
+        Highlighted(data).Should().Be(16);
+        Panel(data).Contains("fillsign:").Should().Be(fills);
+        if (!fills)
+            Panel(data).Should().Contain("enter how many you need");
+    }
+
     /// <summary>When the name is missing the known slot index is used.</summary>
     [Test]
     public void AmountScreen_NameMissing_FallsBackToSlot16()

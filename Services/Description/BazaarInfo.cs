@@ -168,7 +168,7 @@ public class BazaarInfo : ICustomModifier
             return;
         var loaded = JsonConvert.DeserializeObject<AdvisorPanelLoad>(json);
         var hasCookie = BoosterCookieService.HasCookie(data.inventory?.Settings, loaded.Cookie);
-        AddEntries(display, BuildAdvisorPanel(loaded.Purchases, hasCookie), "For your advisor task:");
+        display.AddRange(AdvisorPanel.Lines(loaded.Purchases.Select(AdvisorItem.From), hasCookie, data.bazaarPrices));
     }
 
     private static bool TryGetLoaded(DataContainer data, string loadKey, out string json)
@@ -219,7 +219,8 @@ public class BazaarInfo : ICustomModifier
         return new LoreBuilder().AddText(rawLine, hover, command);
     }
 
-    private string FormatCoins(long coins)
+    /// <summary>Compact coins: 1.2M, 150.0K, 950.</summary>
+    internal static string FormatCoins(long coins)
     {
         if (coins >= 1_000_000_000)
             return $"{coins / 1_000_000_000.0:F1}B";
@@ -265,30 +266,6 @@ public class BazaarInfo : ICustomModifier
         /// <summary>Booster cookie state</summary>
         public CookieState Cookie { get; set; }
     }
-
-    /// <summary>
-    /// The advisor's open bazaar purchases as goal panel entries (same order command as the goal flow). Without an
-    /// amount there is nothing to prefill, the entry only opens the bazaar search.
-    /// </summary>
-    internal static GoalPanelData BuildAdvisorPanel(IEnumerable<PlayerState.Client.Model.StepPurchase> purchases, bool hasCookie)
-    {
-        var panel = new GoalPanelData();
-        foreach (var purchase in purchases.Where(p => !string.IsNullOrWhiteSpace(p.Name)))
-        {
-            var search = BazaarUtils.GetSearchValue(purchase.Tag, purchase.Name);
-            panel.Entries.Add(new GoalPanelEntry
-            {
-                Name = purchase.Name,
-                Amount = purchase.Amount ?? 0,
-                Command = OrderCommand(purchase.Amount, search, hasCookie)
-            });
-        }
-        return panel;
-    }
-
-    private static string OrderCommand(int? amount, string search, bool hasCookie)
-        => amount is not > 0 ? $"/cofl bazaarsearch {search}"
-            : hasCookie ? $"/cofl bzorder {amount} {search}" : $"/cofl bzorder search {amount} {search}";
 
     private static async Task<string> LoadAdvisorPanel(ModDescriptionService.PreRequestContainer preRequest)
     {

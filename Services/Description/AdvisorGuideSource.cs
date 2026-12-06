@@ -25,19 +25,15 @@ public interface IAdvisorGuideSource : IGoalGuideSource
 
     /// <summary>First actionable step for the screen: the advisor purchase on bazaar screens, otherwise the goal's.</summary>
     GoalGuideContext GetGuideContext(GuideRequest request);
-
-    /// <summary>The player is shown the confirm screen of the order the context asked for: remember it so the amount is not offered again.</summary>
-    /// <param name="request">The request of the screen</param>
-    /// <param name="context">What the guide asked for</param>
-    /// <param name="shownAmount">The amount the confirm screen shows, null when it could not be read (the guide's amount is used)</param>
-    void NoteOrdered(GuideRequest request, GoalGuideContext context, long? shownAmount);
 }
 
 /// <summary>
 /// Feeds the open bazaar purchases of the advisor's task into the goal guide (<see cref="GoalGuideModifier"/>), so
-/// the order screens guide exactly the missing amount the same way they do for goals. Without an open advisor
-/// purchase, for non prem+ users and outside the bazaar the goal source decides. Holds no state: everything
-/// lives in <see cref="IAdvisorPurchases"/>, so instances can be created per call.
+/// the bazaar screens guide exactly the missing amount the same way they do for goals. An advisor purchase can be
+/// ordered or bought instantly (<see cref="OffersInstantBuy"/>), while the player's buy order is filling only the
+/// instant buy of the rest is guided. Without an open advisor purchase, for non prem+ users and outside the bazaar
+/// the goal source decides. Holds no state: everything lives in <see cref="IAdvisorPurchases"/>, so instances can be
+/// created per call.
 /// </summary>
 public class AdvisorGuideSource : IAdvisorGuideSource
 {
@@ -77,11 +73,15 @@ public class AdvisorGuideSource : IAdvisorGuideSource
         if (!AdvisorAccess.IsPremPlus(request.Account) || !IsBazaarScreen(request.ChestName))
             return goals.GetGuideContext(request.McName);
         var open = advisor.GetCachedOpen(request.UserId, request.McName, Market);
-        var purchase = open.Purchases.FirstOrDefault(p => !string.IsNullOrWhiteSpace(p.Name));
-        return purchase == null
+        var item = open.Purchases.Select(AdvisorItem.From).FirstOrDefault(i => !string.IsNullOrWhiteSpace(i.Name) && !i.NothingToDo);
+        return item == null
             ? goals.GetGuideContext(request.McName)
-            : ToContext(purchase, BoosterCookieService.HasCookie(request.Settings, open.Cookie));
+            : ToContext(item, BoosterCookieService.HasCookie(request.Settings, open.Cookie));
     }
+
+    /// <summary>The advisor's buy step, the player chooses between a buy order and buying instantly.</summary>
+    internal static bool OffersInstantBuy(GoalGuideContext context)
+        => context?.Step?.Id == AdvisorStepId && context.Kind == StepKind.BuyOrder;
 
     /// <summary>The bazaar and the order screens the goal guide handles, advisor purchases are not guided anywhere else.</summary>
     internal static bool IsBazaarScreen(string chestName)
@@ -91,19 +91,13 @@ public class AdvisorGuideSource : IAdvisorGuideSource
             || OrderScreens.Contains(title, StringComparer.OrdinalIgnoreCase);
     }
 
-    private static GoalGuideContext ToContext(PlayerState.Client.Model.StepPurchase purchase, bool hasCookie)
+    /// <summary>A buy step for the amount still to order; while the buy order is filling an instant buy of the rest.</summary>
+    internal static GoalGuideContext ToContext(AdvisorItem item, bool hasCookie)
     {
-        var quantity = purchase.Amount ?? 0;
-        var step = new GoalStep { Id = AdvisorStepId, Kind = StepKind.BuyOrder, ItemTag = purchase.Tag, Quantity = quantity };
-        var search = BazaarUtils.GetSearchValue(purchase.Tag, purchase.Name);
-        return new GoalGuideContext(step, StepKind.BuyOrder, purchase.Name, search, quantity, hasCookie);
-    }
-
-    /// <inheritdoc/>
-    public void NoteOrdered(GuideRequest request, GoalGuideContext context, long? shownAmount)
-    {
-        if (context?.Step?.Id == AdvisorStepId)
-            advisor.NoteOrdered(request.UserId, request.McName, context.Step.ItemTag, shownAmount ?? context.Quantity);
+        var kind = item.IsWaiting ? StepKind.InstaBuy : StepKind.BuyOrder;
+        var quantity = item.BuyAmount;
+        var step = new GoalStep { Id = AdvisorStepId, Kind = kind, ItemTag = item.Tag, Quantity = quantity };
+        return new GoalGuideContext(step, kind, item.Name, item.Search, quantity, hasCookie);
     }
 
     /// <inheritdoc/>

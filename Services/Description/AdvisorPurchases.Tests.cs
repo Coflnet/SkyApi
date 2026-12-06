@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Collections.Immutable;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -211,118 +212,28 @@ public class AdvisorPurchasesTests
         (DateTime.UtcNow - started).Should().BeLessThan(TimeSpan.FromSeconds(2));
     }
 
-    /// <summary>Ordered amounts are subtracted, everything ordered hides the entry.</summary>
+    /// <summary>Regression: the snapshot amount is shown as is (SkyUserState subtracts open orders), a new amount shows after five seconds.</summary>
     [Test]
-    public async Task OrderedAmount_IsSubtracted_AndHidesWhenComplete()
+    public async Task SnapshotAmount_ShownAsIs_RefreshedAfterFiveSeconds()
     {
+        AdvisorPurchases.CacheDuration.Should().Be(TimeSpan.FromSeconds(5));
         Stored(Step("todo", "MOONDEW", "Moondew", 12, "bazaar"));
-        await purchases.GetOpen("u1", "Ekwav", "bazaar");
+        (await purchases.GetOpen("u1", "Ekwav", "bazaar")).Purchases.Single().Amount.Should().Be(12);
 
-        purchases.NoteOrdered("u1", "Ekwav", "MOONDEW", 5);
-        (await purchases.GetOpen("u1", "Ekwav", "bazaar")).Purchases.Single().Amount.Should().Be(7);
-
-        time.Advance(TimeSpan.FromSeconds(5));
-        purchases.NoteOrdered("u1", "Ekwav", "MOONDEW", 7);
-        (await purchases.GetOpen("u1", "Ekwav", "bazaar")).Purchases.Should().BeEmpty();
-    }
-
-    /// <summary>Showing the same confirm screen twice must not count the order twice.</summary>
-    [Test]
-    public async Task SameOrderNotedTwice_CountsOnce()
-    {
-        Stored(Step("todo", "MOONDEW", "Moondew", 12, "bazaar"));
-        await purchases.GetOpen("u1", "Ekwav", "bazaar");
-
-        purchases.NoteOrdered("u1", "Ekwav", "MOONDEW", 5);
-        purchases.NoteOrdered("u1", "Ekwav", "MOONDEW", 5);
+        Stored(Step("todo", "MOONDEW", "Moondew", 7, "bazaar"));
+        time.Advance(TimeSpan.FromSeconds(5) + TimeSpan.FromMilliseconds(1));
 
         (await purchases.GetOpen("u1", "Ekwav", "bazaar")).Purchases.Single().Amount.Should().Be(7);
     }
 
-    /// <summary>Regression: a partly filled order must keep hiding what is still open, 40 of 100 received leaves 60 outstanding.</summary>
+    /// <summary>An amount of 0 means nothing to order: no entry and no name verification.</summary>
     [Test]
-    public async Task PartialFill_KeepsOutstandingHidden()
+    public async Task ZeroAmount_IsNothingToOrder()
     {
-        Stored(Step("todo", "MOONDEW", "Moondew", 100, "bazaar"));
-        await purchases.GetOpen("u1", "Ekwav", "bazaar");
-        purchases.NoteOrdered("u1", "Ekwav", "MOONDEW", 100);
+        Stored(Step("todo", "MOONDEW", "Moondew", 0, "bazaar"));
 
-        Stored(Step("todo", "MOONDEW", "Moondew", 60, "bazaar"));
-        time.Advance(AdvisorPurchases.CacheDuration + TimeSpan.FromSeconds(1));
         (await purchases.GetOpen("u1", "Ekwav", "bazaar")).Purchases.Should().BeEmpty();
-
-        Stored(Step("todo", "MOONDEW", "Moondew", 100, "bazaar"));
-        purchases.NoteOrdered("u1", "Ekwav", "OTHER", 1);
-        time.Advance(AdvisorPurchases.CacheDuration + TimeSpan.FromSeconds(1));
-        (await purchases.GetOpen("u1", "Ekwav", "bazaar")).Purchases.Should().BeEmpty("nothing arrived, all 100 are still open");
-    }
-
-    /// <summary>Items bought elsewhere (more progress than the order) release the entry.</summary>
-    [Test]
-    public async Task MoreProgressThanOrdered_ReleasesEntry()
-    {
-        Stored(Step("todo", "MOONDEW", "Moondew", 100, "bazaar"));
-        await purchases.GetOpen("u1", "Ekwav", "bazaar");
-        purchases.NoteOrdered("u1", "Ekwav", "MOONDEW", 30);
-
-        Stored(Step("todo", "MOONDEW", "Moondew", 60, "bazaar"));
-        time.Advance(AdvisorPurchases.CacheDuration + TimeSpan.FromSeconds(1));
-
-        (await purchases.GetOpen("u1", "Ekwav", "bazaar")).Purchases.Single().Amount.Should().Be(60);
-    }
-
-    /// <summary>A record from a confirm screen that nothing confirmed ends after ten minutes.</summary>
-    [Test]
-    public async Task UnverifiedRecord_ExpiresAfterTenMinutes()
-    {
-        Stored(Step("todo", "MOONDEW", "Moondew", 12, "bazaar"));
-        await purchases.GetOpen("u1", "Ekwav", "bazaar");
-        purchases.NoteOrdered("u1", "Ekwav", "MOONDEW", 12);
-        time.Advance(AdvisorPurchases.UnverifiedFor + TimeSpan.FromSeconds(1));
-
-        (await purchases.GetOpen("u1", "Ekwav", "bazaar")).Purchases.Single().Amount.Should().Be(12);
-    }
-
-    /// <summary>An order overview without an open order for the item means the player backed out: the entry returns, not within the grace time.</summary>
-    [Test]
-    public async Task OverviewWithoutOrder_CancelsRecord_AfterGrace()
-    {
-        Stored(Step("todo", "MOONDEW", "Moondew", 12, "bazaar"));
-        await purchases.GetOpen("u1", "Ekwav", "bazaar");
-        purchases.NoteOrdered("u1", "Ekwav", "MOONDEW", 12);
-
-        purchases.NoteOpenBuyOrders("u1", "Ekwav", [("OTHER", true, 3)]);
-        (await purchases.GetOpen("u1", "Ekwav", "bazaar")).Purchases.Should().BeEmpty("the order may not be listed yet");
-
-        time.Advance(CancelGrace);
-        purchases.NoteOpenBuyOrders("u1", "Ekwav", [("OTHER", true, 3)]);
-        (await purchases.GetOpen("u1", "Ekwav", "bazaar")).Purchases.Single().Amount.Should().Be(12);
-    }
-
-    private static readonly TimeSpan CancelGrace = AdvisorPurchases.CancelGrace + TimeSpan.FromSeconds(1);
-
-    /// <summary>Several open orders of the item are summed, not overwritten.</summary>
-    [Test]
-    public async Task MultipleOpenOrders_AreSummed()
-    {
-        Stored(Step("todo", "MOONDEW", "Moondew", 12, "bazaar"));
-        await purchases.GetOpen("u1", "Ekwav", "bazaar");
-
-        purchases.NoteOpenBuyOrders("u1", "Ekwav", [("MOONDEW", true, 4), ("MOONDEW", true, 5)]);
-
-        (await purchases.GetOpen("u1", "Ekwav", "bazaar")).Purchases.Single().Amount.Should().Be(3);
-    }
-
-    /// <summary>Concurrent notes of different orders are all counted.</summary>
-    [Test]
-    public async Task ConcurrentNotes_AreAllCounted()
-    {
-        Stored(Step("todo", "MOONDEW", "Moondew", 1000, "bazaar"));
-        await purchases.GetOpen("u1", "Ekwav", "bazaar");
-
-        Parallel.For(1, 21, i => purchases.NoteOrdered("u1", "Ekwav", "MOONDEW", i));
-
-        (await purchases.GetOpen("u1", "Ekwav", "bazaar")).Purchases.Single().Amount.Should().Be(1000 - 210);
+        verified.Verify(v => v.IsVerified(It.IsAny<string>(), It.IsAny<string>()), Times.Never);
     }
 
     /// <summary>One account may only look up a handful of names.</summary>
@@ -338,74 +249,133 @@ public class AdvisorPurchasesTests
         api.Verify(a => a.RecommendationPlayerPlayerIdFocusStoredGetAsync("n5", 0, It.IsAny<CancellationToken>()), Times.Once);
     }
 
-    /// <summary>An open order for a purchase without amount hides the search entry as well.</summary>
+    /// <summary>The open order count is a placeholder until PlayerState client 0.28.0 carries StepPurchase.OnOrder: update this test when wiring it.</summary>
     [Test]
-    public async Task UnknownAmount_HiddenByOpenOrder()
+    public void OnOrderOf_IsNullUntilTheClientCarriesIt()
     {
-        Stored(Step("todo", "MOONDEW", "Moondew", null, "bazaar"));
-        await purchases.GetOpen("u1", "Ekwav", "bazaar");
+        var purchase = new StepPurchase { Tag = "MOONDEW", Name = "Moondew", Amount = 0 };
 
-        purchases.NoteOpenBuyOrders("u1", "Ekwav", [("MOONDEW", true, 5)]);
-
-        (await purchases.GetOpen("u1", "Ekwav", "bazaar")).Purchases.Should().BeEmpty();
+        AdvisorItem.OnOrderOf(purchase).Should().BeNull();
+        AdvisorItem.From(purchase).Should().Be(new AdvisorItem("MOONDEW", "Moondew", 0, 0));
     }
 
-    /// <summary>Confirming an order drops the cached purchases so the next load is fresh.</summary>
-    [Test]
-    public async Task NoteOrdered_DropsPurchaseCache()
+    /// <summary>Amount 0 with an open order waits for it and buys the unfilled rest, amount 0 without one is nothing to do.</summary>
+    [TestCase(12, 5, false, false, 12)]
+    [TestCase(0, 5, true, false, 5)]
+    [TestCase(0, 0, false, true, 0)]
+    [TestCase(null, 0, false, false, 0)]
+    public void AdvisorItem_States(int? amount, int onOrder, bool waiting, bool nothing, int buy)
     {
-        Stored(Step("todo", "MOONDEW", "Moondew", 12, "bazaar"));
-        await purchases.GetOpen("u1", "Ekwav", "bazaar");
+        var item = new AdvisorItem("MOONDEW", "Moondew", amount, onOrder);
 
-        purchases.NoteOrdered("u1", "Ekwav", "MOONDEW", 5);
-
-        purchases.GetCachedOpen("u1", "Ekwav", "bazaar").Purchases.Should().BeEmpty();
+        item.IsWaiting.Should().Be(waiting);
+        item.NothingToDo.Should().Be(nothing);
+        item.BuyAmount.Should().Be(buy);
     }
 
-    /// <summary>An order of unknown size (no amount offered) hides the entry.</summary>
+    private static readonly IReadOnlyDictionary<string, Coflnet.Sky.Bazaar.Client.Model.ItemPrice> MoondewPrices
+        = Prices(sellPrice: 100_000, buyPrice: 112_000);
+
+    private static IReadOnlyDictionary<string, Coflnet.Sky.Bazaar.Client.Model.ItemPrice> Prices(double sellPrice, double buyPrice)
+        => new Dictionary<string, Coflnet.Sky.Bazaar.Client.Model.ItemPrice>
+        {
+            ["MOONDEW"] = new() { SellPrice = sellPrice, BuyPrice = buyPrice }
+        };
+
+    private static string Strip(string text) => System.Text.RegularExpressions.Regex.Replace(text ?? "", "§.", "");
+
+    /// <summary>An order pays the top buy order (SellPrice), an instant buy the lowest sell offer (BuyPrice).</summary>
     [Test]
-    public async Task OrderWithUnknownAmount_HidesEntry()
+    public void BuyCost_OrderUsesTopBuyOrder_InstantUsesLowestOffer()
     {
-        Stored(Step("todo", "MOONDEW", "Moondew", null, "bazaar"));
-        (await purchases.GetOpen("u1", "Ekwav", "bazaar")).Purchases.Should().HaveCount(1);
+        var cost = BazaarBuyCost.Of(MoondewPrices, "MOONDEW", 12);
 
-        purchases.NoteOrdered("u1", "Ekwav", "MOONDEW", 0);
-
-        (await purchases.GetOpen("u1", "Ekwav", "bazaar")).Purchases.Should().BeEmpty();
+        cost.Order.Should().Be(1_200_000);
+        cost.Instant.Should().Be(1_344_000);
+        cost.Extra.Should().Be(144_000);
+        cost.ExtraPercent.Should().Be(12);
+        Strip(cost.Comparison()).Should().Be("Order: ~1.2M (waits for sellers) · Instant: 1.3M (+12%, +144.0K)");
     }
 
-    /// <summary>The order overview sets the verified open amount of an offered tag, other tags are ignored.</summary>
+    /// <summary>A missing price leaves its part out instead of showing 0.</summary>
     [Test]
-    public async Task OpenBuyOrders_HideTheOrderedAmount()
+    public void BuyCost_MissingPrice_IsLeftOut()
     {
-        Stored(Step("todo", "MOONDEW", "Moondew", 12, "bazaar"));
-        await purchases.GetOpen("u1", "Ekwav", "bazaar");
-
-        purchases.NoteOpenBuyOrders("u1", "Ekwav", [("MOONDEW", true, 9), ("OTHER", true, 100), ("MOONDEW", false, 50)]);
-
-        (await purchases.GetOpen("u1", "Ekwav", "bazaar")).Purchases.Single().Amount.Should().Be(3);
+        Strip(BazaarBuyCost.Of(Prices(0, 112_000), "MOONDEW", 12).Comparison()).Should().Be("Instant: 1.3M");
+        Strip(BazaarBuyCost.Of(Prices(100_000, 0), "MOONDEW", 12).Comparison()).Should().Be("Order: ~1.2M (waits for sellers)");
+        BazaarBuyCost.Of(MoondewPrices, "OTHER", 12).Comparison().Should().BeNull();
+        BazaarBuyCost.Of(null, "MOONDEW", 12).Comparison().Should().BeNull();
+        BazaarBuyCost.Of(MoondewPrices, "MOONDEW", 0).Should().Be(BazaarBuyCost.None);
     }
 
-    /// <summary>The panel entry uses the goal flow's order command with the exact amount.</summary>
+    /// <summary>A crossed book (instant cheaper than the order) shows a negative difference.</summary>
     [Test]
-    public void BuildAdvisorPanel_UsesBzorderWithAmount()
-    {
-        var list = new[] { new StepPurchase { Tag = "MOONDEW", Name = "Moondew", Amount = 12, Market = "bazaar" } };
+    public void BuyCost_InstantCheaper_ShowsNegativeDifference()
+        => BazaarBuyCost.Of(Prices(110, 100), "MOONDEW", 10).ExtraText.Should().Be("-9%, -100");
 
-        BazaarInfo.BuildAdvisorPanel(list, true).Entries.Single().Command.Should().StartWith("/cofl bzorder 12 ");
-        BazaarInfo.BuildAdvisorPanel(list, false).Entries.Single().Command.Should().StartWith("/cofl bzorder search 12 ");
+    private static List<LoreComponent> Components(IEnumerable<DescModification> lines)
+        => lines.Select(l => l.Value).Where(v => v.StartsWith("[")).SelectMany(v => System.Text.Json.JsonSerializer.Deserialize<List<LoreComponent>>(v)).ToList();
+
+    private static List<string> Texts(IEnumerable<DescModification> lines)
+        => lines.Select(l => l.Value.StartsWith("[") ? string.Concat(System.Text.Json.JsonSerializer.Deserialize<List<LoreComponent>>(l.Value).Select(c => c.Text)) : l.Value)
+            .Select(Strip).ToList();
+
+    /// <summary>Each item gets the order entry, the cost comparison and a separate instant buy entry that opens the product page.</summary>
+    [Test]
+    public void Panel_OrderComparisonAndInstantEntry()
+    {
+        var lines = AdvisorPanel.Lines([new AdvisorItem("MOONDEW", "Moondew", 12, 0)], true, MoondewPrices);
+
+        Texts(lines).Should().Equal(
+            "For your advisor task:",
+            "● order 12x Moondew",
+            "  Order: ~1.2M (waits for sellers) · Instant: 1.3M (+12%, +144.0K)",
+            "  » buy 12x instantly");
+        var clicks = Components(lines).Select(c => c.OnClick).ToList();
+        clicks.Should().Equal("/cofl bzorder 12 Moondew", null, "/cofl bazaarsearch Moondew");
     }
 
-    /// <summary>Without a known amount nothing is prefilled: the entry only searches.</summary>
+    /// <summary>Without a cookie the order entry uses the search flow, the instant entry stays the same.</summary>
     [Test]
-    public void BuildAdvisorPanel_UnknownAmount_UsesSearch()
+    public void Panel_NoCookie_OrderSearchesFirst()
     {
-        var list = new[] { new StepPurchase { Tag = "MOONDEW", Name = "Moondew", Amount = null, Market = "bazaar" } };
+        var clicks = Components(AdvisorPanel.Lines([new AdvisorItem("MOONDEW", "Moondew", 12, 0)], false, MoondewPrices)).Select(c => c.OnClick);
 
-        var entry = BazaarInfo.BuildAdvisorPanel(list, true).Entries.Single();
+        clicks.Should().Contain("/cofl bzorder search 12 Moondew").And.Contain("/cofl bazaarsearch Moondew");
+    }
 
-        entry.Command.Should().StartWith("/cofl bazaarsearch ").And.NotContain("bzorder");
-        entry.Amount.Should().Be(0);
+    /// <summary>Without prices there is no comparison line, never a 0.</summary>
+    [Test]
+    public void Panel_WithoutPrices_SkipsComparison()
+    {
+        var texts = Texts(AdvisorPanel.Lines([new AdvisorItem("MOONDEW", "Moondew", 12, 0)], true, null));
+
+        texts.Should().Equal("For your advisor task:", "● order 12x Moondew", "  » buy 12x instantly");
+    }
+
+    /// <summary>Amount 0 is nothing to order: no entry and no header.</summary>
+    [Test]
+    public void Panel_ZeroAmount_ShowsNothing()
+        => AdvisorPanel.Lines([new AdvisorItem("MOONDEW", "Moondew", 0, 0)], true, MoondewPrices).Should().BeEmpty();
+
+    /// <summary>While the buy order fills, the entry says so and offers buying the rest instantly.</summary>
+    [Test]
+    public void Panel_WaitingForOrder_OffersInstantRest()
+    {
+        var lines = AdvisorPanel.Lines([new AdvisorItem("MOONDEW", "Moondew", 0, 5)], true, MoondewPrices);
+
+        Texts(lines).Should().Equal("For your advisor task:", "● Moondew: Waiting for your buy order: 5 left · buy the rest now for 560.0K (+12%)");
+        Components(lines).Single().OnClick.Should().Be("/cofl bazaarsearch Moondew");
+    }
+
+    /// <summary>Without an amount the entry only searches.</summary>
+    [Test]
+    public void Panel_UnknownAmount_UsesSearch()
+    {
+        var lines = AdvisorPanel.Lines([new AdvisorItem("MOONDEW", "Moondew", null, 0)], true, MoondewPrices);
+
+        Texts(lines).Should().Equal("For your advisor task:", "● search Moondew");
+        Components(lines).Single().OnClick.Should().Be("/cofl bazaarsearch Moondew");
     }
 
     private static DataContainer PanelData(string panelJson, DescriptionSetting settings = null) => new()
@@ -438,8 +408,21 @@ public class AdvisorPurchasesTests
         new BazaarInfo().Apply(shown);
         new BazaarInfo().Apply(empty);
 
-        Rendered(shown).Should().Contain("For your advisor task:").And.Contain("order 12x Moondew").And.Contain("/cofl bzorder 12 ");
+        Rendered(shown).Should().Contain("For your advisor task:").And.Contain("order 12x Moondew").And.Contain("/cofl bzorder 12 ")
+            .And.Contain("instantly").And.Contain("/cofl bazaarsearch Moondew");
         Rendered(empty).Should().NotContain("advisor");
+    }
+
+    /// <summary>The panel prices the entries from the bazaar prices of the request.</summary>
+    [Test]
+    public void Apply_PanelUsesBazaarPrices()
+    {
+        var data = PanelData(LoadedJson(12, CookieState.Active));
+        data.bazaarPrices = MoondewPrices.ToImmutableDictionary();
+
+        new BazaarInfo().Apply(data);
+
+        Texts(data.mods.SelectMany(l => l)).Should().Contain("  Order: ~1.2M (waits for sellers) · Instant: 1.3M (+12%, +144.0K)");
     }
 
     /// <summary>The panel honours the NoCookie setting of the request, and shows "search" without an amount.</summary>
@@ -606,49 +589,110 @@ public class AdvisorPurchasesTests
         Panel(data).Should().Contain("/cofl bazaarsearch ").And.NotContain("bzorder").And.NotContain("0x");
     }
 
-    /// <summary>Showing the confirm screen of the advisor order remembers it, afterwards the entry is gone.</summary>
+    /// <summary>Regression: a confirm screen no longer changes the purchases, the snapshot (orders tracked from chat) decides.</summary>
     [Test]
-    public async Task Modifier_ConfirmScreen_RemembersOrder()
+    public async Task Modifier_ConfirmScreen_KeepsSnapshotAmount()
     {
         Stored(Step("todo", "MOONDEW", "Moondew", 12, "bazaar"));
-        var modifier = Modifier();
-        var pre = PreRequest(PremPlus);
-        modifier.Modify(pre);
-        await pre.ToLoad["goalGuide"];
+        var modifier = await LoadedModifier();
 
-        modifier.Apply(GuideScreen("Confirm Buy Order", (13, "Moondew", "MOONDEW"), (11, "Confirm", null)));
+        modifier.Apply(GuideScreen("Confirm Buy Order", "§7Order: §a5§7x §fMoondew", (13, "Moondew", "MOONDEW"), (11, "Confirm", null)));
 
-        (await purchases.GetOpen("u1", "Ekwav", "bazaar")).Purchases.Should().BeEmpty();
+        (await purchases.GetOpen("u1", "Ekwav", "bazaar")).Purchases.Single().Amount.Should().Be(12);
     }
 
-    /// <summary>The amount the confirm screen shows is recorded, not the guide's.</summary>
-    [Test]
-    public async Task Modifier_ConfirmScreen_RecordsShownAmount()
+    private async Task<GoalGuideModifier> LoadedModifier()
     {
-        Stored(Step("todo", "MOONDEW", "Moondew", 12, "bazaar"));
         var modifier = Modifier();
         var pre = PreRequest(PremPlus);
         modifier.Modify(pre);
         await pre.ToLoad["goalGuide"];
-
-        modifier.Apply(GuideScreen("Confirm Buy Order", "§7Order: §a5§7x §fMoondew", (13, "Moondew", "MOONDEW")));
-
-        (await purchases.GetOpen("u1", "Ekwav", "bazaar")).Purchases.Single().Amount.Should().Be(7);
+        return modifier;
     }
 
-    /// <summary>A confirm screen that does not show the item is never recorded.</summary>
+    private static DataContainer WithPrices(DataContainer data)
+    {
+        data.bazaarPrices = MoondewPrices.ToImmutableDictionary();
+        return data;
+    }
+
+    /// <summary>The guide's panel lines as the player reads them.</summary>
+    private static string PanelText(DataContainer data) => string.Join("\n", Texts(data.mods.Skip(54).SelectMany(l => l)));
+
+    private static bool IsHighlighted(DataContainer data, int slot) => data.mods[slot].Any(m => m.Type == DescModification.ModType.HIGHLIGHT);
+
+    private static string AppendedLore(DataContainer data, int slot)
+        => Strip(data.mods[slot].SingleOrDefault(m => m.Type == DescModification.ModType.APPEND)?.Value);
+
+    /// <summary>The product page outlines both ways to buy, each with its price.</summary>
     [Test]
-    public async Task Modifier_ConfirmScreenWithoutItem_IsNotRecorded()
+    public async Task Modifier_ProductPage_OffersOrderAndInstant()
     {
         Stored(Step("todo", "MOONDEW", "Moondew", 12, "bazaar"));
-        var modifier = Modifier();
-        var pre = PreRequest(PremPlus);
-        modifier.Modify(pre);
-        await pre.ToLoad["goalGuide"];
+        var modifier = await LoadedModifier();
+        var data = WithPrices(GuideScreen("Farming ➜ Moondew", (10, "§aBuy Instantly", null), (13, "§aMoondew", "MOONDEW"), (15, "§6Create Buy Order", null)));
 
-        modifier.Apply(GuideScreen("Confirm Buy Order"));
+        modifier.Apply(data);
 
-        (await purchases.GetOpen("u1", "Ekwav", "bazaar")).Purchases.Should().HaveCount(1);
+        IsHighlighted(data, 10).Should().BeTrue();
+        IsHighlighted(data, 15).Should().BeTrue();
+        AppendedLore(data, 15).Should().Be("Advisor: ~1.2M, cheaper but waits for sellers");
+        AppendedLore(data, 10).Should().Be("Advisor: right away for 1.3M (+12%, +144.0K)");
+        PanelText(data).Should().Contain("Step: Create Buy Order (12x Moondew, ~1.2M) or Buy Instantly (1.3M, +12%, +144.0K)");
+    }
+
+    /// <summary>Without prices the product page still offers both, without made up numbers.</summary>
+    [Test]
+    public async Task Modifier_ProductPageWithoutPrices_OffersBothWithoutNumbers()
+    {
+        Stored(Step("todo", "MOONDEW", "Moondew", 12, "bazaar"));
+        var modifier = await LoadedModifier();
+        var data = GuideScreen("Farming ➜ Moondew", (10, "§aBuy Instantly", null), (13, "§aMoondew", "MOONDEW"), (15, "§6Create Buy Order", null));
+
+        modifier.Apply(data);
+
+        PanelText(data).Should().Contain("Create Buy Order (12x Moondew) or Buy Instantly").And.NotContain("Buy Instantly (");
+        AppendedLore(data, 10).Should().Be("Advisor: right away");
+    }
+
+    /// <summary>The Instant Buy screen follows the instant buy flow: Custom Amount with the advisor amount, capped by the menu.</summary>
+    [Test]
+    public async Task Modifier_InstantBuyScreen_FillsCappedAmount()
+    {
+        Stored(Step("todo", "MOONDEW", "Moondew", 12, "bazaar"));
+        var modifier = await LoadedModifier();
+        var capped = GuideScreen("Moondew ➜ Instant Buy", "§7Buy up to §a8§7x", (16, "§aCustom Amount", null), (13, "Moondew", "MOONDEW"));
+
+        modifier.Apply(capped);
+
+        IsHighlighted(capped, 16).Should().BeTrue();
+        PanelText(capped).Should().Contain("Custom Amount -> enter 8");
+    }
+
+    /// <summary>The order screens keep the buy order flow.</summary>
+    [Test]
+    public async Task Modifier_OrderScreen_KeepsBuyOrderFlow()
+    {
+        Stored(Step("todo", "MOONDEW", "Moondew", 12, "bazaar"));
+        var modifier = await LoadedModifier();
+        var data = GuideScreen("How many do you want?", (16, "§aCustom Amount", null), (13, "Moondew", "MOONDEW"));
+
+        modifier.Apply(data);
+
+        IsHighlighted(data, 16).Should().BeTrue();
+        PanelText(data).Should().Contain("Custom Amount -> enter 12");
+    }
+
+    /// <summary>While the buy order fills, the guide only offers buying the rest instantly.</summary>
+    [Test]
+    public void GuideContext_WaitingForOrder_IsInstantBuyOfTheRest()
+    {
+        var ctx = AdvisorGuideSource.ToContext(new AdvisorItem("MOONDEW", "Moondew", 0, 5), true);
+
+        ctx.Kind.Should().Be(StepKind.InstaBuy);
+        ctx.Quantity.Should().Be(5);
+        AdvisorGuideSource.OffersInstantBuy(ctx).Should().BeFalse();
+        AdvisorGuideSource.OffersInstantBuy(AdvisorGuideSource.ToContext(new AdvisorItem("MOONDEW", "Moondew", 12, 0), true)).Should().BeTrue();
     }
 
     /// <summary>Chests that are not bazaar screens never wait for or request the advisor.</summary>

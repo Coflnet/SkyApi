@@ -75,12 +75,11 @@ public class GoalGuideModifier : ICustomModifier
         await advisorSource.EnsureLoaded(userId, preRequest.mcName, account, preRequest.inventory?.ChestName);
     }
 
-    private static GoalGuideContext GetContext(IGoalGuideSource source, DataContainer data, out GuideRequest request)
+    private static GoalGuideContext GetContext(IGoalGuideSource source, DataContainer data)
     {
-        request = null;
         if (source is not IAdvisorGuideSource advisorSource)
             return source?.GetGuideContext(data.mcName);
-        request = new GuideRequest(data.userId, data.mcName, data.inventory?.ChestName, data.accountInfo, data.inventory?.Settings);
+        var request = new GuideRequest(data.userId, data.mcName, data.inventory?.ChestName, data.accountInfo, data.inventory?.Settings);
         return advisorSource.GetGuideContext(request);
     }
 
@@ -91,15 +90,13 @@ public class GoalGuideModifier : ICustomModifier
         {
             if (string.IsNullOrEmpty(data?.mcName) || data.mods == null)
                 return;
-            var source = sourceFactory();
-            var ctx = GetContext(source, data, out var request);
+            var ctx = GetContext(sourceFactory(), data);
             if (ctx == null)
                 return;
             var screen = new Screen(data);
-            if (request != null && screen.IsConfirmOf(ctx))
-                ((IAdvisorGuideSource)source).NoteOrdered(request, ctx, screen.ShownAmount());
             var guide = ctx.Kind switch
             {
+                StepKind.BuyOrder when AdvisorGuideSource.OffersInstantBuy(ctx) => OrderOrInstant(screen, ctx, data),
                 StepKind.BuyOrder => BuyOrder(screen, ctx, data),
                 StepKind.InstaBuy => InstaBuy(screen, ctx),
                 StepKind.Auction => Auction(screen, ctx),
@@ -112,8 +109,7 @@ public class GoalGuideModifier : ICustomModifier
             if (guide == null)
                 return;
             guide = WithMarginWarning(guide, ctx);
-            if (guide.Slot is int slot && slot >= 0 && slot < data.mods.Count)
-                data.mods[slot].Add(new DescModification(DescModification.ModType.HIGHLIGHT, -1, OutlineColor));
+            Mark(data, guide);
             var lines = new List<DescModification>
             {
                 new LoreBuilder().AddText($"{McColorCodes.GOLD}Step: {McColorCodes.WHITE}{guide.Hint}", guide.Hover, guide.OnClick).BuildLine()
@@ -128,7 +124,37 @@ public class GoalGuideModifier : ICustomModifier
         }
     }
 
-    private sealed record Guide(string Hint, int? Slot = null, string OnClick = null, string Hover = null, DescModification Fill = null);
+    /// <summary>What the guide shows on the screen.</summary>
+    /// <param name="Hint">Text of the "Step:" line</param>
+    /// <param name="Slot">Slot to outline</param>
+    /// <param name="OnClick">Command of the step line</param>
+    /// <param name="Hover">Hover of the step line</param>
+    /// <param name="Fill">Extra line filling a sign</param>
+    /// <param name="Marks">Further slots to outline, each with a lore line, when the player has a choice</param>
+    private sealed record Guide(string Hint, int? Slot = null, string OnClick = null, string Hover = null, DescModification Fill = null,
+        IReadOnlyList<SlotHint> Marks = null);
+
+    /// <summary>A slot to outline with a short line appended to its lore.</summary>
+    private sealed record SlotHint(int Slot, string Lore);
+
+    private static void Mark(DataContainer data, Guide guide)
+    {
+        if (guide.Slot is int slot)
+            Highlight(data, slot);
+        foreach (var mark in guide.Marks ?? [])
+        {
+            if (Highlight(data, mark.Slot))
+                data.mods[mark.Slot].Add(new DescModification(DescModification.ModType.APPEND, 0, mark.Lore));
+        }
+    }
+
+    private static bool Highlight(DataContainer data, int slot)
+    {
+        if (slot < 0 || slot >= data.mods.Count)
+            return false;
+        data.mods[slot].Add(new DescModification(DescModification.ModType.HIGHLIGHT, -1, OutlineColor));
+        return true;
+    }
 
     /// <summary>Same warning as the hud line when the buy price leaves no margin after the sell tax.</summary>
     private static Guide WithMarginWarning(Guide guide, GoalGuideContext ctx)
@@ -170,6 +196,38 @@ public class GoalGuideModifier : ICustomModifier
     /// <summary>"12x Moondew", just the name when the amount is not known.</summary>
     private static string AmountOf(GoalGuideContext ctx) => ctx.Quantity > 0 ? $"{ctx.Quantity}x {ctx.ItemName}" : ctx.ItemName;
 
+    /// <summary>
+    /// A buy the player may order or buy instantly (advisor): the product page offers both with their prices, the
+    /// Instant Buy screens follow the instant buy flow, every other screen the buy order flow.
+    /// </summary>
+    private static Guide OrderOrInstant(Screen s, GoalGuideContext ctx, DataContainer data)
+    {
+        if (s.IsProductPage && s.IsProductOf(ctx))
+            return ChooseHowToBuy(s, ctx, BazaarBuyCost.Of(data.bazaarPrices, ctx.Step.ItemTag, ctx.Quantity));
+        if ((s.IsInstantBuyAmount && s.IsProductOf(ctx)) || s.Is("Confirm Instant Buy"))
+            return InstaBuy(s, ctx);
+        return BuyOrder(s, ctx, data);
+    }
+
+    /// <summary>"Create Buy Order (12x Moondew, ~1.2M) or Buy Instantly (1.4M, +12%, +150.0K)", both buttons outlined.</summary>
+    private static Guide ChooseHowToBuy(Screen s, GoalGuideContext ctx, BazaarBuyCost cost)
+    {
+        var order = $"Create Buy Order ({Join(AmountOf(ctx), cost.OrderText)})";
+        var instant = "Buy Instantly" + (Join(cost.InstantText, cost.ExtraText) is { Length: > 0 } price ? $" ({price})" : "");
+        var marks = new List<SlotHint>
+        {
+            new(s.Find("Create Buy Order", 15), $"{McColorCodes.GREEN}Advisor: {McColorCodes.GRAY}" + Join(cost.OrderText, "cheaper but waits for sellers")),
+            new(s.Find("Buy Instantly", 10), $"{McColorCodes.GREEN}Advisor: {McColorCodes.GRAY}right away" + InstantPrice(cost))
+        };
+        return new Guide($"{order} or {instant}", Marks: marks);
+    }
+
+    /// <summary>" for 1.4M (+12%, +150.0K)", empty without a price.</summary>
+    private static string InstantPrice(BazaarBuyCost cost)
+        => cost.InstantText == null ? "" : $" for {cost.InstantText}" + (cost.ExtraText == null ? "" : $" ({cost.ExtraText})");
+
+    private static string Join(params string[] parts) => string.Join(", ", parts.Where(p => !string.IsNullOrEmpty(p)));
+
     private static Guide InstaBuy(Screen s, GoalGuideContext ctx)
     {
         var qty = ctx.Quantity;
@@ -178,6 +236,8 @@ public class GoalGuideModifier : ICustomModifier
         if (s.IsInstantBuyAmount && s.IsProductOf(ctx))
         {
             var slot = s.Find("Custom Amount", 16);
+            if (qty <= 0)
+                return new Guide("Custom Amount -> enter how many you need", slot);
             var cap = InstantBuyMaxAmount.ParseMaxAmountFromText(s.TextAt(slot));
             var amount = InstantBuyMaxAmount.CapAmount(qty, cap);
             return new Guide($"Custom Amount -> enter {amount}", slot,
@@ -287,36 +347,6 @@ public class GoalGuideModifier : ICustomModifier
 
         public bool Is(string name) => title.Equals(name, StringComparison.OrdinalIgnoreCase);
         public bool Contains(string part) => title.Contains(part, StringComparison.OrdinalIgnoreCase);
-        /// <summary>The confirm screen of the order or instant buy of the item the context is about.</summary>
-        public bool IsConfirmOf(GoalGuideContext ctx) => (Is("Confirm Buy Order") || Is("Confirm Instant Buy")) && ShowsItem(ctx);
-
-        /// <summary>True only when a slot positively shows the item (tag or name), an unknown screen is never the item's.</summary>
-        public bool ShowsItem(GoalGuideContext ctx)
-        {
-            for (int i = 0; i < Count; i++)
-            {
-                if (ctx.Step.ItemTag != null && TagAt(i) == ctx.Step.ItemTag)
-                    return true;
-                if (ctx.ItemName != null && NameAt(i) is { } n && Strip(n).Contains(Strip(ctx.ItemName), StringComparison.OrdinalIgnoreCase))
-                    return true;
-            }
-            return false;
-        }
-
-        /// <summary>The amount the screen shows ("Amount: 64x" / "Order: 64x" in a slot text), null when there is none.</summary>
-        public long? ShownAmount()
-        {
-            for (int i = 0; i < Count; i++)
-            {
-                var match = AmountLine.Match(Strip(TextAt(i)));
-                if (match.Success && long.TryParse(match.Groups[1].Value.Replace(",", ""), NumberStyles.None, CultureInfo.InvariantCulture, out var amount) && amount > 0)
-                    return amount;
-            }
-            return null;
-        }
-
-        private static readonly Regex AmountLine = new(@"(?:amount|order)\s*:\s*([\d,]+)\s*x", RegexOptions.IgnoreCase);
-
         public bool IsInstantBuyAmount => title.Contains('➜') && title.TrimEnd().EndsWith("Instant Buy", StringComparison.OrdinalIgnoreCase);
 
         public bool IsProductPage => title.Contains('➜') && !IsInstantBuyAmount
