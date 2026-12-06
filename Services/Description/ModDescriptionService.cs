@@ -95,6 +95,11 @@ public partial class ModDescriptionService : IDisposable
     // backoff so an outage of the instance settings service doesn't make every request wait for the lookup
     private static readonly TimeSpan InstanceFailureTtl = TimeSpan.FromSeconds(5);
     private readonly TimeSpan settingsTimeout;
+    private static readonly Prometheus.Counter SettingsLookupFailures = Prometheus.Metrics.CreateCounter(
+        "sky_api_description_settings_lookup_failures_total", "Settings lookups that faulted after a retry or timed out, the update is published without user id",
+        new Prometheus.CounterConfiguration { LabelNames = new[] { "stage" } });
+    private const int SettingsFailureLogInterval = 100;
+    private long settingsFailureLogCounter;
     private readonly TimeSpan accountInfoTimeout;
     private readonly TimeSpan sniperTimeout;
     private static volatile ImmutableHashSet<string> automaticBazaarShardTags = ImmutableHashSet.Create<string>(StringComparer.OrdinalIgnoreCase);
@@ -167,6 +172,9 @@ public partial class ModDescriptionService : IDisposable
         settingsTimeout = GetTimeout(config, "DESCRIPTION_SETTINGS_TIMEOUT_MS", 750);
         accountInfoTimeout = GetTimeout(config, "DESCRIPTION_ACCOUNT_TIMEOUT_MS", 250);
         sniperTimeout = GetTimeout(config, "DESCRIPTION_SNIPER_TIMEOUT_MS", 1000);
+        PublishUserIdTimeout = GetTimeout(config, "DESCRIPTION_PUBLISH_USER_TIMEOUT_MS", 5000);
+        MaxPendingPublishBytes = long.TryParse(config?["DESCRIPTION_PUBLISH_MAX_PENDING_BYTES"], out var maxBytes) && maxBytes > 0
+            ? maxBytes : DefaultMaxPendingPublishBytes;
     }
 
     private static TimeSpan GetTimeout(IConfiguration config, string key, int defaultMilliseconds) =>
@@ -245,6 +253,8 @@ public partial class ModDescriptionService : IDisposable
         private int disposed;
         public SelfUpdatingValue<DescriptionSetting> Settings { get; } = settings;
         public Task<SelfUpdatingValue<AccountInfo>> AccountInfo { get; } = accountInfo;
+        /// <summary>The user id of the binding the entry was loaded for, null for signed-out entries.</summary>
+        public string? UserId { get; init; }
 
         public void Dispose()
         {
@@ -316,17 +326,18 @@ public partial class ModDescriptionService : IDisposable
     /// <param name="auctionRepresent">Already parsed descriptions whose canonical item IDs should be forwarded.</param>
     /// <returns>A list of processed <see cref="Item"/> objects with descriptions applied.</returns>
     public List<Item> ProduceInventory(InventoryData inventoryData, string playerId, string userId, List<(SaveAuction auction, string[] desc)> auctionRepresent = null)
-        => PublishInventory(inventoryData, playerId, userId, InventoryToItems(inventoryData, auctionRepresent));
+        => PublishInventory(inventoryData, InventoryToItems(inventoryData, auctionRepresent), new PublishTarget(playerId, userId));
 
-    private List<Item> PublishInventory(InventoryData inventoryData, string playerId, string userId, List<Item> items)
+    private List<Item> PublishInventory(InventoryData inventoryData, List<Item> items, PublishTarget target)
     {
+        var playerId = target.PlayerId;
         try
         {
             ahListChecker.CheckItems(items, playerId);
             // anonymous player only ineresting if ah contains seller
             if (playerId == null && !items.Any(i => i?.Description?.Contains("Seller") ?? false))
                 return items;
-            ProduceInventory(inventoryData.ChestName, playerId, userId, items, inventoryData.Position, inventoryData.HeldSlot);
+            ProduceOrDefer(inventoryData, items, target);
             return items;
         }
         catch (Exception e) when (e is not OutOfMemoryException)
@@ -357,9 +368,17 @@ public partial class ModDescriptionService : IDisposable
     /// <param name="items"></param>
     /// <param name="position"></param>
     /// <param name="heldSlot">index into <paramref name="items"/> of the held item, null when unknown</param>
-    public void ProduceInventory(string chestName, string playerId, string userId, List<Item> items, BlockPos position = null, int? heldSlot = null)
+    /// <param name="receivedAt">when the upload arrived, keeps updates ordered; defaults to now</param>
+    public void ProduceInventory(string chestName, string playerId, string userId, List<Item> items, BlockPos position = null, int? heldSlot = null, DateTime? receivedAt = null)
     {
-        stateService.Produce(playerId, new()
+        stateService.Produce(playerId, BuildInventoryUpdate(chestName, userId, items, position, heldSlot, receivedAt));
+        logger.LogInformation("produced state update " + playerId + " " + chestName);
+    }
+
+    private static UpdateMessage BuildInventoryUpdate(string chestName, string? userId, List<Item> items, BlockPos position, int? heldSlot, DateTime? receivedAt)
+    {
+        var uploadTime = receivedAt ?? DateTime.UtcNow;
+        return new()
         {
             Kind = UpdateMessage.UpdateKind.INVENTORY,
             Chest = new ChestView
@@ -367,13 +386,12 @@ public partial class ModDescriptionService : IDisposable
                 Name = chestName,
                 Items = items,
                 Position = position,
-                OpenedAt = DateTime.UtcNow,
+                OpenedAt = uploadTime,
                 HeldSlot = heldSlot
             },
             UserId = userId,
-            ReceivedAt = DateTime.UtcNow
-        });
-        logger.LogInformation("produced state update " + playerId + " " + chestName);
+            ReceivedAt = uploadTime
+        };
     }
 
     internal List<Item> InventoryToItems(InventoryData modDescription, List<(SaveAuction auction, string[] desc)> auctionRepresent = null)
@@ -605,6 +623,8 @@ public partial class ModDescriptionService : IDisposable
         /// Task resolving the Coflnet user id of the requesting player (null if unknown). Set once the settings lookup started.
         /// </summary>
         public Task<string?>? userId => userIdSource.Task;
+        /// <summary>When the request arrived, used for the published update so it can't be reordered by lookup latency.</summary>
+        internal readonly DateTime ReceivedAt = DateTime.UtcNow;
         internal readonly TaskCompletionSource<string?> userIdSource = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
@@ -633,7 +653,7 @@ public partial class ModDescriptionService : IDisposable
         preRequest.ItemTags = null;
         CheckUpToDateCache();
 
-        var (userSettings, userInfoTask) = await GetSettingForConid(mcName, sessionId, inventory.Settings);
+        var (userSettings, userInfoTask, boundUserId, lateUserId) = await GetSettingForConid(mcName, sessionId, inventory.Settings);
         if (inventory.Settings?.Fields == null)
         {
             inventory.Settings = userSettings ?? DescriptionSetting.Default;
@@ -642,6 +662,7 @@ public partial class ModDescriptionService : IDisposable
         var pricesTask = inventory.Settings.Disabled ? null
             : GetPrices(auctionRepresent.Select(a => a.auction), NeedsAiValues(inventory.Settings, matchingModifiers.Select(m => m.Modifier)));
         var userInfo = await userInfoTask;
+        // the response content (userIdSource, DataContainer.userId) intentionally keeps userInfo.UserId, only the publish uses the bound user
         preRequest.userIdSource.TrySetResult(userInfo.UserId);
 
         List<Item> items = new();
@@ -650,8 +671,12 @@ public partial class ModDescriptionService : IDisposable
             using var publishActivity = ActivitySource.StartActivity("inventory.publish", ActivityKind.Internal);
             try
             {
-                items = PublishInventory(inventory, mcName, userInfo.UserId, InventoryItems(itemTags, auctionRepresent));
+                // the binding knows the user even when the (slow, optional) account info lookup timed out
+                var publishUserId = boundUserId ?? userInfo.UserId;
+                var target = new PublishTarget(mcName, publishUserId, preRequest.ReceivedAt, UserIdResolution.For(publishUserId, lateUserId));
+                items = PublishInventory(inventory, InventoryItems(itemTags, auctionRepresent), target);
                 itemTags = null;
+                // goals keep the HEAD gate, they must not start running for requests whose account info lookup timed out
                 if (!string.IsNullOrEmpty(userInfo.UserId) && goalService != null)
                     await goalService.OnInventory(userInfo.UserId, mcName, items, inventory.ForceGoalRefresh, inventory.Settings,
                         auctionRepresent.Select(a => a.auction?.Tag).ToList());
@@ -998,51 +1023,84 @@ public partial class ModDescriptionService : IDisposable
         return NBT.UidToLong(u.Substring(u.Length - 12));
     }
 
-    private async Task<(DescriptionSetting Settings, Task<AccountInfo> AccountInfo)> GetSettingForConid(string playeruuid, string sessionId, DescriptionSetting requestSettings)
+    private async Task<SettingsResolution> GetSettingForConid(string playeruuid, string sessionId, DescriptionSetting requestSettings)
     {
         var fallback = requestSettings ?? DescriptionSetting.Default;
         if (string.IsNullOrEmpty(sessionId) && !IsDevMode)
-            return (fallback, Task.FromResult(new AccountInfo()));
+            return new(fallback, Task.FromResult(new AccountInfo()), null, null);
         if (IsDevMode)
-            return (DescriptionSetting.Default, Task.FromResult(new AccountInfo { UserId = "1" }));
+            return new(DescriptionSetting.Default, Task.FromResult(new AccountInfo { UserId = "1" }), null, null);
 
         using var activity = ActivitySource.StartActivity("settings.resolve", ActivityKind.Internal);
         if (playeruuid == null)
-            return (fallback, Task.FromResult(new AccountInfo()));
+            return new(fallback, Task.FromResult(new AccountInfo()), null, null);
         // keyed by the hashed id (name + session) so equal session ids of different players can't collide
         var cacheKey = idConverter.ComputeConnectionId(playeruuid, sessionId).Item2;
         if (settingsCache.TryGetValue<SettingsCacheEntry>(cacheKey, out var cached)
             || instanceCache.TryGetValue(cacheKey, out cached))
         {
             activity?.SetTag("cache.hit", true);
-            return (cached.Settings.Value ?? fallback, GetAccountInfo(cached));
+            return new(cached.Settings.Value ?? fallback, GetAccountInfo(cached), cached.UserId, null);
         }
 
         activity?.SetTag("cache.hit", false);
+        var entry = await LoadSettingsOnce(cacheKey, activity);
+        if (entry == null)
+            return new(fallback, Task.FromResult(new AccountInfo()), null, () => ResolveUserIdLater(cacheKey));
+        return new(entry.Settings.Value ?? fallback, GetAccountInfo(entry), entry.UserId, null);
+    }
+
+    /// <summary>
+    /// One attempt within the response budget, no retry on the response path (it would add latency and amplify an outage).
+    /// A null result means no entry (failed, timed out, or the load produced none); the publish then resolves the user later.
+    /// </summary>
+    private async Task<SettingsCacheEntry?> LoadSettingsOnce(string cacheKey, Activity? activity)
+    {
+        var result = await TryLoadSettings(cacheKey, activity);
+        if (result.Outcome != SettingsLoadOutcome.Loaded)
+            OnSettingsLookupFailed(result.Outcome);
+        return result.Entry;
+    }
+
+    private enum SettingsLoadOutcome { Loaded, TimedOut, Faulted }
+
+    private async Task<(SettingsCacheEntry? Entry, SettingsLoadOutcome Outcome)> TryLoadSettings(string cacheKey, Activity? activity, TimeSpan? timeout = null)
+    {
         var lazy = settingsLoads.GetOrAdd(cacheKey, _ => new Lazy<Task<SettingsCacheEntry>>(
             () => LoadSettings(cacheKey), LazyThreadSafetyMode.ExecutionAndPublication));
         var load = lazy.Value;
         _ = RemoveSettingsLoadWhenComplete(cacheKey, lazy, load);
         try
         {
-            var entry = await load.WaitAsync(settingsTimeout);
-            if (entry == null)
-                return (fallback, Task.FromResult(new AccountInfo()));
-            return (entry.Settings.Value ?? fallback, GetAccountInfo(entry));
+            return (await load.WaitAsync(timeout ?? settingsTimeout), SettingsLoadOutcome.Loaded);
         }
         catch (TimeoutException)
         {
             activity?.SetTag("settings.fallback", "timeout");
-            logger.LogWarning("Settings lookup timed out after {TimeoutMs}ms", settingsTimeout.TotalMilliseconds);
+            return (null, SettingsLoadOutcome.TimedOut);
         }
         catch (Exception e)
         {
             activity?.SetStatus(ActivityStatusCode.Error, e.Message);
             activity?.SetTag("settings.fallback", "error");
-            logger.LogWarning(e, "Settings lookup failed; using request defaults");
+            logger.LogDebug(e, "Settings lookup failed");
+            // a faulted load must not be joined again by the retry
+            RemoveSettingsLoad(cacheKey, lazy);
+            return (null, SettingsLoadOutcome.Faulted);
         }
-        return (fallback, Task.FromResult(new AccountInfo()));
     }
+
+    private void OnSettingsLookupFailed(SettingsLoadOutcome outcome)
+    {
+        var stage = outcome == SettingsLoadOutcome.TimedOut ? "settings_timeout" : "settings_error";
+        SettingsLookupFailures.WithLabels(stage).Inc();
+        var count = Interlocked.Increment(ref settingsFailureLogCounter);
+        if (count % SettingsFailureLogInterval == 1)
+            logger.LogWarning("Settings lookup failed ({Stage}), publishing without user id ({Count} failures so far)", stage, count);
+    }
+
+    private void RemoveSettingsLoad(string cacheKey, Lazy<Task<SettingsCacheEntry>> lazy) =>
+        ((ICollection<KeyValuePair<string, Lazy<Task<SettingsCacheEntry>>>>)settingsLoads).Remove(new(cacheKey, lazy));
 
     private async Task<SettingsCacheEntry> LoadSettings(string conId)
     {
@@ -1081,7 +1139,7 @@ public partial class ModDescriptionService : IDisposable
             throw;
         }
 
-        var entry = new SettingsCacheEntry(description, accountInfo, binding);
+        var entry = new SettingsCacheEntry(description, accountInfo, binding) { UserId = userId };
         // AfterChange runs once Value is set; subscribe before caching so no change is missed
         binding.AfterChange += newUserId => EvictWhenUserChanged(conId, entry, userId, newUserId);
         if (!TryCacheEntry(conId, entry, new MemoryCacheEntryOptions { Size = 1, SlidingExpiration = TimeSpan.FromMinutes(30) }))
@@ -1207,8 +1265,7 @@ public partial class ModDescriptionService : IDisposable
         }
         finally
         {
-            if (settingsLoads.TryGetValue(sessionId, out var current) && ReferenceEquals(current, lazy))
-                settingsLoads.TryRemove(sessionId, out _);
+            RemoveSettingsLoad(sessionId, lazy);
         }
     }
 

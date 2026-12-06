@@ -260,12 +260,12 @@ public class ModDescriptionServiceTests
         }
     }
 
-    private static string TwoSlotInventoryNbt(string itemId = "THEORETICAL_HOE_WHEAT_3")
+    private static string TwoSlotInventoryNbt(string itemId = "THEORETICAL_HOE_WHEAT_3", int bigAttributeLength = 0)
     {
         var hoe = new fNbt.Tags.NbtCompound() {
             new fNbt.Tags.NbtString("id", "minecraft:diamond_hoe"), new fNbt.Tags.NbtByte("Count", 1),
             new fNbt.Tags.NbtCompound("tag") {
-                new fNbt.Tags.NbtCompound("ExtraAttributes") { new fNbt.Tags.NbtString("id", itemId) },
+                new fNbt.Tags.NbtCompound("ExtraAttributes") { new fNbt.Tags.NbtString("id", itemId), new fNbt.Tags.NbtString("big", new string('x', bigAttributeLength)) },
                 new fNbt.Tags.NbtCompound("display") {
                     new fNbt.Tags.NbtString("Name", "§9Wheat Hoe"),
                     new fNbt.Tags.NbtList("Lore", new[] { new fNbt.Tags.NbtString(null, "§9RARE") })
@@ -1225,5 +1225,323 @@ public class ModDescriptionServiceTests
             method.Invoke(service, new object[] { new SaveAuction(), 0, data, new System.Text.StringBuilder(), DescriptionField.DefaultLore });
 
         logger.Verify(l => l.Log(LogLevel.Error, It.IsAny<EventId>(), It.IsAny<It.IsAnyType>(), It.IsAny<System.Exception>(), It.IsAny<System.Func<It.IsAnyType, System.Exception, string>>()), Times.Never);
+    }
+
+    private async Task<UpdateMessage> PublishInventoryAsSession()
+    {
+        UpdateMessage produced = null;
+        stateUpdates.Setup(s => s.Produce("player", It.IsAny<UpdateMessage>())).Callback<string, UpdateMessage>((_, m) => produced = m);
+        service.DeserializedCache.LastUpdate = DateTime.UtcNow;
+        var inventory = new InventoryDataWithSettings
+        {
+            ChestName = "Inventory", FullInventoryNbt = TwoSlotInventoryNbt("SKYBLOCK_MENU"),
+            Settings = new DescriptionSetting { Fields = [[DescriptionField.TAG]], Disabled = true }
+        };
+        await service.GetModifications(inventory, "player", "sid");
+        return produced;
+    }
+
+    private void SetupBoundUser(string userId = "user-1") =>
+        service.UserBindingFactory = _ => Task.FromResult(SelfUpdatingValue<string>.CreateNoUpdate(userId));
+
+    [Test]
+    public async Task LoggedInUserWithSlowAccountInfoPublishesWithBindingUserIdWithoutWaiting()
+    {
+        SetupSignedOutUser();
+        SetupBoundUser();
+        settingsApi.Setup(api => api.GetSettingWithHttpInfoAsync(It.IsAny<string>(), "accountInfo", It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns(async () =>
+            {
+                await Task.Delay(3000);
+                return new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(System.Net.HttpStatusCode.NoContent, null);
+            });
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+
+        var produced = await PublishInventoryAsSession();
+
+        produced.UserId.Should().Be("user-1");
+        watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(2));
+    }
+
+    [Test]
+    public async Task LoggedInUserWithoutAccountInfoRecordStillGetsUserId()
+    {
+        SetupSignedOutUser();
+        SetupBoundUser();
+
+        var produced = await PublishInventoryAsSession();
+
+        produced.UserId.Should().Be("user-1");
+    }
+
+    [Test]
+    public async Task PublishedUpdateKeepsTheRequestStartTime()
+    {
+        SetupSignedOutUser();
+        SetupBoundUser();
+        var before = DateTime.UtcNow;
+        settingsApi.Setup(api => api.GetSettingWithHttpInfoAsync(It.IsAny<string>(), "accountInfo", It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns(async () =>
+            {
+                await Task.Delay(400);
+                return new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(System.Net.HttpStatusCode.NoContent, null);
+            });
+
+        var produced = await PublishInventoryAsSession();
+
+        produced.ReceivedAt.Should().BeBefore(before.AddMilliseconds(300));
+    }
+
+    [Test]
+    public async Task SignedOutUserPublishesWithoutUserIdAndWithoutRetry()
+    {
+        SetupSignedOutUser();
+        var calls = 0;
+        service.UserBindingFactory = _ => { calls++; return Task.FromResult(SelfUpdatingValue<string>.CreateNoUpdate((string)null)); };
+        instanceClient.Setup(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(InstanceSettingsResult.Found(DisabledInstanceSettings()));
+
+        var produced = await PublishInventoryAsSession();
+
+        calls.Should().Be(1);
+        produced.UserId.Should().BeNull();
+    }
+
+    [Test]
+    public async Task FaultedSettingsLoadIsRetriedOnlyOffTheResponsePath()
+    {
+        SetupSignedOutUser();
+        var calls = 0;
+        service.UserBindingFactory = async _ =>
+        {
+            if (++calls == 1)
+            {
+                await Task.Delay(400);
+                throw new InvalidOperationException("settings unavailable");
+            }
+            return SelfUpdatingValue<string>.CreateNoUpdate("user-1");
+        };
+
+        var (produced, responded) = await PublishInventoryAsSessionDelayed();
+
+        responded.Should().BeLessThan(TimeSpan.FromMilliseconds(700), "the response path makes a single attempt");
+        (await produced).UserId.Should().Be("user-1");
+        calls.Should().Be(2);
+    }
+
+    [Test]
+    public async Task TimedOutSettingsLoadIsNotWaitedOnTwice()
+    {
+        SetupSignedOutUser();
+        var calls = 0;
+        service.UserBindingFactory = _ => { calls++; return new TaskCompletionSource<SelfUpdatingValue<string>>().Task; };
+        service.PublishUserIdTimeout = TimeSpan.FromMilliseconds(300);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+
+        var (produced, responded) = await PublishInventoryAsSessionDelayed();
+
+        responded.Should().BeLessThan(TimeSpan.FromMilliseconds(1300));
+        (await produced).UserId.Should().BeNull();
+        calls.Should().Be(1);
+        watch.Elapsed.Should().BeLessThan(TimeSpan.FromMilliseconds(3000));
+    }
+
+    [Test]
+    public async Task SlowSettingsLookupStillPublishesWithUserId()
+    {
+        SetupSignedOutUser();
+        var calls = 0;
+        service.UserBindingFactory = async _ =>
+        {
+            calls++;
+            await Task.Delay(2000);
+            return SelfUpdatingValue<string>.CreateNoUpdate("user-1");
+        };
+
+        var (produced, _) = await PublishInventoryAsSessionDelayed();
+
+        (await produced).UserId.Should().Be("user-1");
+        calls.Should().Be(1, "the publish joins the in-flight lookup");
+    }
+
+    [Test]
+    public async Task LoreResponseDoesNotWaitForTheDelayedPublish()
+    {
+        SetupSignedOutUser();
+        service.UserBindingFactory = async _ =>
+        {
+            await Task.Delay(2000);
+            return SelfUpdatingValue<string>.CreateNoUpdate("user-1");
+        };
+
+        var (produced, responded) = await PublishInventoryAsSessionDelayed();
+
+        responded.Should().BeLessThan(TimeSpan.FromMilliseconds(1500));
+        produced.IsCompleted.Should().BeFalse();
+        (await produced).UserId.Should().Be("user-1");
+    }
+
+    [Test]
+    public async Task NotLoggedInSessionPublishesWithoutUserIdAndIsCounted()
+    {
+        SetupSignedOutUser();
+        service.UserBindingFactory = _ => Task.FromResult(SelfUpdatingValue<string>.CreateNoUpdate((string)null));
+        instanceClient.Setup(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(InstanceSettingsResult.Found(DisabledInstanceSettings()));
+        var before = PublishWithoutUserCount("not_logged_in");
+
+        var produced = await PublishInventoryAsSession();
+
+        produced.UserId.Should().BeNull();
+        PublishWithoutUserCount("not_logged_in").Should().Be(before + 1);
+    }
+
+    [Test]
+    public async Task ThrowingSettingsLookupStillPublishes()
+    {
+        SetupSignedOutUser();
+        var calls = 0;
+        service.UserBindingFactory = _ => { calls++; throw new InvalidOperationException("settings unavailable"); };
+        var before = PublishWithoutUserCount("error");
+
+        var (produced, _) = await PublishInventoryAsSessionDelayed();
+
+        (await produced).UserId.Should().BeNull();
+        calls.Should().Be(2, "one attempt on the response path and one for the delayed publish");
+        PublishWithoutUserCount("error").Should().Be(before + 1);
+    }
+
+    [Test]
+    public async Task DelayedPublishesPastTheCapArePublishedImmediatelyAndCounted()
+    {
+        SetupSignedOutUser();
+        service.UserBindingFactory = _ => new TaskCompletionSource<SelfUpdatingValue<string>>().Task;
+        service.PublishUserIdTimeout = TimeSpan.FromSeconds(30);
+        service.MaxPendingPublishBytes = 1;
+        var before = PublishWithoutUserCount("over_cap");
+
+        var (produced, _) = await PublishInventoryAsSessionDelayed();
+
+        (await produced).UserId.Should().BeNull();
+        PublishWithoutUserCount("over_cap").Should().Be(before + 1);
+        service.PendingPublishesForTests.Should().Be(0);
+        service.PendingPublishBytesForTests.Should().Be(0);
+    }
+
+    [Test]
+    public async Task LargeAttributeValuesCountTowardsTheBudget()
+    {
+        SetupSignedOutUser();
+        service.UserBindingFactory = _ => new TaskCompletionSource<SelfUpdatingValue<string>>().Task;
+        service.PublishUserIdTimeout = TimeSpan.FromSeconds(30);
+        service.MaxPendingPublishBytes = 50_000;
+        var before = PublishWithoutUserCount("over_cap");
+        var produced = new TaskCompletionSource<UpdateMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        stateUpdates.Setup(s => s.Produce("player", It.IsAny<UpdateMessage>())).Callback<string, UpdateMessage>((_, m) => produced.TrySetResult(m));
+        service.DeserializedCache.LastUpdate = DateTime.UtcNow;
+        var inventory = new InventoryDataWithSettings
+        {
+            ChestName = "Inventory", FullInventoryNbt = TwoSlotInventoryNbt("SKYBLOCK_MENU", 30_000),
+            Settings = new DescriptionSetting { Fields = [[DescriptionField.TAG]], Disabled = true }
+        };
+
+        await service.GetModifications(inventory, "player", "sid");
+
+        (await produced.Task.WaitAsync(TimeSpan.FromSeconds(5))).UserId.Should().BeNull();
+        PublishWithoutUserCount("over_cap").Should().Be(before + 1);
+        service.PendingPublishBytesForTests.Should().Be(0);
+    }
+
+    [Test]
+    public void ValueEstimateCountsStringsArraysAndLists()
+    {
+        ModDescriptionService.EstimateValueBytes(new string('x', 1000), 0).Should().BeGreaterThan(2000);
+        ModDescriptionService.EstimateValueBytes(new int[1000], 0).Should().BeGreaterThan(4000);
+        ModDescriptionService.EstimateValueBytes(new List<object>(Enumerable.Repeat<object>(new string('x', 100), 100)), 0).Should().BeGreaterThan(20_000);
+    }
+
+    [Test]
+    public void PendingPublishBudgetDefaultsTo64Megabytes()
+    {
+        service.MaxPendingPublishBytes.Should().Be(64L * 1024 * 1024);
+    }
+
+    [Test]
+    public async Task SuccessfulDelayedPublishReleasesTheBudget()
+    {
+        SetupSignedOutUser();
+        service.UserBindingFactory = async _ =>
+        {
+            await Task.Delay(1000);
+            return SelfUpdatingValue<string>.CreateNoUpdate("user-1");
+        };
+
+        var (produced, _) = await PublishInventoryAsSessionDelayed();
+        await produced;
+
+        await WaitForBudgetRelease();
+    }
+
+    [Test]
+    public async Task TimedOutDelayedPublishReleasesTheBudget()
+    {
+        SetupSignedOutUser();
+        service.UserBindingFactory = _ => new TaskCompletionSource<SelfUpdatingValue<string>>().Task;
+        service.PublishUserIdTimeout = TimeSpan.FromMilliseconds(200);
+
+        var (produced, _) = await PublishInventoryAsSessionDelayed();
+        await produced;
+
+        await WaitForBudgetRelease();
+    }
+
+    [Test]
+    public async Task DelayedPublishReleasesTheBudgetWhenProduceThrows()
+    {
+        SetupSignedOutUser();
+        var lookupGate = new TaskCompletionSource<SelfUpdatingValue<string>>();
+        service.UserBindingFactory = _ => lookupGate.Task;
+        var called = new TaskCompletionSource();
+        stateUpdates.Setup(s => s.Produce("player", It.IsAny<UpdateMessage>()))
+            .Callback<string, UpdateMessage>((_, _) => called.TrySetResult())
+            .Throws(new InvalidOperationException("kafka down"));
+        service.DeserializedCache.LastUpdate = DateTime.UtcNow;
+        var inventory = new InventoryDataWithSettings
+        {
+            ChestName = "Inventory", FullInventoryNbt = TwoSlotInventoryNbt("SKYBLOCK_MENU"),
+            Settings = new DescriptionSetting { Fields = [[DescriptionField.TAG]], Disabled = true }
+        };
+
+        await service.GetModifications(inventory, "player", "sid");
+        service.PendingPublishesForTests.Should().Be(1);
+        lookupGate.SetResult(SelfUpdatingValue<string>.CreateNoUpdate("user-1"));
+        await called.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        await WaitForBudgetRelease();
+    }
+
+    private async Task WaitForBudgetRelease()
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while ((service.PendingPublishesForTests != 0 || service.PendingPublishBytesForTests != 0) && DateTime.UtcNow < deadline)
+            await Task.Delay(20);
+        service.PendingPublishesForTests.Should().Be(0);
+        service.PendingPublishBytesForTests.Should().Be(0);
+    }
+
+    private static double PublishWithoutUserCount(string reason) =>
+        ModDescriptionService.PublishWithoutUserForTests.WithLabels(reason).Value;
+
+    private async Task<(Task<UpdateMessage> Produced, TimeSpan Responded)> PublishInventoryAsSessionDelayed()
+    {
+        var produced = new TaskCompletionSource<UpdateMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        stateUpdates.Setup(s => s.Produce("player", It.IsAny<UpdateMessage>())).Callback<string, UpdateMessage>((_, m) => produced.TrySetResult(m));
+        service.DeserializedCache.LastUpdate = DateTime.UtcNow;
+        var inventory = new InventoryDataWithSettings
+        {
+            ChestName = "Inventory", FullInventoryNbt = TwoSlotInventoryNbt("SKYBLOCK_MENU"),
+            Settings = new DescriptionSetting { Fields = [[DescriptionField.TAG]], Disabled = true }
+        };
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        await service.GetModifications(inventory, "player", "sid");
+        return (produced.Task.WaitAsync(TimeSpan.FromSeconds(10)), watch.Elapsed);
     }
 }
