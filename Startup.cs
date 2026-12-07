@@ -182,6 +182,7 @@ namespace Coflnet.Sky.Api
             services.AddSingleton<FilterPobularityService>();
             services.AddSingleton<NetworthService>();
             services.AddSingleton<MinionCompactionService>();
+            services.AddSingleton<MinionMarketService>();
             services.AddSingleton<IScrapingDetectionService, ScrapingDetectionService>();
             services.AddScoped<AiRateLimitFilter>();
             services.AddSingleton<EmbeddingService>();

@@ -1,0 +1,480 @@
+#nullable enable
+using System;
+using System.Collections.Generic;
+using System.Linq;
+using AwesomeAssertions;
+using Coflnet.Sky.Commands.Shared;
+using NUnit.Framework;
+
+namespace Coflnet.Sky.Api.Services;
+
+public class MinionSetupEvaluatorTests
+{
+    private static MinionService.Product Product(string tag, double npc = 0, double perTime = 1)
+        => new(tag, perTime, npc, null, null) { Tag = tag };
+
+    private static MinionService.Cost Cost(string tag, double quantity)
+        => new(tag, quantity) { Tag = tag };
+
+    private static MinionService.Minion Minion(string name, string type, string product, double npc, int tiers = 2, int storage = 64, double delay = 14, double recipe = 10)
+        => new(name, Enumerable.Repeat(delay, tiers).ToList(), Enumerable.Repeat(storage, tiers).ToList(), type,
+            Enumerable.Range(0, tiers).Select(_ => new List<MinionService.Cost> { Cost(product, recipe) }).ToList(), [Product(product, npc)]);
+
+    private static MinionMarket Market(params (string Tag, double Buy, double Sell)[] prices)
+        => new(prices.ToDictionary(p => p.Tag, p => new MinionItemPrice(p.Buy, p.Sell)), new Dictionary<string, double>(), new Dictionary<string, MinionCompaction>());
+
+    private static MinionSetupInput Setup(string tag, string? fuel = null, string? shipping = null, params string[] upgrades)
+        => new() { Id = "a", GeneratorTag = tag, Fuel = fuel, Shipping = shipping, Upgrades = upgrades.ToList() };
+
+    private static MinionSetupResult Evaluate(MinionSetupEvaluator evaluator, MinionSetupInput setup, double away = 12)
+        => evaluator.Evaluate(new MinionSetupRequest { Setups = [setup], AwayHours = away }, DateTime.UtcNow).Setups.Single();
+
+    /// <summary>Coal at 5 coins, a 64 item storage: 64 items per 12 h visit are all it can sell.</summary>
+    private static MinionSetupEvaluator CoalEvaluator(int storage = 64, params (string, double, double)[] extra)
+        => new([Minion("Coal Minion", "Mining", "COAL", 1, storage: storage)],
+            Market([("COAL", 5, 4), .. extra]));
+
+    /// <summary>A wheat minion with a storage that never fills, so only speed matters; no fuel shares its product tag.</summary>
+    private static MinionSetupEvaluator WheatEvaluator(params (string, double, double)[] extra)
+        => new([Minion("Wheat Minion", "Farming", "WHEAT", 1, storage: 6400)], Market([("WHEAT", 5, 4), .. extra]));
+
+    [Test]
+    public void BaselineCoinsPerHour_IsWhatTheStorageCanSellBetweenVisits()
+    {
+        var result = Evaluate(CoalEvaluator(), Setup("COAL_GENERATOR_1"));
+
+        result.Known.Should().BeTrue();
+        result.CoinsPerHour.Should().BeApproximately(64 * 5 / 12.0, 0.01);
+        result.StorageLimited.Should().BeTrue();
+        result.HoursToFill.Should().BeApproximately(64 * 28 / 3600.0, 0.01);
+    }
+
+    [Test]
+    public void UnknownMinionOrTier_IsNotKnown_WithNullFiguresNeverZero()
+    {
+        var evaluator = CoalEvaluator();
+
+        var unknown = Evaluate(evaluator, Setup("LILY_PAD_GENERATOR_7"));
+        var tooHigh = Evaluate(evaluator, Setup("COAL_GENERATOR_9"));
+
+        foreach (var result in new[] { unknown, tooHigh })
+        {
+            result.Known.Should().BeFalse();
+            result.CoinsPerHour.Should().BeNull();
+            result.HoursToFill.Should().BeNull();
+            result.Options.Should().BeEmpty();
+            result.Replacements.Should().BeEmpty();
+        }
+    }
+
+    [Test]
+    public void TierComesFromTheTagSuffix_OrFromTheField()
+    {
+        var evaluator = CoalEvaluator(storage: 6400);
+
+        var bySuffix = Evaluate(evaluator, Setup("COAL_GENERATOR_2"));
+        var byField = Evaluate(evaluator, new MinionSetupInput { Id = "a", GeneratorTag = "COAL_GENERATOR", Tier = 2 });
+
+        bySuffix.Tier.Should().Be(2);
+        byField.CoinsPerHour.Should().Be(bySuffix.CoinsPerHour);
+    }
+
+    [Test]
+    public void ABetterPermanentFuel_IsOfferedWithItsCostAndPayback()
+    {
+        var evaluator = WheatEvaluator(("ENCHANTED_LAVA_BUCKET", 100, 90));
+
+        var result = Evaluate(evaluator, Setup("WHEAT_GENERATOR_2"));
+
+        var fuel = result.Options.Single(o => o.Kind == "fuel");
+        fuel.Tag.Should().Be("ENCHANTED_LAVA_BUCKET");
+        fuel.ItemCost.Should().Be(100);
+        fuel.Recurring.Should().BeFalse();
+        fuel.DeltaCoinsPerHour.Should().BeApproximately(result.CoinsPerHour!.Value * 0.25, 0.1);
+        fuel.PaybackHours.Should().BeApproximately(100 / fuel.DeltaCoinsPerHour, 0.1);
+    }
+
+    [Test]
+    public void FuelThatOnlyBurnsShortlyIsNotSuggested_WhenItsRunningCostExceedsTheGain()
+    {
+        var evaluator = WheatEvaluator(("COAL_BLOCK", 500, 400));
+
+        var result = Evaluate(evaluator, Setup("WHEAT_GENERATOR_2"));
+
+        result.Options.Should().NotContain(o => o.Tag == "COAL_BLOCK");
+    }
+
+    [Test]
+    public void ShortLivedFuel_BoostsOnlyItsShareOfTheAwayTime()
+    {
+        // Foul Flesh: +90% for 5 h of 12 h away, one item per visit
+        var evaluator = CoalEvaluator(6400, ("FOUL_FLESH", 2, 1));
+        var baseline = Evaluate(evaluator, Setup("COAL_GENERATOR_2")).CoinsPerHour!.Value;
+
+        var fuel = Evaluate(evaluator, Setup("COAL_GENERATOR_2")).Options.Single(o => o.Tag == "FOUL_FLESH");
+
+        fuel.Recurring.Should().BeTrue();
+        fuel.PaybackHours.Should().BeNull();
+        var expectedGain = baseline * 0.9 * 5 / 12 - 2 / 12.0;
+        fuel.DeltaCoinsPerHour.Should().BeApproximately(expectedGain, 0.6);
+    }
+
+    [Test]
+    public void FuelWithoutAPrice_IsNeverSuggested()
+    {
+        var result = Evaluate(WheatEvaluator(), Setup("WHEAT_GENERATOR_2"));
+
+        result.Options.Should().BeEmpty();
+    }
+
+    [Test]
+    public void ACompactor_ReplacesNothing_WhenASlotIsFree_AndStretchesALimitedStorage()
+    {
+        var evaluator = CoalEvaluator(64, ("COMPACTOR", 1000, 900));
+
+        var result = Evaluate(evaluator, Setup("COAL_GENERATOR_1"));
+
+        var option = result.Options.Single(o => o.Kind == "upgrade");
+        option.Tag.Should().Be("COMPACTOR");
+        option.Replaces.Should().BeNull();
+        option.CoinsPerHour.Should().BeApproximately(576 * 5 / 12.0, 0.1);
+        option.PaybackHours.Should().BeApproximately(1000 / option.DeltaCoinsPerHour, 0.1);
+    }
+
+    [Test]
+    public void ACompactor_IsNotOffered_WhenTheProductHasNoBlockForm()
+    {
+        var evaluator = new MinionSetupEvaluator([Minion("Cobblestone Minion", "Mining", "COBBLESTONE", 1)],
+            Market(("COBBLESTONE", 3, 2), ("COMPACTOR", 1000, 900)));
+
+        var result = Evaluate(evaluator, Setup("COBBLESTONE_GENERATOR_1"));
+
+        result.Options.Should().BeEmpty();
+    }
+
+    [Test]
+    public void WithBothSlotsTaken_TheUpgradeReplacesTheOneWhoseLossCostsTheLeast()
+    {
+        var evaluator = CoalEvaluator(6400, ("DIAMOND_SPREADING", 500, 400), ("DIAMOND", 100, 90));
+
+        var result = Evaluate(evaluator, Setup("COAL_GENERATOR_2", null, null, "FLYCATCHER_UPGRADE", "MINION_EXPANDER"));
+
+        var option = result.Options.Single(o => o.Tag == "DIAMOND_SPREADING");
+        option.Replaces.Should().Be("MINION_EXPANDER");
+        option.DeltaCoinsPerHour.Should().BeGreaterThan(0);
+    }
+
+    [Test]
+    public void DiamondSpreading_IsOfferedToAnyMinion_NotOnlyMiningOnes()
+    {
+        var evaluator = new MinionSetupEvaluator([Minion("Wheat Minion", "Farming", "WHEAT", 1, storage: 6400)],
+            Market(("WHEAT", 3, 2), ("DIAMOND_SPREADING", 500, 400), ("DIAMOND", 100, 90)));
+
+        var result = Evaluate(evaluator, Setup("WHEAT_GENERATOR_2"));
+
+        result.Options.Should().Contain(o => o.Tag == "DIAMOND_SPREADING");
+    }
+
+    [Test]
+    public void TheExtraDiamond_IsValuedAtItsNpcPrice_WhenNobodyListsIt()
+    {
+        var diamond = Minion("Diamond Minion", "Mining", "DIAMOND", 8);
+        var wheat = Minion("Wheat Minion", "Farming", "WHEAT", 1, storage: 6400);
+        var evaluator = new MinionSetupEvaluator([wheat, diamond], Market(("WHEAT", 3, 2)));
+
+        var plain = Evaluate(evaluator, Setup("WHEAT_GENERATOR_2"));
+        var spread = Evaluate(evaluator, Setup("WHEAT_GENERATOR_2", null, null, "DIAMOND_SPREADING"));
+
+        spread.CoinsPerHour.Should().BeGreaterThan(plain.CoinsPerHour!.Value + 1);
+    }
+
+    [Test]
+    public void InfernoFuelBlock_IsNeverSuggested_AndIsReportedWhenWorn()
+    {
+        var evaluator = WheatEvaluator(("INFERNO_FUEL_BLOCK", 100, 90));
+
+        var plain = Evaluate(evaluator, Setup("WHEAT_GENERATOR_2"));
+        var worn = Evaluate(evaluator, Setup("WHEAT_GENERATOR_2", "INFERNO_FUEL_BLOCK"));
+
+        plain.Options.Should().BeEmpty();
+        worn.UnknownItems.Should().Contain("INFERNO_FUEL_BLOCK");
+        worn.UnreliableFigure.Should().BeTrue();
+    }
+
+    [Test]
+    public void AWornFuelTheDataDoesNotKnow_GetsNoFuelOptions()
+    {
+        var evaluator = WheatEvaluator(("ENCHANTED_LAVA_BUCKET", 100, 90), ("HAMSTER_WHEEL", 100, 90));
+
+        var result = Evaluate(evaluator, Setup("WHEAT_GENERATOR_2", "MYSTERY_FUEL"));
+
+        result.Options.Should().NotContain(o => o.Kind == "fuel");
+        result.UnknownItems.Should().Contain("MYSTERY_FUEL");
+        result.CoinsPerHour.Should().NotBeNull();
+    }
+
+    [TestCase("INFERNO_HYPERGOLIC_BLAZE_ROD")]
+    [TestCase("INFERNO_FUEL_BLOCK")]
+    public void AWornInfernoFuel_MakesTheFigureUnreliable(string fuel)
+    {
+        var evaluator = WheatEvaluator(("ENCHANTED_LAVA_BUCKET", 100, 90));
+
+        var result = Evaluate(evaluator, Setup("WHEAT_GENERATOR_2", fuel));
+
+        result.UnreliableFigure.Should().BeTrue();
+        result.CoinsPerHour.Should().BeNull();
+        result.Options.Should().BeEmpty();
+    }
+
+    [Test]
+    public void SolarPanel_WornIsListedSoTheFigureIsMarked()
+    {
+        var result = Evaluate(WheatEvaluator(), Setup("WHEAT_GENERATOR_2", "SOLAR_PANEL"));
+
+        result.UnknownItems.Should().Contain("SOLAR_PANEL");
+    }
+
+    [Test]
+    public void SolarPanel_IsNeverSuggested_ButUnderstoodWhenWorn()
+    {
+        var evaluator = WheatEvaluator(("SOLAR_PANEL", 100, 90));
+
+        var plain = Evaluate(evaluator, Setup("WHEAT_GENERATOR_2"));
+        var worn = Evaluate(evaluator, Setup("WHEAT_GENERATOR_2", "SOLAR_PANEL"));
+
+        plain.Options.Should().BeEmpty();
+        worn.CoinsPerHour.Should().BeApproximately(plain.CoinsPerHour!.Value * 1.25, 0.1);
+    }
+
+    [Test]
+    public void AFuelThatBurnsLongerThanTheAwayTime_CostsOneItemPerBurnTime()
+    {
+        // Hamster Wheel: +50 % for 24 h, away 12 h: full duty, one wheel per day
+        var evaluator = WheatEvaluator(("HAMSTER_WHEEL", 240, 200));
+        var plain = Evaluate(evaluator, Setup("WHEAT_GENERATOR_2")).CoinsPerHour!.Value;
+
+        var fuel = Evaluate(evaluator, Setup("WHEAT_GENERATOR_2")).Options.Single(o => o.Tag == "HAMSTER_WHEEL");
+
+        fuel.DeltaCoinsPerHour.Should().BeApproximately(plain * 0.5 - 240 / 24.0, 0.3);
+    }
+
+    [Test]
+    public void EverburningFlame_GivesCombatMinionsFiveMorePercent()
+    {
+        var flame = MinionSetupData.Fuel("EVERBURNING_FLAME")!;
+
+        flame.SpeedFor("Mining").Should().BeApproximately(0.35, 1e-9);
+        flame.SpeedFor("Combat").Should().BeApproximately(0.40, 1e-9);
+    }
+
+    [Test]
+    public void FuelNamesAreTheGameTags()
+    {
+        MinionSetupData.Fuel("CHEESE_FUEL").Should().NotBeNull();
+        MinionSetupData.Fuel("TASTY_CHEESE").Should().BeNull();
+        MinionSetupData.Fuel("INFERNO_FUEL_BLOCK").Should().BeNull();
+        MinionSetupData.BlockForms.Keys.Should().NotContain(["NETHER_STALK", "BONE"]);
+    }
+
+    [Test]
+    public void WithBothSlotsOnUnknownUpgrades_NothingIsReplaced()
+    {
+        var evaluator = WheatEvaluator(("DIAMOND_SPREADING", 500, 400), ("DIAMOND", 100, 90));
+
+        var result = Evaluate(evaluator, Setup("WHEAT_GENERATOR_2", null, null, "MYSTERY_A", "MYSTERY_B"));
+
+        result.Options.Should().NotContain(o => o.Kind == "upgrade");
+    }
+
+    [Test]
+    public void AnUpgradeThatDoesNotApplyToTheMinion_IsNeverReplaced()
+    {
+        // Berberis only works in farming minions, so on a mining minion its slot is not the evaluator's to take
+        var evaluator = new MinionSetupEvaluator([Minion("Coal Minion", "Mining", "COAL", 1, storage: 6400)],
+            Market(("COAL", 5, 4), ("DIAMOND_SPREADING", 500, 400), ("DIAMOND", 100, 90)));
+
+        var result = Evaluate(evaluator, Setup("COAL_GENERATOR_2", null, null, "BERBERIS_FUEL_INJECTOR", "MYSTERY_B"));
+
+        result.Options.Should().NotContain(o => o.Kind == "upgrade");
+    }
+
+    [Test]
+    public void BerberisFuelInjector_SpeedsUpFarmingMinions()
+    {
+        var evaluator = WheatEvaluator();
+
+        var plain = Evaluate(evaluator, Setup("WHEAT_GENERATOR_2"));
+        var worn = Evaluate(evaluator, Setup("WHEAT_GENERATOR_2", null, null, "BERBERIS_FUEL_INJECTOR"));
+
+        worn.CoinsPerHour.Should().BeApproximately(plain.CoinsPerHour!.Value * 1.15, 0.1);
+    }
+
+    [Test]
+    public void ASoulflowEngine_GivesNoFigureAndNoAdvice()
+    {
+        var evaluator = WheatEvaluator(("DIAMOND_SPREADING", 500, 400), ("DIAMOND", 100, 90));
+
+        foreach (var engine in new[] { "SOULFLOW_ENGINE", "LESSER_SOULFLOW_ENGINE" })
+        {
+            var result = Evaluate(evaluator, Setup("WHEAT_GENERATOR_2", null, null, engine));
+
+            result.Known.Should().BeTrue();
+            result.UnreliableFigure.Should().BeTrue();
+            result.CoinsPerHour.Should().BeNull();
+            result.Options.Should().BeEmpty();
+            result.Replacements.Should().BeEmpty();
+        }
+    }
+
+    [Test]
+    public void TwoCopiesOfAnUpgrade_FillBothSlots_AndTheirEffectsAdd()
+    {
+        var evaluator = WheatEvaluator(("DIAMOND_SPREADING", 500, 400), ("DIAMOND", 100, 90));
+
+        var plain = Evaluate(evaluator, Setup("WHEAT_GENERATOR_2")).CoinsPerHour!.Value;
+        var twice = Evaluate(evaluator, Setup("WHEAT_GENERATOR_2", null, null, "MINION_EXPANDER", "MINION_EXPANDER"));
+
+        twice.CoinsPerHour.Should().BeApproximately(plain * 1.10, 0.1);
+        var option = twice.Options.Single(o => o.Tag == "DIAMOND_SPREADING");
+        option.Replaces.Should().Be("MINION_EXPANDER");
+    }
+
+    [Test]
+    public void AWornSuperCompactor_ValuesOnlyTheCompactedForm()
+    {
+        var market = new MinionMarket(
+            new Dictionary<string, MinionItemPrice> { ["COAL"] = new(5, 4), ["ENCHANTED_COAL"] = new(100, 90) },
+            new Dictionary<string, double>(), new Dictionary<string, MinionCompaction> { ["COAL"] = new("ENCHANTED_COAL", 160) });
+        var evaluator = new MinionSetupEvaluator([Minion("Coal Minion", "Mining", "COAL", 1, storage: 6400)], market);
+
+        var raw = Evaluate(evaluator, Setup("COAL_GENERATOR_2")).CoinsPerHour!.Value;
+        var compacted = Evaluate(evaluator, Setup("COAL_GENERATOR_2", null, null, "SUPER_COMPACTOR_3000")).CoinsPerHour!.Value;
+
+        // 12 h at 28 s per harvest is 1542 coal, 9.64 enchanted coal at 100: worse than selling raw, and the compactor cannot be skipped
+        compacted.Should().BeApproximately(1542.86 / 160 * 100 / 12, 0.5);
+        compacted.Should().BeLessThan(raw);
+    }
+
+    [Test]
+    public void ABlockOfAnUnpricedItem_IsWorthNineTimesTheNpcPrice()
+    {
+        var evaluator = new MinionSetupEvaluator([Minion("Coal Minion", "Mining", "COAL", 3)], Market(("COMPACTOR", 1000, 900)));
+
+        var result = Evaluate(evaluator, Setup("COAL_GENERATOR_1", null, null, "COMPACTOR"));
+
+        // 576 coal fit, 64 blocks at 27
+        result.CoinsPerHour.Should().BeApproximately(64 * 27 / 12.0, 0.1);
+    }
+
+    [Test]
+    public void SlayerMinions_AreNeverOfferedAsReplacements()
+    {
+        var slayer = Minion("Revenant Minion", "Slayer", "ROTTEN_FLESH", 50);
+        var evaluator = new MinionSetupEvaluator([Minion("Coal Minion", "Mining", "COAL", 1), slayer], Market(("COAL", 5, 4), ("ROTTEN_FLESH", 500, 400)));
+
+        var result = Evaluate(evaluator, Setup("COAL_GENERATOR_2"));
+
+        result.Replacements.Should().BeEmpty();
+    }
+
+    [Test]
+    public void EmptyUpgradeEntriesAndAnEmptyFuel_AreTreatedAsNothing()
+    {
+        var evaluator = WheatEvaluator();
+        var plain = Evaluate(evaluator, Setup("WHEAT_GENERATOR_2"));
+        var input = Setup("WHEAT_GENERATOR_2");
+        input.Fuel = "";
+        input.Shipping = "";
+        input.Upgrades = ["", null!];
+
+        var result = Evaluate(evaluator, input);
+
+        result.CoinsPerHour.Should().Be(plain.CoinsPerHour);
+        MinionSetupValidator.Validate(new MinionSetupRequest { Setups = [input] }).Should().BeNull();
+    }
+
+    [Test]
+    public void AHopper_EarnsFromTheOverflowOfAFullMinion()
+    {
+        var evaluator = new MinionSetupEvaluator([Minion("Cobblestone Minion", "Mining", "COBBLESTONE", 1)],
+            Market(("COBBLESTONE", 3, 2), ("BUDGET_HOPPER", 50, 40)));
+
+        var result = Evaluate(evaluator, Setup("COBBLESTONE_GENERATOR_1"));
+
+        var hopper = result.Options.Single(o => o.Kind == "shipping");
+        hopper.Tag.Should().Be("BUDGET_HOPPER");
+        var overflowSeconds = 12 * 3600 - 64 * 28;
+        hopper.DeltaCoinsPerHour.Should().BeApproximately(overflowSeconds / 28.0 * 1 * 0.5 / 12, 0.1);
+    }
+
+    [Test]
+    public void UnknownItems_AreReported_AndDoNotChangeTheFigure()
+    {
+        var evaluator = CoalEvaluator();
+
+        var plain = Evaluate(evaluator, Setup("COAL_GENERATOR_1"));
+        var odd = Evaluate(evaluator, Setup("COAL_GENERATOR_1", "MYSTERY_FUEL", "MYSTERY_HOPPER", "MYSTERY_UPGRADE"));
+
+        odd.UnknownItems.Should().BeEquivalentTo("MYSTERY_FUEL", "MYSTERY_HOPPER", "MYSTERY_UPGRADE");
+        odd.CoinsPerHour.Should().Be(plain.CoinsPerHour);
+    }
+
+    [Test]
+    public void AWornTimeLimitedFuelWithoutPrice_IsFlagged()
+    {
+        var result = Evaluate(WheatEvaluator(), Setup("WHEAT_GENERATOR_1", "ENCHANTED_BREAD"));
+
+        result.UnpricedFuel.Should().BeTrue();
+    }
+
+    [Test]
+    public void ABetterMinion_IsOfferedWithCraftCostAndPayback_AndOneWithMissingRequirementsIsNot()
+    {
+        var gold = Minion("Gold Minion", "Mining", "GOLD_INGOT", 4, recipe: 100);
+        var pelts = new MinionService.Minion("Pelt Minion", [14d, 14d], [64, 64], "Mining",
+            [[Cost("GOLD_INGOT", 1)], [new MinionService.Cost("Pelts", 5)]], [Product("GOLD_INGOT", 4)]);
+        var evaluator = new MinionSetupEvaluator([Minion("Coal Minion", "Mining", "COAL", 1), gold, pelts],
+            Market(("COAL", 5, 4), ("GOLD_INGOT", 8, 7)));
+
+        var result = Evaluate(evaluator, Setup("COAL_GENERATOR_2"));
+
+        var replacement = result.Replacements.Single();
+        replacement.Name.Should().Be("Gold Minion");
+        replacement.Tier.Should().Be(2);
+        replacement.Cost.Should().Be(2 * 100 * 8);
+        replacement.CostIsFloor.Should().BeFalse();
+        replacement.DeltaCoinsPerHour.Should().BeApproximately(64 * 8 / 12.0 - 64 * 5 / 12.0, 0.1);
+        replacement.PaybackHours.Should().BeApproximately(replacement.Cost / replacement.DeltaCoinsPerHour, 0.1);
+    }
+
+    [Test]
+    public void ReplacementsAndOptions_AreCapped()
+    {
+        var many = Enumerable.Range(0, 8).Select(i => Minion($"M{i} Minion", "Mining", $"P{i}", 1, storage: 6400)).ToList();
+        var prices = Enumerable.Range(0, 8).Select(i => ($"P{i}", 10.0 * (i + 1), 1.0)).ToList();
+        prices.Add(("ENCHANTED_LAVA_BUCKET", 100, 90));
+        prices.Add(("MAGMA_BUCKET", 100, 90));
+        prices.Add(("PLASMA_BUCKET", 100, 90));
+        var evaluator = new MinionSetupEvaluator(many, Market(prices.ToArray()));
+
+        var result = Evaluate(evaluator, Setup("M0_GENERATOR_2"));
+
+        result.Replacements.Should().HaveCount(MinionSetupEvaluator.MaxReplacements);
+        result.Replacements.Select(r => r.DeltaCoinsPerHour).Should().BeInDescendingOrder();
+        result.Options.Select(o => o.DeltaCoinsPerHour).Should().BeInDescendingOrder();
+    }
+
+    [Test]
+    public void ABatchKeepsTheIdsAndOrderOfTheRequest()
+    {
+        var first = Setup("COAL_GENERATOR_1");
+        first.Id = "x";
+        var second = Setup("NOPE_GENERATOR_1");
+        second.Id = "y";
+
+        var response = CoalEvaluator().Evaluate(new MinionSetupRequest { Setups = [first, second] }, DateTime.UtcNow);
+
+        response.Setups.Select(s => s.Id).Should().Equal("x", "y");
+        response.AwayHours.Should().Be(MinionSetupValidator.DefaultAwayHours);
+    }
+}
