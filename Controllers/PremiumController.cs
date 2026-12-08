@@ -874,14 +874,15 @@ namespace Coflnet.Sky.Api.Controller
         [Route("premium/user/owns")]
         [HttpPost]
         [Microsoft.AspNetCore.Authorization.Authorize]
-        public async Task<ActionResult<Dictionary<string, Models.OwnerShip>>> GetOwnerShips([FromBody] List<string> slugsToTest)
+        public async Task<ActionResult<Dictionary<string, Models.OwnerShip>>> GetOwnerShips([FromBody] List<string> slugsToTest,
+            [FromServices] PremiumTierService premiumTierService)
         {
             var user = await GetUserOrDefault();
             if (user == default)
                 return Unauthorized("no googletoken header");
             try
             {
-                var access = await userApi.UserUserIdOwnsDetailsPostAsync(user.Id.ToString(), requestBody: slugsToTest.ToList());
+                var access = await premiumTierService.OwnsDetails(user.Id.ToString(), slugsToTest.ToList());
                 return Ok(access.Where(o => o.Value.ExpiresAt > DateTime.UtcNow).ToDictionary(o => o.Key,
                     o => new Models.OwnerShip { ExpiresAt = o.Value.ExpiresAt, OwnerId = o.Value.OwnerId,
                         SlotId = o.Value.SlotId, CanManage = o.Value.CanManage }));
