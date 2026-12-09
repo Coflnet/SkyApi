@@ -88,6 +88,30 @@ public class ArchiveExportsTests
         exportApi.Verify(e => e.ExportJobsEmailJobIdAbortPostAsync("user@example.com", id, It.IsAny<int>(), It.IsAny<CancellationToken>()));
     }
 
+    [Test]
+    public void Abort_rejections_of_the_export_service_keep_their_slug()
+    {
+        var id = Guid.NewGuid();
+        var body = "{\"slug\":\"not_abortable\",\"message\":\"The export already finished\",\"trace\":null}";
+        exportApi.Setup(e => e.ExportJobsEmailJobIdAbortPostAsync("user@example.com", id, It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new Coflnet.Sky.Auctions.Client.Client.ApiException(400, "Error calling ExportJobsEmailJobIdAbortPost: " + body, body));
+
+        var error = Assert.ThrowsAsync<CoflnetException>(() => Controller("free").AbortArchiveExport(id));
+        Assert.That(error.Slug, Is.EqualTo("not_abortable"));
+        Assert.That(error.Message, Is.EqualTo("The export already finished"));
+    }
+
+    [TestCase(500, "{\"slug\":\"internal_error\",\"message\":\"x\"}")]
+    [TestCase(400, "not json")]
+    [TestCase(404, "{\"title\":\"Not Found\"}")]
+    public void Other_export_service_errors_are_not_turned_into_user_errors(int status, string body)
+    {
+        exportApi.Setup(e => e.ExportJobsEmailGetAsync("user@example.com", It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new Coflnet.Sky.Auctions.Client.Client.ApiException(status, "Error calling ExportJobsEmailGet: " + body, body));
+
+        Assert.ThrowsAsync<Coflnet.Sky.Auctions.Client.Client.ApiException>(() => Controller("free").GetArchiveExports());
+    }
+
     private AuctionsController Controller(string tier)
     {
         var controller = ArchiveAccessTests.CreateController(tier, new DateTimeOffset(Now));

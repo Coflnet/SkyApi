@@ -609,7 +609,7 @@ namespace Coflnet.Sky.Api.Controller
             mapped.Columns = request.FullAuctions ? new List<string> { ArchiveExportSummary.FullColumnsPreset } : null;
             var user = await premiumTierService.GetUserOrDefault(this);
             mapped.ByEmail = user.Email;
-            return ArchiveExportSummary.From(await exportApi.ExportPostAsync(mapped));
+            return ArchiveExportSummary.From(await FromExportService(() => exportApi.ExportPostAsync(mapped)));
         }
 
         /// <summary>
@@ -624,7 +624,7 @@ namespace Coflnet.Sky.Api.Controller
         public async Task<List<ArchiveExportSummary>> GetArchiveExports()
         {
             var user = await RequireUser("see your exports");
-            var jobs = await exportApi.ExportJobsEmailGetAsync(user.Email);
+            var jobs = await FromExportService(() => exportApi.ExportJobsEmailGetAsync(user.Email));
             return ArchiveExportSummary.Visible(jobs, time.GetUtcNow().UtcDateTime);
         }
 
@@ -639,7 +639,43 @@ namespace Coflnet.Sky.Api.Controller
         public async Task AbortArchiveExport(Guid jobId)
         {
             var user = await RequireUser("stop an export");
-            await exportApi.ExportJobsEmailJobIdAbortPostAsync(user.Email, jobId);
+            await FromExportService(async () =>
+            {
+                await exportApi.ExportJobsEmailJobIdAbortPostAsync(user.Email, jobId);
+                return true;
+            });
+        }
+
+        /// <summary>
+        /// Rejections of the export service (too_many_exports, invalid_filter, not_found ...) become a <see cref="CoflnetException"/>,
+        /// so the user gets a 400 with the service's slug and message instead of an internal error.
+        /// </summary>
+        internal static async Task<T> FromExportService<T>(Func<Task<T>> call)
+        {
+            try
+            {
+                return await call();
+            }
+            catch (Auctions.Client.Client.ApiException e) when (e.ErrorCode is >= 400 and < 500 && ReadServiceError(e.ErrorContent) is { } error)
+            {
+                throw new CoflnetException(error.slug, error.message);
+            }
+        }
+
+        internal static (string slug, string message)? ReadServiceError(object content)
+        {
+            try
+            {
+                var body = Newtonsoft.Json.Linq.JObject.Parse(content?.ToString() ?? "");
+                var slug = body.GetValue("slug", StringComparison.OrdinalIgnoreCase)?.ToString();
+                if (string.IsNullOrWhiteSpace(slug))
+                    return null;
+                return (slug, body.GetValue("message", StringComparison.OrdinalIgnoreCase)?.ToString() ?? slug);
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
         }
 
         private async Task<GoogleUser> RequireUser(string action)

@@ -313,6 +313,21 @@ public class ArchiveExportAccessTests : ArchiveAccessTests
     }
 
     [Test]
+    public void Too_many_exports_reaches_the_user_as_a_bad_request()
+    {
+        var controller = CreateController("premium_plus");
+        var mapping = new MapperConfiguration(c => c.AddProfile<OrganizationProfile>(), NullLoggerFactory.Instance);
+        SetField(controller, "mapper", mapping.CreateMapper());
+        SetField(controller, "exportApi", exportApi.Object);
+        var body = "{\"slug\":\"too_many_exports\",\"message\":\"You already have 4 exports waiting or running\",\"trace\":null}";
+        exportApi.Setup(e => e.ExportPostAsync(It.IsAny<ClientExportRequest>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new Coflnet.Sky.Auctions.Client.Client.ApiException(400, "Error calling ExportPost: " + body, body));
+
+        var error = Assert.ThrowsAsync<CoflnetException>(() => controller.RequestExport(Tag, new ExportRequestCreate { Filters = Query(Day) }));
+        Assert.That(error.Slug, Is.EqualTo("too_many_exports"));
+    }
+
+    [Test]
     public async Task Without_full_auctions_no_columns_are_sent()
     {
         var sent = (ClientExportRequest)await Call("premium_plus", Query(Day));
