@@ -941,8 +941,8 @@ public class GoalServiceTests
 
         var lines = LastHud().StepLines();
         lines[0].Text.Should().Contain("Order 8192x NULL_SPHERE");
-        lines.Should().Contain(l => l.Text == "§c⚠ NULL_SPHERE recovered §7(planned 3.12, now 200), don't order yet"
-            && l.OnClick == "/cofl goal cancel " + list.Goals[0].Id);
+        lines.Should().Contain(l => l.Text == "§c⚠ NULL_SPHERE recovered §7(planned 3.12, now 200), replan before ordering?"
+            && l.OnClick == "/cofl goal replan " + list.Goals[0].Id);
     }
 
     /// <summary>A fresh crafts plan pricing the Null Ovoid craft above buying it adds a warning; the plan is requested once per interval.</summary>
