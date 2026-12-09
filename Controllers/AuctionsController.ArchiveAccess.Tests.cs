@@ -110,7 +110,7 @@ public abstract class ArchiveAccessTests
         return error;
     }
 
-    protected static AuctionsController CreateController(string tier, DateTimeOffset? now = null)
+    internal static AuctionsController CreateController(string tier, DateTimeOffset? now = null)
     {
         var controller = (AuctionsController)RuntimeHelpers.GetUninitializedObject(typeof(AuctionsController));
         controller.ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() };
@@ -119,11 +119,11 @@ public abstract class ArchiveAccessTests
         return controller;
     }
 
-    protected static void SetField(AuctionsController controller, string name, object value)
+    internal static void SetField(AuctionsController controller, string name, object value)
         => typeof(AuctionsController).GetField(name, BindingFlags.NonPublic | BindingFlags.Instance)?.SetValue(controller, value);
 
     /// <summary>Owns exactly one product, null is not logged in.</summary>
-    protected sealed class SingleProductTierService(string product) : PremiumTierService(null, null)
+    internal sealed class SingleProductTierService(string product) : PremiumTierService(null, null)
     {
         public override Task<bool> HasPremium(ControllerBase controllerInstance) => Task.FromResult(product == "premium");
 
@@ -280,7 +280,43 @@ public class ArchiveExportAccessTests : ArchiveAccessTests
         var mapping = new MapperConfiguration(c => c.AddProfile<OrganizationProfile>(), NullLoggerFactory.Instance);
         SetField(controller, "mapper", mapping.CreateMapper());
         SetField(controller, "exportApi", exportApi.Object);
-        return await controller.RequestExport(Tag, new ExportRequestCreate { Filters = query });
+        ClientExportRequest sent = null;
+        exportApi.Setup(e => e.ExportPostAsync(It.IsAny<ClientExportRequest>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((ClientExportRequest r, int _, CancellationToken _) => sent = r);
+        await controller.RequestExport(Tag, new ExportRequestCreate { Filters = query });
+        return sent;
+    }
+
+    [Test]
+    public async Task Full_auctions_are_sent_as_the_full_column_preset_and_the_response_has_no_private_fields()
+    {
+        var controller = CreateController("premium_plus");
+        var mapping = new MapperConfiguration(c => c.AddProfile<OrganizationProfile>(), NullLoggerFactory.Instance);
+        SetField(controller, "mapper", mapping.CreateMapper());
+        SetField(controller, "exportApi", exportApi.Object);
+        ClientExportRequest sent = null;
+        exportApi.Setup(e => e.ExportPostAsync(It.IsAny<ClientExportRequest>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync((ClientExportRequest r, int _, CancellationToken _) =>
+            {
+                sent = r;
+                r.S3Key = "exports/x.csv";
+                return r;
+            });
+
+        var summary = await controller.RequestExport(Tag, new ExportRequestCreate { Filters = Query(Day), FullAuctions = true, DiscordWebhookUrl = "https://discord.com/api/webhooks/1/secret" });
+
+        Assert.That(sent.Columns, Is.EqualTo(new[] { "full" }));
+        Assert.That(sent.ByEmail, Is.EqualTo("user@example.com"));
+        Assert.That(summary.FullAuctions, Is.True);
+        var json = Newtonsoft.Json.JsonConvert.SerializeObject(summary);
+        Assert.That(json, Does.Not.Contain("secret").And.Not.Contain("user@example.com").And.Not.Contain("exports/x.csv"));
+    }
+
+    [Test]
+    public async Task Without_full_auctions_no_columns_are_sent()
+    {
+        var sent = (ClientExportRequest)await Call("premium_plus", Query(Day));
+        Assert.That(sent.Columns, Is.Null.Or.Empty);
     }
 
     protected override void AssertResult(object result, Dictionary<string, string> query)

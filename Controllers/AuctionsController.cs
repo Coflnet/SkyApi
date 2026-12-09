@@ -601,14 +601,53 @@ namespace Coflnet.Sky.Api.Controller
         /// <exception cref="CoflnetException"></exception>
         [Route("auctions/tag/{itemTag}/archive/export")]
         [HttpPost]
-        public async Task<Auctions.Client.Model.ExportRequest> RequestExport(string itemTag, [FromBody] ExportRequestCreate request)
+        public async Task<ArchiveExportSummary> RequestExport(string itemTag, [FromBody] ExportRequestCreate request)
         {
             await AssertArchiveAccess(request.Filters);
             var mapped = mapper.Map<Auctions.Client.Model.ExportRequest>(request);
             mapped.ItemTag = itemTag;
+            mapped.Columns = request.FullAuctions ? new List<string> { ArchiveExportSummary.FullColumnsPreset } : null;
             var user = await premiumTierService.GetUserOrDefault(this);
             mapped.ByEmail = user.Email;
-            return await exportApi.ExportPostAsync(mapped);
+            return ArchiveExportSummary.From(await exportApi.ExportPostAsync(mapped));
+        }
+
+        /// <summary>
+        /// The archive exports of the signed-in user, newest first: waiting and running ones, and finished ones for 7 days, with a download
+        /// link while the file is available. Needs a login, no premium (an export stays downloadable after premium ran out).
+        /// </summary>
+        /// <returns></returns>
+        /// <exception cref="CoflnetException">not_logged_in</exception>
+        [Route("auctions/archive/exports")]
+        [HttpGet]
+        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+        public async Task<List<ArchiveExportSummary>> GetArchiveExports()
+        {
+            var user = await RequireUser("see your exports");
+            var jobs = await exportApi.ExportJobsEmailGetAsync(user.Email);
+            return ArchiveExportSummary.Visible(jobs, time.GetUtcNow().UtcDateTime);
+        }
+
+        /// <summary>
+        /// Stops a waiting or running archive export of the signed-in user.
+        /// </summary>
+        /// <param name="jobId">Id of the export</param>
+        /// <returns></returns>
+        /// <exception cref="CoflnetException">not_logged_in, or not_found / not_abortable from the export service</exception>
+        [Route("auctions/archive/exports/{jobId:guid}/abort")]
+        [HttpPost]
+        public async Task AbortArchiveExport(Guid jobId)
+        {
+            var user = await RequireUser("stop an export");
+            await exportApi.ExportJobsEmailJobIdAbortPostAsync(user.Email, jobId);
+        }
+
+        private async Task<GoogleUser> RequireUser(string action)
+        {
+            var user = await premiumTierService.GetUserOrDefault(this);
+            if (string.IsNullOrEmpty(user?.Email))
+                throw new CoflnetException("not_logged_in", $"Please log in to {action}");
+            return user;
         }
 
         /// <summary>

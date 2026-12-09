@@ -28,6 +28,10 @@ public class OrganizationProfile : Profile
             .ReverseMap();
 
         CreateMap<Coflnet.Sky.Api.Models.Notifications.Listener, Coflnet.Sky.Subscriptions.Client.Model.Subscription>().ReverseMap();
-        CreateMap<ExportRequestCreate, Auctions.Client.Model.ExportRequest>().ReverseMap();
+        CreateMap<ExportRequestCreate, Auctions.Client.Model.ExportRequest>()
+            // set by AuctionsController.RequestExport from FullAuctions
+            .ForMember(d => d.Columns, o => o.Ignore())
+            .ReverseMap()
+            .ForMember(d => d.FullAuctions, o => o.Ignore());
     }
 }
