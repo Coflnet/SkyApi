@@ -488,8 +488,9 @@ public class GoalService : IGoalGuideSource, IDisposable
         try
         {
             var root = GoalPriceCheck.PlanRoot(focus);
-            var crafts = root == null ? [] : GoalPriceCheck.LosingCrafts(focus, progress, LatestFreshPlan(root.ItemTag, root.Quantity));
-            var purchases = GoalPriceCheck.RecoveredPurchases(focus, progress, TopBuyOrderSource);
+            var fresh = root == null ? null : LatestFreshPlan(root.ItemTag, root.Quantity);
+            var crafts = GoalPriceCheck.LosingCrafts(focus, progress, fresh);
+            var purchases = GoalPriceCheck.RecoveredPurchases(focus, progress, TopBuyOrderSource, fresh);
             return GoalPriceCheck.Lines(focus, crafts, purchases, names);
         }
         catch (Exception ex)
