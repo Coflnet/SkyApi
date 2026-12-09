@@ -202,15 +202,17 @@ public class GoalGuideModifier : ICustomModifier
         }
         if (s.Is("How much do you want to pay?") && s.MatchesItem(ctx))
         {
-            // plan goals carry the planned entry price, the custom price slot enters exactly that
-            var customSlot = ctx.Step.UnitPrice.HasValue ? s.Find("Custom Price", -1) : -1;
+            // bazaar plan goals carry the planned entry price, the custom price slot enters exactly that. The price of a craft
+            // goal is the crafts estimate from when the goal was created, it can lie far below the order book and Hypixel
+            // refuses it ("Underbidding too much!"), so those goals bid one tick above the current top order.
+            var customSlot = ctx.Plan != null && ctx.Step.UnitPrice.HasValue ? s.Find("Custom Price", -1) : -1;
             if (customSlot >= 0)
             {
                 var entry = FormatPrice(ctx.Step.UnitPrice.Value);
                 return new Guide($"Custom price -> enter {entry}", customSlot,
                     Fill: FillSign(s.Data, s, entry, customSlot, $"{McColorCodes.GRAY}[set price {McColorCodes.YELLOW}{entry}{McColorCodes.GRAY}]", "per unit", "Custom Price"));
             }
-            return new Guide("Pick Top Order +0.1 to be first in line", s.Find("Top Order +0.1", 12));
+            return new Guide($"Pick Top Order +0.1{TopOrderBid(s)} to be first in line", s.Find("Top Order +0.1", 12));
         }
         if (s.Is("Confirm Buy Order") && s.MatchesItem(ctx))
             return new Guide("Confirm the order", s.FindConfirm());
@@ -218,6 +220,12 @@ public class GoalGuideModifier : ICustomModifier
             ? new Guide($"Open the bazaar page: /cofl bzorder {qty} {ctx.SearchName}", OnClick: $"/cofl bzorder {qty} {ctx.SearchName}", Hover: "Click to open the bazaar page")
             : new Guide("Open the bazaar and use the search", OnClick: $"/cofl bazaarsearch {ctx.SearchName}", Hover: $"Click to search {ctx.ItemName}");
     }
+
+    /// <summary>" (251.1)": the price the Top Order +0.1 button sets, empty when the screen lists no top orders.</summary>
+    private static string TopOrderBid(Screen s)
+        => BazaarTopOrderReader.ReadBuyPriceScreen(s.Data.Items, DateTime.UtcNow) is { Price: > 0 } top
+            ? $" ({FormatPrice(BazaarFlipProgress.RoundToTick(top.Price + BazaarFlipProgress.PriceTick))})"
+            : "";
 
     /// <summary>"12x Moondew", just the name when the amount is not known.</summary>
     private static string AmountOf(GoalGuideContext ctx) => ctx.Quantity > 0 ? $"{ctx.Quantity}x {ctx.ItemName}" : ctx.ItemName;

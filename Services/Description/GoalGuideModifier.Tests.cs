@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using AwesomeAssertions;
 using Coflnet.Sky.Api.Models.Mod;
 using Coflnet.Sky.Api.Services.Mod;
+using Coflnet.Sky.Api.Services.Mod.Tests;
 using Coflnet.Sky.Commands.Shared.Goals;
 using Coflnet.Sky.Core;
 using Moq;
@@ -31,11 +32,14 @@ public class GoalGuideModifierTests
         modifier = new GoalGuideModifier(() => source.Object);
     }
 
-    private void WithStep(StepKind kind = StepKind.BuyOrder, long qty = 64, bool cookie = true, AuctionOffer offer = null, double? unitPrice = null)
+    private void WithStep(StepKind kind = StepKind.BuyOrder, long qty = 64, bool cookie = true, AuctionOffer offer = null, double? unitPrice = null,
+        BazaarPlanInfo plan = null)
     {
         var step = new GoalStep { Id = "s1", Kind = kind, ItemTag = Tag, Quantity = qty, UnitPrice = unitPrice };
-        source.Setup(s => s.GetGuideContext("Ekwav")).Returns(new GoalGuideContext(step, kind, "Enchanted Diamond", "Enchanted Diamond", qty, cookie, offer));
+        source.Setup(s => s.GetGuideContext("Ekwav")).Returns(new GoalGuideContext(step, kind, "Enchanted Diamond", "Enchanted Diamond", qty, cookie, offer, plan));
     }
+
+    private static readonly BazaarPlanInfo InvestingPlan = new() { Mode = "Investing", EntryPrice = 105.1, ExitPrice = 130 };
 
     private static DataContainer Screen(string title, params (int slot, string name, string tag)[] slots)
     {
@@ -329,22 +333,49 @@ public class GoalGuideModifierTests
         Panel(data).ToLowerInvariant().Should().NotContain("onclick");
     }
 
-    /// <summary>A planned entry price is entered on the custom price sign instead of the top order hint.</summary>
+    /// <summary>A bazaar plan's entry price is entered on the custom price sign instead of the top order hint.</summary>
     [Test]
     public void PriceScreen_WithPlannedPrice_FillsCustomPrice()
     {
-        WithStep(unitPrice: 105.1);
+        WithStep(unitPrice: 105.1, plan: InvestingPlan);
         var data = Screen("How much do you want to pay?", (10, "§aSame as Top Order", null), (12, "§aTop Order +0.1", null), (15, "§aCustom Price", null));
         modifier.Apply(data);
         Highlighted(data).Should().Be(15);
         Panel(data).Should().Contain("Custom price").And.Contain("enter 105.1").And.Contain("fillsign:").And.Contain("\\u0022value\\u0022:\\u0022105.1\\u0022");
     }
 
+    /// <summary>
+    /// Regression: a craft goal stored the crafts estimate of 3.1 coins for Null Sphere when it was created, the guide entered it
+    /// on the custom price sign and Hypixel refused the order ("Underbidding too much!") with the top order at 251. Craft goals
+    /// now pick the Top Order +0.1 button and name the price it sets.
+    /// </summary>
+    [Test]
+    public void PriceScreen_CraftGoalWithStoredPrice_BidsAboveTopOrder()
+    {
+        WithStep(unitPrice: 3.1);
+        var data = Screen("How much do you want to pay?", (10, "§aSame as Top Order", null), (12, "§aTop Order +0.1", null), (15, "§aCustom Price", null));
+        data.Items[15].Description = BazaarTopOrderReaderTests.TopOrders("251.0", "1,082");
+        modifier.Apply(data);
+        Highlighted(data).Should().Be(12);
+        Panel(data).Should().Contain("Pick Top Order \\u002B0.1 (251.1)").And.NotContain("3.1").And.NotContain("fillsign:");
+    }
+
+    /// <summary>A craft goal on a price screen without readable top orders still picks the button, never the stored price.</summary>
+    [Test]
+    public void PriceScreen_CraftGoalWithoutTopOrders_PicksButton()
+    {
+        WithStep(unitPrice: 3.1);
+        var data = Screen("How much do you want to pay?", (10, "§aSame as Top Order", null), (12, "§aTop Order +0.1", null), (15, "§aCustom Price", null));
+        modifier.Apply(data);
+        Highlighted(data).Should().Be(12);
+        Panel(data).Should().Contain("Pick Top Order \\u002B0.1 to be first in line").And.NotContain("3.1");
+    }
+
     /// <summary>Without a custom price slot the top order hint stays.</summary>
     [Test]
     public void PriceScreen_WithPlannedPriceButNoCustomSlot_FallsBackToTopOrder()
     {
-        WithStep(unitPrice: 105.1);
+        WithStep(unitPrice: 105.1, plan: InvestingPlan);
         var data = Screen("How much do you want to pay?", (10, "§aSame as Top Order", null), (12, "§aTop Order +0.1", null));
         modifier.Apply(data);
         Highlighted(data).Should().Be(12);
