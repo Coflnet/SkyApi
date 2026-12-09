@@ -28,6 +28,12 @@ public class ApiKeyService
         if (string.IsNullOrEmpty(apiKey))
             throw new CoflnetException("unauthorized", "API key not provided add x-api-key header or apiKey GET parameter containing api key avalable from `/cofl api new` in game");
 
+        return await GetKeyInfo(apiKey);
+    }
+
+    /// <summary>Validates the given key, throws if it is unknown or inactive.</summary>
+    public virtual async Task<ModCommands.Client.Model.ApiKeyInfoResponse> GetKeyInfo(string apiKey)
+    {
         // validate key (throws/returns error when invalid depending on implementation)
         var keyResponse = await keyApi.ApiKeyValidateKeyGetAsync(apiKey);
         if (!keyResponse.TryOk(out var keyInfo))

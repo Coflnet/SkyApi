@@ -33,6 +33,7 @@ using Coflnet.Sky.ModCommands.Client.Api;
 using Coflnet.Sky.ModCommands.Client.Extensions;
 using Coflnet.Sky.Api.Helper;
 using Coflnet.Sky.Api.Services.Ai;
+using Coflnet.Sky.Api.Services.Mcp;
 using Microsoft.AspNetCore.Authentication;
 using Microsoft.IdentityModel.Tokens;
 using OpenTelemetry.Trace;
@@ -189,6 +190,7 @@ namespace Coflnet.Sky.Api
             services.AddSingleton<KnowledgeService>();
             services.AddSingleton<AiConversationStore>();
             services.AddScoped<DeepSeekChatService>();
+            services.AddSkyMcp();
 
             services.AddSingleton<ItemSkinHandler>();
             services.AddHostedService<ItemSkinHandler>(di => di.GetService<ItemSkinHandler>());
@@ -441,7 +443,9 @@ namespace Coflnet.Sky.Api
             // Note: We only use ClientRateLimiting (not IpRateLimiting) because our CustomRateLimitConfiguration
             // falls back to "ip:{clientIp}" when no X-ClientId header is provided, effectively giving us
             // IP-based limiting for anonymous users while allowing premium clients to use their higher quotas
-            app.Use(async (context, next) =>
+            // MCP clients share the IPs of their AI provider, the MCP endpoint has its own per user limit (McpGuard)
+            app.UseSkyMcpAuthentication();
+            app.UseWhen(context => !McpServerSetup.IsMcpRequest(context), ipLimited => ipLimited.Use(async (context, next) =>
             {
                 var scrapingDetector = context.RequestServices.GetService<IScrapingDetectionService>();
                 if (scrapingDetector != null && scrapingDetector.IsBanned(context))
@@ -491,9 +495,10 @@ namespace Coflnet.Sky.Api
                         _ = System.Threading.Tasks.Task.Run(() => scrapingDetector.RecordRateLimitExceededAsync(context));
                     }
                 }
-            });
+            }));
 
-            app.UseWhen(context => !Controller.PremiumController.IsPlaySubscriptionCompletion(context.GetEndpoint()),
+            app.UseWhen(context => !Controller.PremiumController.IsPlaySubscriptionCompletion(context.GetEndpoint())
+                    && !McpServerSetup.IsMcpRequest(context),
                 branch => branch.UseClientRateLimiting());
           /*  app.Use(async (context, next) =>
             {
@@ -515,6 +520,7 @@ namespace Coflnet.Sky.Api
             {
                 endpoints.MapMetrics();
                 endpoints.MapControllers();
+                endpoints.MapSkyMcp();
             });
         }
     }
