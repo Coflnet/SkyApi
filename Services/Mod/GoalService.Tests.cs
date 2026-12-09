@@ -10,6 +10,7 @@ using Coflnet.Sky.Commands.Shared;
 using Coflnet.Sky.Core;
 using Coflnet.Sky.Commands.Shared.Goals;
 using Coflnet.Sky.Crafts.Client.Api;
+using Coflnet.Sky.Crafts.Client.Model;
 using Coflnet.Sky.PlayerState.Client.Api;
 using Coflnet.Sky.Settings.Client.Api;
 using Microsoft.Extensions.Configuration;
@@ -914,5 +915,72 @@ public class GoalServiceTests
         await service.OnInventory("u1", "Steve", page, representedTags: represented);
 
         GuidePrice().Should().Be(1000.1);
+    }
+
+    /// <summary>Soulflow Engine goal planned while the Null Sphere buy side was wiped: spheres ordered at 3.12 to craft Null Ovoid.</summary>
+    private static Goal SoulflowGoal()
+    {
+        var spheres = new GoalStep { Kind = StepKind.BuyOrder, ItemTag = "NULL_SPHERE", Quantity = 8192, UnitPrice = 3.12 };
+        var ovoid = new GoalStep { Kind = StepKind.Craft, ItemTag = "NULL_OVOID", Quantity = 64, Children = { spheres } };
+        return new Goal { Title = "Soulflow Engine", RootItemTag = "SOULFLOW_ENGINE", Quantity = 1,
+            Root = new GoalStep { Kind = StepKind.Craft, ItemTag = "SOULFLOW_ENGINE", Quantity = 1, Children = { ovoid } } };
+    }
+
+    private static CraftAcquisitionPlan PlanNode(string tag, long qty, double craft, double buy, params CraftAcquisitionPlan[] ingredients)
+        => new(itemId: tag, quantity: qty, method: craft < buy ? "craft" : "buy", craftCost: craft, craftEnough: true, directBuyCost: buy,
+            directBuyEnough: true, ingredients: ingredients.ToList(), purchases: new());
+
+    /// <summary>The hud warns below the steps when the top buy order recovered far above the planned order price.</summary>
+    [Test]
+    public async Task Hud_WarnsWhenABuyOrderPriceRecovered()
+    {
+        list.Goals.Add(SoulflowGoal());
+        service.TopBuyOrderSource = tag => tag == "NULL_SPHERE" ? 200.2 : null;
+
+        await service.OnInventory("u1", "Steve", Inventory(46));
+
+        var lines = LastHud().StepLines();
+        lines[0].Text.Should().Contain("Order 8192x NULL_SPHERE");
+        lines.Should().Contain(l => l.Text == "§c⚠ NULL_SPHERE recovered §7(planned 3.12, now 200), don't order yet"
+            && l.OnClick == "/cofl goal cancel " + list.Goals[0].Id);
+    }
+
+    /// <summary>A fresh crafts plan pricing the Null Ovoid craft above buying it adds a warning; the plan is requested once per interval.</summary>
+    [Test]
+    public async Task Hud_WarnsWhenAFreshPlanFindsTheCraftLosing()
+    {
+        list.Goals.Add(SoulflowGoal());
+        var requests = 0;
+        service.TopBuyOrderSource = _ => null;
+        service.FreshPlanSource = (tag, qty) =>
+        {
+            requests++;
+            (tag, qty).Should().Be(("SOULFLOW_ENGINE", 1L));
+            return Task.FromResult(PlanNode("SOULFLOW_ENGINE", 1, 18_900_000, 60_000_000, PlanNode("NULL_OVOID", 64, 8_800_000, 7_680_000)));
+        };
+        var now = new DateTime(2026, 12, 9, 0, 52, 0, DateTimeKind.Utc);
+        service.Now = () => now;
+
+        await service.OnInventory("u1", "Steve", Inventory(46));
+        await service.OnInventory("u1", "Steve", Inventory(46, (10, "DIRT", 1)));
+
+        LastHud().StepLines().Should().Contain(l => l.Text == "§c⚠ Crafting NULL_OVOID no longer pays §7(buy 7.68m, craft 8.8m)");
+        requests.Should().Be(1);
+        now += GoalService.FreshPlanInterval;
+        await service.OnInventory("u1", "Steve", Inventory(46, (10, "DIRT", 2)));
+        requests.Should().Be(2);
+    }
+
+    /// <summary>Unknown prices and a failing crafts service leave the hud as it was.</summary>
+    [Test]
+    public async Task Hud_NoWarningsWithoutPricesOrPlan()
+    {
+        list.Goals.Add(SoulflowGoal());
+        service.TopBuyOrderSource = _ => null;
+        service.FreshPlanSource = (_, _) => Task.FromException<CraftAcquisitionPlan>(new Exception("crafts down"));
+
+        await service.OnInventory("u1", "Steve", Inventory(46));
+
+        LastHud().StepLines().Should().NotContain(l => l.Text.Contains("⚠"));
     }
 }

@@ -9,6 +9,7 @@ using Coflnet.Sky.Commands.Shared;
 using Coflnet.Sky.Commands.Shared.Goals;
 using Coflnet.Sky.Core;
 using Coflnet.Sky.Crafts.Client.Api;
+using Coflnet.Sky.Crafts.Client.Model;
 using Coflnet.Sky.PlayerState.Client.Api;
 using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
@@ -117,6 +118,23 @@ public class GoalService : IGoalGuideSource, IDisposable
     internal Func<string, Task<AuctionOffer>> LowestBinSource;
     /// <summary>Overridable clock (tests replace it).</summary>
     internal Func<DateTime> Now = () => DateTime.UtcNow;
+    /// <summary>Overridable current best buy order of a bazaar item, null when unknown (tests replace it).</summary>
+    internal Func<string, double?> TopBuyOrderSource;
+    /// <summary>Overridable fresh crafts plan of an item and quantity, crafted (tests replace it).</summary>
+    internal Func<string, long, Task<CraftAcquisitionPlan>> FreshPlanSource;
+    /// <summary>How long a fresh plan is reused before the next one is requested.</summary>
+    internal static readonly TimeSpan FreshPlanInterval = TimeSpan.FromMinutes(2);
+    /// <summary>An older fresh plan is not used to judge a goal any more.</summary>
+    internal static readonly TimeSpan FreshPlanMaxAge = TimeSpan.FromMinutes(10);
+    private readonly ConcurrentDictionary<(string tag, long quantity), FreshPlan> freshPlans = new();
+
+    /// <summary>Latest fresh plan of an item and quantity and the request for the next one, shared by all users.</summary>
+    private sealed class FreshPlan
+    {
+        public DateTime RequestedAt;
+        public Task Request = Task.CompletedTask;
+        public (DateTime at, CraftAcquisitionPlan plan) Last;
+    }
     /// <summary>
     /// How long an unchanged hud is not pushed again. The mod keeps the hud only in memory and nothing tells the api
     /// when the game restarted, so the next inventory upload after this interval restores it.
@@ -136,6 +154,9 @@ public class GoalService : IGoalGuideSource, IDisposable
         this.logger = logger;
         BazaarTagSource = () => Mod.DeserializedCache.BazaarItems.Keys.ToHashSet();
         LowestBinSource = LoadLowestBin;
+        TopBuyOrderSource = CachedTopBuyOrder;
+        FreshPlanSource = (tag, quantity) => services.GetService<ICraftsApi>()?.GetAcquisitionAsync(tag, quantity, true)
+            ?? Task.FromResult<CraftAcquisitionPlan>(null);
         HolderFactory = async userId =>
         {
             var value = await SelfUpdatingValue<GoalList>.Create(userId, SettingsKey, () => new GoalList());
@@ -455,6 +476,73 @@ public class GoalService : IGoalGuideSource, IDisposable
         catch (Exception) { return false; }
     }
 
+    /// <summary>
+    /// Hud lines for a craft goal whose planned prices no longer hold (see <see cref="GoalPriceCheck"/>): buy orders whose item
+    /// recovered far above the planned price, read from the bazaar prices kept in memory, and craft steps a fresh crafts plan
+    /// prices above buying. The fresh plan is requested in the background, the hud never waits for it. Never throws.
+    /// </summary>
+    private List<ChatPartDto> PriceWarnings(Goal focus, GoalProgress progress, Func<string, string> names)
+    {
+        if (focus == null || progress == null || progress.Complete || focus.BazaarFlip != null)
+            return null;
+        try
+        {
+            var root = GoalPriceCheck.PlanRoot(focus);
+            var crafts = root == null ? [] : GoalPriceCheck.LosingCrafts(focus, progress, LatestFreshPlan(root.ItemTag, root.Quantity));
+            var purchases = GoalPriceCheck.RecoveredPurchases(focus, progress, TopBuyOrderSource);
+            return GoalPriceCheck.Lines(focus, crafts, purchases, names);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Failed to check the prices of goal {GoalId}", focus.Id);
+            return null;
+        }
+    }
+
+    /// <summary>
+    /// The last fresh plan of the item if it is recent enough, starting the request for a newer one every
+    /// <see cref="FreshPlanInterval"/>. Null until the first request finished.
+    /// </summary>
+    private CraftAcquisitionPlan LatestFreshPlan(string tag, long quantity)
+    {
+        var now = Now();
+        var state = freshPlans.GetOrAdd((tag, quantity), _ => new FreshPlan { RequestedAt = DateTime.MinValue });
+        lock (state)
+        {
+            if (state.Request.IsCompleted && now - state.RequestedAt >= FreshPlanInterval)
+            {
+                state.RequestedAt = now;
+                state.Request = RequestFreshPlan(state, tag, quantity);
+            }
+            return state.Last.plan != null && now - state.Last.at <= FreshPlanMaxAge ? state.Last.plan : null;
+        }
+    }
+
+    private async Task RequestFreshPlan(FreshPlan state, string tag, long quantity)
+    {
+        try
+        {
+            var plan = await FreshPlanSource(tag, quantity);
+            if (plan != null)
+                lock (state)
+                    state.Last = (Now(), plan);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning(ex, "Failed to load a fresh crafts plan for {Tag} x{Quantity}", tag, quantity);
+        }
+    }
+
+    /// <summary>Best buy order of the bazaar prices the description service refreshes every 20 seconds.</summary>
+    private double? CachedTopBuyOrder(string tag)
+    {
+        try
+        {
+            return tag != null && Mod.DeserializedCache.BazaarItems.TryGetValue(tag, out var price) && price.SellPrice > 0 ? price.SellPrice : null;
+        }
+        catch (Exception) { return null; }
+    }
+
     /// <summary>Builds the hud and pushes it when changed (or the last push is older than the refresh interval). Caller holds the gate.</summary>
     private async Task RefreshHud(string userId, Entry e, bool force, DescriptionSetting description = null)
     {
@@ -466,7 +554,8 @@ public class GoalService : IGoalGuideSource, IDisposable
         e.HasCookie = BoosterCookieService.HasCookie(description, await cookies.Get(e.McName));
         var auctionTags = focusProgress?.Actionable.Where(s => s.Kind == StepKind.Auction).Select(s => s.ItemTag) ?? Enumerable.Empty<string>();
         var offers = await LoadOffers(auctionTags);
-        var dto = GoalHud.BuildDisplay(list, e.Progress, e.HasCookie, names, tag => BazaarUtils.GetSearchValue(tag, names(tag)), offers, IsBazaarItem);
+        var dto = GoalHud.BuildDisplay(list, e.Progress, e.HasCookie, names, tag => BazaarUtils.GetSearchValue(tag, names(tag)), offers, IsBazaarItem,
+            warnings: PriceWarnings(focus, focusProgress, names));
         var hash = GoalHud.Hash(dto);
         var hashChanged = hash != e.LastHash;
         var stale = Now() - e.LastPush > HudRefreshInterval;
