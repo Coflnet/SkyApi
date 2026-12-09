@@ -20,7 +20,8 @@ namespace Coflnet.Sky.Api.Controller;
 [Route("api/premium/slots")]
 [ResponseCache(Duration = 0, Location = ResponseCacheLocation.None, NoStore = true)]
 public class TierSlotsController(GoogletokenService tokens, ITierSlotsApi slots,
-    PlayerNameService names, UserApi users, IProductsApi products) : ControllerBase
+    PlayerNameService names, UserApi users, IProductsApi products,
+    McConnect.Api.IConnectApi connect) : ControllerBase
 {
     [HttpGet("products"), AllowAnonymous]
     public async Task<List<PurchaseableProduct>> GetProducts()
@@ -59,6 +60,28 @@ public class TierSlotsController(GoogletokenService tokens, ITierSlotsApi slots,
             MinecraftName = minecraftNames.GetValueOrDefault(slot.MinecraftUuid ?? "") }).ToList();
     }
 
+    // Comparing an email with a Minecraft account would reveal whether both belong to the same account.
+    internal const string OneRecipientMessage = "Choose either an email address or a Minecraft name.";
+
+    internal static bool HasBothRecipients(SlotRecipient recipient)
+        => !string.IsNullOrWhiteSpace(recipient.Email) && !string.IsNullOrWhiteSpace(recipient.MinecraftAccount);
+
+    internal static string NoAccountMessage(string minecraftAccount) =>
+        $"No SkyCofl account has verified {minecraftAccount} yet. They need to connect with the mod and verify that Minecraft account, then assign the slot again.";
+
+    /// <summary>The account that most recently used this verified Minecraft account, null when none did.</summary>
+    internal async Task<string> AccountOfMinecraft(string uuid)
+    {
+        try
+        {
+            return (await connect.ConnectMinecraftMcUuidGetAsync(uuid))?.ExternalId;
+        }
+        catch (McConnect.Client.ApiException e) when (e.ErrorCode == 404)
+        {
+            return null;
+        }
+    }
+
     // The Payments client model does not yet include the owner's subscription ID.
     internal static List<OwnedTierSlot> ParseOwnedSlots(string json) => JsonConvert.DeserializeObject<List<OwnedTierSlot>>(json);
 
@@ -76,6 +99,8 @@ public class TierSlotsController(GoogletokenService tokens, ITierSlotsApi slots,
         // Check ownership before resolving an email address or Minecraft name.
         if (!(await slots.ApiTierSlotsOwnerOwnerIdGetAsync(ownerId)).Any(s => s.Id == slotId))
             return NotFound();
+        if (HasBothRecipients(recipient))
+            return BadRequest(OneRecipientMessage);
         string userId = null;
         if (!string.IsNullOrWhiteSpace(recipient.Email))
         {
@@ -85,19 +110,23 @@ public class TierSlotsController(GoogletokenService tokens, ITierSlotsApi slots,
             userId = user.Id.ToString();
             await users.UserUserIdGetAsync(userId);
         }
-        string uuid = null;
         if (!string.IsNullOrWhiteSpace(recipient.MinecraftAccount))
         {
             var account = recipient.MinecraftAccount.Trim();
-            uuid = Guid.TryParse(account, out var parsed) ? parsed.ToString("N") : await names.GetUuid(account);
+            var uuid = Guid.TryParse(account, out var parsed) ? parsed.ToString("N") : await names.GetUuid(account);
             if (!Guid.TryParse(uuid, out parsed) || parsed == Guid.Empty)
                 return BadRequest("Minecraft account not found");
-            uuid = parsed.ToString("N");
+            // The Minecraft name only finds the recipient's account; the slot stays with that account.
+            var accountId = await AccountOfMinecraft(parsed.ToString("N"));
+            if (accountId == null)
+                return BadRequest(NoAccountMessage(account));
+            userId = accountId;
+            await users.UserUserIdGetAsync(userId);
         }
         try
         {
             await slots.ApiTierSlotsOwnerOwnerIdIdAssignmentPutAsync(ownerId, slotId,
-                new TierSlotAssignment(userId, uuid, varVersion: recipient.Version));
+                new TierSlotAssignment(userId, varVersion: recipient.Version));
         }
         catch (Coflnet.Payments.Client.Client.ApiException ex) when (ex.ErrorCode is >= 400 and <= 599)
         {
