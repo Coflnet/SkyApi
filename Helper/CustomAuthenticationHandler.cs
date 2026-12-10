@@ -61,7 +61,8 @@ namespace Coflnet.Sky.Api.Helper
                 token = googleTokenHeader;
             }
 
-            if (string.IsNullOrEmpty(token))
+            // MCP OAuth tokens (mcp_at_...) are checked by the MCP endpoint itself, they are no Google tokens
+            if (string.IsNullOrEmpty(token) || token.StartsWith("mcp_"))
             {
                 return AuthenticateResult.NoResult();
             }

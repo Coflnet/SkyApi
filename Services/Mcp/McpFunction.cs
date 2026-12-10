@@ -17,7 +17,26 @@ public static class McpGroups
 
     /// <summary>Groups that can not be turned off.</summary>
     public static readonly IReadOnlySet<string> AlwaysOn = new HashSet<string> { Market };
+
+    /// <summary>Every group with the text the consent and settings pages show.</summary>
+    public static readonly IReadOnlyList<McpGroupInfo> All = new[]
+    {
+        new McpGroupInfo(Market, "Market data", "Prices, auctions, bazaar, crafts, flips and other public data. Always on.", true),
+        new McpGroupInfo(Account, "Your account (read only)",
+            "Your inventory, bazaar orders, own flips, notifications, goals and your flip filter, including why flips were blocked.", false),
+    };
+
+    /// <summary>The known groups among the given ones, without the always-on ones.</summary>
+    public static HashSet<string> Optional(IEnumerable<string> groups)
+        => (groups ?? Array.Empty<string>()).Where(g => All.Any(i => i.Id == g) && !AlwaysOn.Contains(g)).ToHashSet();
 }
+
+/// <summary>A permission group as the user sees it.</summary>
+/// <param name="Id">Id stored in the grant</param>
+/// <param name="Name">Short name</param>
+/// <param name="Description">What the AI can see with it</param>
+/// <param name="AlwaysOn">Whether it can't be turned off</param>
+public record McpGroupInfo(string Id, string Name, string Description, bool AlwaysOn);
 
 /// <summary>One function the agent can call from an execute script, e.g. <c>prices.summary</c>.</summary>
 /// <param name="Name">Namespace and name, e.g. prices.summary</param>

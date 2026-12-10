@@ -127,7 +127,9 @@ namespace Coflnet.Sky.Api
                 o.AddPolicy(CORS_PLICY_NAME, p => p
                     .AllowAnyHeader()
                     .AllowAnyMethod()
-                    .AllowAnyOrigin());
+                    .AllowAnyOrigin()
+                    // MCP clients in the browser read where to log in from this header of a 401
+                    .WithExposedHeaders("WWW-Authenticate"));
             });
 
             // registered before the exporter so the url is redacted before it is exported
@@ -443,9 +445,9 @@ namespace Coflnet.Sky.Api
             // Note: We only use ClientRateLimiting (not IpRateLimiting) because our CustomRateLimitConfiguration
             // falls back to "ip:{clientIp}" when no X-ClientId header is provided, effectively giving us
             // IP-based limiting for anonymous users while allowing premium clients to use their higher quotas
-            // MCP clients share the IPs of their AI provider, the MCP endpoint has its own per user limit (McpGuard)
+            // MCP clients share the IPs of their AI provider, the MCP endpoint has its own per user limit (McpGuard), OAuth registration a per IP one
             app.UseSkyMcpAuthentication();
-            app.UseWhen(context => !McpServerSetup.IsMcpRequest(context), ipLimited => ipLimited.Use(async (context, next) =>
+            app.UseWhen(context => !McpServerSetup.IsCalledByAiProviders(context), ipLimited => ipLimited.Use(async (context, next) =>
             {
                 var scrapingDetector = context.RequestServices.GetService<IScrapingDetectionService>();
                 if (scrapingDetector != null && scrapingDetector.IsBanned(context))
@@ -498,7 +500,7 @@ namespace Coflnet.Sky.Api
             }));
 
             app.UseWhen(context => !Controller.PremiumController.IsPlaySubscriptionCompletion(context.GetEndpoint())
-                    && !McpServerSetup.IsMcpRequest(context),
+                    && !McpServerSetup.IsCalledByAiProviders(context),
                 branch => branch.UseClientRateLimiting());
           /*  app.Use(async (context, next) =>
             {

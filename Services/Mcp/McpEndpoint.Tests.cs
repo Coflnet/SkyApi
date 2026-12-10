@@ -34,6 +34,8 @@ public class McpEndpointTests
         builder.Services.AddControllers().AddNewtonsoftJson();
         builder.Services.AddSkyMcp();
         builder.Services.AddSingleton<TokenService>();
+        builder.Services.AddSingleton<IMcpKeyValueStore, MemoryMcpKeyValueStore>();
+        builder.Services.AddSingleton(new McpSettingsStore(null, new MemoryMcpKeyValueStore()));
         builder.Services.AddScoped<McpAuthenticator, FakeAuthenticator>();
         builder.Services.AddSingleton<McpGuard>(new NoLimits());
         builder.Services.AddSingleton(new McpCatalog(new[]
@@ -148,7 +150,7 @@ public class McpEndpointTests
         return client.SendAsync(request);
     }
 
-    private sealed class FakeAuthenticator() : McpAuthenticator(null, null, null)
+    private sealed class FakeAuthenticator() : McpAuthenticator(null, null, null, null)
     {
         public override Task<McpPrincipal> Authenticate(HttpContext context)
         {

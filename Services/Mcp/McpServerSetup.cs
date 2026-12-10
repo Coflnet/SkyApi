@@ -33,6 +33,8 @@ public static class McpServerSetup
         services.AddSingleton<McpGuard>();
         services.AddSingleton<McpService>();
         services.AddSingleton<McpSettingsStore>();
+        services.AddSingleton<IMcpKeyValueStore, RedisMcpKeyValueStore>();
+        services.AddSingleton<McpOAuthService>();
         services.AddScoped<McpAuthenticator>();
         services.AddMcpServer(options =>
             {
@@ -72,6 +74,13 @@ public static class McpServerSetup
             catch (McpAuthException e)
             {
                 context.Response.StatusCode = e.StatusCode;
+                if (e.StatusCode == 401)
+                {
+                    // tells MCP clients where to find the OAuth login (RFC 9728)
+                    var metadata = context.RequestServices.GetRequiredService<McpOAuthService>().ResourceMetadataUrl;
+                    var error = e.Code == "invalid_token" ? "error=\"invalid_token\", " : "";
+                    context.Response.Headers.WWWAuthenticate = $"Bearer {error}resource_metadata=\"{metadata}\"";
+                }
                 context.Response.ContentType = "application/json";
                 await context.Response.WriteAsync(JsonConvert.SerializeObject(new { error = e.Code, message = e.Message }));
                 return;
@@ -88,8 +97,28 @@ public static class McpServerSetup
         endpoints.MapMcp(Path);
     }
 
-    /// <summary>Whether the request goes to the MCP endpoint.</summary>
-    public static bool IsMcpRequest(HttpContext context) => context.Request.Path.StartsWithSegments(Path);
+    /// <summary>Whether the request goes to the MCP endpoint itself, not to its login or settings below it.</summary>
+    public static bool IsMcpRequest(HttpContext context)
+    {
+        var path = context.Request.Path;
+        return path.StartsWithSegments(Path, out var rest)
+            && !rest.StartsWithSegments("/oauth") && !rest.StartsWithSegments("/settings") && !rest.StartsWithSegments("/.well-known");
+    }
+
+    /// <summary>
+    /// Whether AI providers call this path from their servers, those requests skip the per IP limits and the scraping ban
+    /// because many users share the provider's addresses. The MCP endpoint has its own per user limit, registration a per IP one.
+    /// </summary>
+    public static bool IsCalledByAiProviders(HttpContext context)
+    {
+        var path = context.Request.Path;
+        return IsMcpRequest(context)
+            || path.StartsWithSegments(Path + "/.well-known")
+            || path.StartsWithSegments(Path + "/oauth/register")
+            || path.StartsWithSegments(Path + "/oauth/token")
+            || path.StartsWithSegments("/.well-known/oauth-protected-resource")
+            || path.StartsWithSegments("/.well-known/oauth-authorization-server");
+    }
 
     private static McpServerTool CreateSearchTool(McpService mcp, McpPrincipal principal)
         => McpServerTool.Create(
