@@ -122,7 +122,7 @@ namespace Coflnet.Sky.Api.Controller
             GoogleUser user = await tokenService.GetUserWithToken(this, true);
             if (!confirmDifferentNetwork)
             {
-                var browserIp = ModLoginOrigin.Resolve(configuration, HttpContext.Connection.RemoteIpAddress, name => Request.Headers[name].ToString());
+                var browserIp = await ModLoginOrigin.ResolveAsync(configuration, HttpContext.Connection.RemoteIpAddress, name => Request.Headers[name].ToString());
                 if (!await ModLoginOrigin.Matches(settingsService.Con?.GetDatabase(), newId, loginId, browserIp))
                     return Conflict(new { code = "mod_login_confirmation_required" });
             }
