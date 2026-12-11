@@ -1,4 +1,6 @@
+using System;
 using System.Linq;
+using Microsoft.Extensions.Configuration;
 using System.Threading.Tasks;
 using Coflnet.Sky.Core;
 using Microsoft.AspNetCore.Http;
@@ -79,7 +81,10 @@ namespace Coflnet.Sky.Api.Controller
         [Route("auth")]
         [HttpPost]
         [Microsoft.AspNetCore.Authorization.Authorize]
-        public async Task AuthConnection(string newId)
+        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+        public async Task<IActionResult> AuthConnection(string newId, [FromServices] IConfiguration configuration,
+            [FromHeader(Name = "X-Mod-Login-Id")] Guid? loginId = null,
+            [FromHeader(Name = "X-Confirm-Mod-Login")] bool confirmDifferentNetwork = false)
         {
             byte[] idBytes;
             try
@@ -98,8 +103,8 @@ namespace Coflnet.Sky.Api.Controller
                     throw new CoflnetException("invalid_id", "The passed connection id is invalid. Please run /cofl reset in the mod and click the link again (and make sure to copy all of it)");
                 }
             }
-            if (idBytes.Length < 16)
-                throw new CoflnetException("invalid_id", "The passed connection id is invalid (too short)");
+            if (idBytes.Length != 16 && idBytes.Length != 17)
+                throw new CoflnetException("invalid_id", "The passed connection id is invalid (wrong length)");
             if (idBytes.Length == 17)
             {
                 // check checksum
@@ -111,13 +116,20 @@ namespace Coflnet.Sky.Api.Controller
                 }
                 if (sum % 256 != checksum)
                     throw new CoflnetException("invalid_id", "The passed connection id is invalid, please get the link from minecraft again");
-                newId = Convert.ToBase64String(idBytes, 0, 16);
             }
+            newId = Convert.ToBase64String(idBytes, 0, 16);
 
             GoogleUser user = await tokenService.GetUserWithToken(this, true);
+            if (!confirmDifferentNetwork)
+            {
+                var browserIp = ModLoginOrigin.Resolve(configuration, HttpContext.Connection.RemoteIpAddress, name => Request.Headers[name].ToString());
+                if (!await ModLoginOrigin.Matches(settingsService.Con?.GetDatabase(), newId, loginId, browserIp))
+                    return Conflict(new { code = "mod_login_confirmation_required" });
+            }
             // legacy binding, SkyApi now reads (conId, "userId"); kept for versions still reading it during rollout
             await settingsService.UpdateSetting("mod", newId, user.Id.ToString());
             await settingsService.UpdateSetting(newId, "userId", user.Id.ToString());
+            return NoContent();
         }
 
         /// <summary>

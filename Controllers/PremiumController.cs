@@ -895,7 +895,8 @@ namespace Coflnet.Sky.Api.Controller
         }
 
         /// <summary>
-        /// Get transaction history
+        /// Get transaction history for the signed-in user. Third-party spending apps are intended
+        /// to use this read-only endpoint with a Google ID token issued to their own OAuth client.
         /// </summary>
         /// <returns></returns>
         [Route("premium/transactions")]
