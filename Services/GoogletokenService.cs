@@ -65,7 +65,7 @@ public class GoogletokenService
     /// <param name="highSecurity"></param>
     /// <returns></returns>
     /// <exception cref="CoflnetException"></exception>
-    public async Task<GoogleUser> GetUserWithToken(ControllerBase controllerInstance, bool highSecurity = false)
+    public virtual async Task<GoogleUser> GetUserWithToken(ControllerBase controllerInstance, bool highSecurity = false)
     {
         if (!controllerInstance.Request.Headers.TryGetValue("Authorization", out StringValues value)
                 && !controllerInstance.Request.Headers.TryGetValue("GoogleToken", out value))

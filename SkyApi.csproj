@@ -11,6 +11,8 @@
 
   <ItemGroup>
     <PackageReference Include="Coflnet.Core" Version="0.7.9" />
+    <PackageReference Include="Jint" Version="4.18.2" />
+    <PackageReference Include="ModelContextProtocol.AspNetCore" Version="2.4.1" />
     <ProjectReference Include="../dev/hypixel.csproj" />
     <ProjectReference Include="../SkyBackendForFrontend/SkyBackendForFrontend.csproj" />
   </ItemGroup>
