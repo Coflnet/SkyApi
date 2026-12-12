@@ -794,13 +794,17 @@ namespace Coflnet.Sky.Api.Controller
                     return TermsAcceptanceRequired();
                 var legalLocale = SubscriptionDeclarationMapper.ResolveLegalLocale(
                     args.legalLocale, GetLocale());
-                var declaration = legalManifest.PremiumEarlyStart
+                // One snapshot for every field so a concurrent manifest refresh cannot mix versions.
+                var manifest = legalManifest.Current
+                    ?? throw new InvalidOperationException(
+                        "The legal manifest is unavailable.");
+                var declaration = manifest.PremiumEarlyStart
                     ?? throw new InvalidOperationException(
                         "The Premium declaration is unavailable.");
-                var agreement = legalManifest.Agreement
+                var agreement = manifest.Agreement
                     ?? throw new InvalidOperationException(
                         "The SkyCofl agreement identity is unavailable.");
-                var withdrawal = legalManifest.Withdrawal
+                var withdrawal = manifest.Withdrawal
                     ?? throw new InvalidOperationException(
                         "The withdrawal identity is unavailable.");
                 if (!string.Equals(
@@ -954,8 +958,9 @@ namespace Coflnet.Sky.Api.Controller
                     options.SuccessUrl = "https://sky.coflnet.com/account?slots=checkout#purchased-slots";
                 options.Country = NormalizeCountry(country);
                 options.Region = RequestBuyerRegion(country);
+                var manifest = legalManifest.Current;
                 options.ServicePerformanceDeclaration = SubscriptionDeclarationMapper.ToDeclaration(
-                    declaration, GetLocale(), legalManifest.PremiumEarlyStart, legalManifest.Agreement, legalManifest.Withdrawal);
+                    declaration, GetLocale(), manifest?.PremiumEarlyStart, manifest?.Agreement, manifest?.Withdrawal);
                 var link = await SubscriptionCheckoutRouter.Subscribe(topUpApi, normalizedProvider, user.Id.ToString(), subscriptionSlug, options);
                 return Ok(link);
             }
@@ -1199,8 +1204,9 @@ namespace Coflnet.Sky.Api.Controller
             SubscriptionExtensionRequest request;
             try
             {
+                var manifest = legalManifest.Current;
                 request = BuildExtensionRequest(
-                    externalId, declaration, GetLocale(), legalManifest.PremiumEarlyStart, legalManifest.Agreement, legalManifest.Withdrawal);
+                    externalId, declaration, GetLocale(), manifest?.PremiumEarlyStart, manifest?.Agreement, manifest?.Withdrawal);
             }
             catch (InvalidOperationException e)
             {
@@ -1316,8 +1322,9 @@ namespace Coflnet.Sky.Api.Controller
             SubscriptionTermSwitchRequest request;
             try
             {
+                var manifest = legalManifest.Current;
                 request = BuildTermSwitchRequest(
-                    externalId, args, GetLocale(), legalManifest.PremiumEarlyStart, legalManifest.Agreement, legalManifest.Withdrawal);
+                    externalId, args, GetLocale(), manifest?.PremiumEarlyStart, manifest?.Agreement, manifest?.Withdrawal);
             }
             catch (InvalidOperationException e)
             {
