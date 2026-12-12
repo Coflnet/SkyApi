@@ -10,35 +10,41 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="Coflnet.Core" Version="0.7.9" />
     <ProjectReference Include="../dev/hypixel.csproj" />
     <ProjectReference Include="../SkyBackendForFrontend/SkyBackendForFrontend.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- golden planner answers used by the tests only, found by walking up from the test output -->
+    <Content Remove="Fixtures\**" />
+    <None Remove="Fixtures\**" />
   </ItemGroup>
   <PropertyGroup>
     <DefaultItemExcludes>$(DefaultItemExcludes);Client\**\*</DefaultItemExcludes>
   </PropertyGroup>
 
   <ItemGroup>
-    <PackageReference Include="AutoMapper" Version="16.2.0" />
-    <PackageReference Include="Coflnet.Sky.Bazaar.Flipper.Client" Version="0.9.0" />
-    <PackageReference Include="Coflnet.DiscordBot.Client" Version="0.0.1" />
-    <PackageReference Include="Coflnet.Payments.Client" Version="0.28.0" />
-    <PackageReference Include="Coflnet.Sky.Indexer.Client" Version="0.1.1" />
-    <PackageReference Include="Coflnet.Sky.ModCommands.Client" Version="0.10.1" />
-    <PackageReference Include="Coflnet.Sky.PlayerState.Client" Version="0.17.0" />
-    <PackageReference Include="Coflnet.Sky.Proxy.Client" Version="1.0.0" />
+    <PackageReference Include="AutoMapper" Version="16.3.0" />
+    <PackageReference Include="Coflnet.Sky.Bazaar.Flipper.Client" Version="0.11.0" />
+    <PackageReference Include="Coflnet.DiscordBot.Client" Version="0.1.0" />
+    <PackageReference Include="Coflnet.Payments.Client" Version="0.38.0" />
+    <PackageReference Include="Coflnet.Sky.Indexer.Client" Version="0.2.0" />
+    <PackageReference Include="Coflnet.Sky.ModCommands.Client" Version="0.11.0" />
+    <PackageReference Include="Coflnet.Sky.PlayerState.Client" Version="0.32.0" />
+    <PackageReference Include="Coflnet.Sky.Proxy.Client" Version="1.2.0" />
     <PackageReference Include="AspNetCoreRateLimit" Version="5.0.0" />
-    <PackageReference Include="Coflnet.Sky.Subscriptions.Client" Version="1.0.0" />
-    <PackageReference Include="Coflnet.Sky.Trade.Client" Version="0.1.4" />
+    <PackageReference Include="Coflnet.Sky.Subscriptions.Client" Version="1.1.0" />
+    <PackageReference Include="Coflnet.Sky.Trade.Client" Version="0.2.0" />
     <PackageReference Include="Hashids.net" Version="1.7.0" />
-    <PackageReference Include="Microsoft.AspNetCore.Mvc.NewtonsoftJson" Version="10.0.12" />
-    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.12">
+    <PackageReference Include="Microsoft.AspNetCore.Mvc.NewtonsoftJson" Version="10.0.16" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Design" Version="10.0.14">
       <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
       <PrivateAssets>all</PrivateAssets>
     </PackageReference>
-    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.12" />
-    <PackageReference Include="Microting.EntityFrameworkCore.MySql" Version="10.0.11" />
-    <PackageReference Include="Swashbuckle.AspNetCore" Version="10.2.3" />
-    <PackageReference Include="System.IdentityModel.Tokens.Jwt" Version="8.22.0" />
+    <PackageReference Include="Microsoft.AspNetCore.Authentication.JwtBearer" Version="10.0.14" />
+    <PackageReference Include="Microting.EntityFrameworkCore.MySql" Version="10.0.14" />
+    <PackageReference Include="Swashbuckle.AspNetCore" Version="10.3.1" />
+    <PackageReference Include="System.IdentityModel.Tokens.Jwt" Version="8.23.0" />
   </ItemGroup>
 
   <ItemGroup Condition="'$(Configuration)' == 'Release'">
@@ -46,9 +52,11 @@
   </ItemGroup>
   <ItemGroup Condition="'$(Configuration)' != 'Release'">
     <PackageReference Include="AwesomeAssertions" Version="9.6.0" />
-    <PackageReference Include="NUnit3TestAdapter" Version="6.3.0" />
-    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.10.1" />
-    <PackageReference Include="Microsoft.AspNetCore.TestHost" Version="10.0.12" />
+    <PackageReference Include="NUnit3TestAdapter" Version="6.3.1" />
+    <PackageReference Include="Microsoft.NET.Test.Sdk" Version="18.12.0" />
+    <PackageReference Include="Microsoft.AspNetCore.TestHost" Version="10.0.14" />
+    <PackageReference Include="Microsoft.Extensions.TimeProvider.Testing" Version="10.1.0" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.InMemory" Version="10.0.14" />
   </ItemGroup>
 
 </Project>

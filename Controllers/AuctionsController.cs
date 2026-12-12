@@ -1,8 +1,11 @@
 
 
+using Coflnet.Sky.Api.Helper;
 using System;
+using Microsoft.Extensions.Caching.Memory;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using Coflnet.Sky.Commands;
 using Coflnet.Sky.Filter;
@@ -53,6 +56,20 @@ namespace Coflnet.Sky.Api.Controller
         ItemDetails itemDetails;
         IMapper mapper;
         private PremiumTierService premiumTierService;
+        ActiveAuctionReplica activeReplica;
+        ActiveAuctionQueryService activeQueryService;
+        ActiveSearchQueryResolver activeSearchResolver;
+        ActiveAuctionHintService hintService;
+        private readonly TimeProvider time;
+
+        /// <summary>How far back the archive is available with premium, premium plus has no limit</summary>
+        private const int PremiumArchiveDays = 30;
+        /// <summary>Added to <see cref="PremiumArchiveDays"/> so clock differences and slow requests don't reject a 30 day search</summary>
+        private static readonly TimeSpan PremiumArchiveTolerance = TimeSpan.FromHours(1);
+        private const int MaxPageWithoutPremiumPlus = 10;
+
+        /// <summary>Database query used while the replica is not ready, replaceable for tests</summary>
+        internal Func<ActiveAuctionQuery, string[], Dictionary<string, string>, Task<ActiveAuctionQueryResult>> DbFallback;
 
         /// <summary>
         /// Creates a new instance of <see cref="AuctionsController"/>
@@ -73,6 +90,11 @@ namespace Coflnet.Sky.Api.Controller
         /// <param name="exportApi"></param>
         /// <param name="mapper"></param>
         /// <param name="itemDetails"></param>
+        /// <param name="activeReplica"></param>
+        /// <param name="activeQueryService"></param>
+        /// <param name="activeSearchResolver"></param>
+        /// <param name="hintService"></param>
+        /// <param name="time">Clock for the archive date limit</param>
         public AuctionsController(AuctionService auctionService,
                                   HypixelContext context,
                                   ILogger<AuctionsController> logger,
@@ -88,8 +110,19 @@ namespace Coflnet.Sky.Api.Controller
                                   PremiumTierService premiumTierService,
                                   Auctions.Client.Api.IExportApi exportApi,
                                   IMapper mapper,
-                                  ItemDetails itemDetails)
+                                  ItemDetails itemDetails,
+                                  ActiveAuctionReplica activeReplica,
+                                  ActiveAuctionQueryService activeQueryService,
+                                  ActiveSearchQueryResolver activeSearchResolver,
+                                  ActiveAuctionHintService hintService,
+                                  TimeProvider time)
         {
+            this.time = time;
+            this.activeReplica = activeReplica;
+            this.activeQueryService = activeQueryService;
+            this.activeSearchResolver = activeSearchResolver;
+            this.hintService = hintService;
+            DbFallback = QueryActiveFromDatabase;
             this.auctionService = auctionService;
             this.context = context;
             this.logger = logger;
@@ -136,6 +169,8 @@ namespace Coflnet.Sky.Api.Controller
             }
             if (result != null && string.IsNullOrEmpty(result.ItemName))
                 result.ItemName = ItemDetails.TagToName(result.Tag);
+            if (activeReplica != null && hintService != null && activeReplica.Set.TryGet(uid, out var active))
+                hintService.HintSeller(active);
             // order enchants
             var prices = modDescriptionService.GetEnchantBreakdown(result, modDescriptionService.DeserializedCache.BazaarItems)
                 .GroupBy(e => e.e.Type).Select(g => g.First()).ToDictionary(e => e.e.Type, e => e.Item2);
@@ -215,37 +250,126 @@ namespace Coflnet.Sky.Api.Controller
             return result;
         }
         /// <summary>
-        /// Filter all currently active auctions across every item.
-        /// Intended for offer research (e.g. find every active auction matching a given filter set).
-        /// Backed by a separate active-only database that stays in sync with the live auction house.
+        /// Explore all currently active auctions across every item (served from memory).
+        /// Query parameters: <c>page</c> (0 based), <c>pageSize</c> (1-100, default 50),
+        /// <c>orderBy</c> (LOWEST_PRICE, HIGHEST_PRICE, ENDING_SOON, NEWEST), <c>tags</c> (comma separated item tags),
+        /// <c>armorSet</c>, <c>categories</c> (comma separated), <c>itemNameContains</c>, <c>perTagLimit</c>,
+        /// <c>q</c> (free text like "final destination 7 sharpness", searched as item name contains plus filters).
+        /// With <c>q</c> the response also carries <c>suggestions</c>: array of <c>{kind: "armorSet"|"item", key, label, tags}</c>
+        /// that can be selected by repeating the request with <c>armorSet</c> or <c>tags</c> set (<c>q</c> then stays as name predicate).
+        /// Every other parameter is an item filter.
         /// </summary>
-        /// <param name="query">Filter dictionary, plus optional <c>page</c>, <c>pageSize</c> and <c>orderBy</c>.</param>
-        /// <param name="activeAuctionFilterService">Injected filter service.</param>
-        /// <returns>Matching active auctions (paged).</returns>
+        /// <param name="query">All query parameters</param>
+        /// <param name="cancellationToken"></param>
+        /// <returns>A page of matching auctions plus per tag counts</returns>
         [Route("auctions/active/filter")]
         [HttpGet]
-        [ResponseCache(Duration = 30, Location = ResponseCacheLocation.Any, NoStore = false, VaryByQueryKeys = ["*"])]
-        public async Task<List<SaveAuction>> GetActiveFiltered(
-            [FromQuery] IDictionary<string, string> query,
-            [FromServices] ActiveAuctionFilterService activeAuctionFilterService)
+        [ResponseCache(Duration = 5, Location = ResponseCacheLocation.Any, NoStore = false, VaryByQueryKeys = ["*"])]
+        public async Task<ActionResult<ActiveAuctionQueryResult>> GetActiveFiltered(
+            [FromQuery] IDictionary<string, string> query, CancellationToken cancellationToken = default)
         {
-            int page = 0;
-            int pageSize = 50;
-            var filters = query?.ToDictionary(entry => entry.Key, entry => entry.Value) ?? new Dictionary<string, string>();
-            if (filters.TryGetValue("page", out var pageStr))
+            var p = new Dictionary<string, string>(query ?? new Dictionary<string, string>(), StringComparer.OrdinalIgnoreCase);
+            string Get(string key) => p.TryGetValue(key, out var v) && !string.IsNullOrWhiteSpace(v) ? v.Trim() : null;
+            string[] List(string key) => Get(key)?.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+
+            int.TryParse(Get("page"), out var page);
+            if (!int.TryParse(Get("pageSize"), out var pageSize))
+                pageSize = 50;
+            var order = ActiveSortOrder.LOWEST_PRICE;
+            if (Get("orderBy") != null && !Enum.TryParse(Get("orderBy"), true, out order))
+                throw new CoflnetException("invalid_order", $"orderBy has to be one of {string.Join(", ", Enum.GetNames<ActiveSortOrder>())}");
+            int? perTagLimit = int.TryParse(Get("perTagLimit"), out var limit) && limit > 0 ? limit : null;
+
+            var filters = ActiveAuctionQueryService.CleanFilters(p);
+            var tags = List("tags") ?? Array.Empty<string>();
+            var armorSet = Get("armorSet");
+            var nameContains = Get("itemNameContains");
+            ActiveQuerySuggestion[] suggestions = null;
+            if (Get("q") != null)
             {
-                int.TryParse(pageStr, out page);
-                filters.Remove("page");
+                var resolved = await activeSearchResolver.ResolveAsync(Get("q"), cancellationToken);
+                tags = tags.Concat(resolved.Tags).ToArray();
+                foreach (var f in resolved.Filters)
+                    filters.TryAdd(f.Key, f.Value); // explicit parameters win
+                nameContains ??= resolved.ItemNameContains;
+                suggestions = resolved.Suggestions;
             }
-            if (filters.TryGetValue("pageSize", out var sizeStr))
-            {
-                int.TryParse(sizeStr, out pageSize);
-                filters.Remove("pageSize");
-            }
-            filters.Remove("orderBy");
-            var offset = Math.Max(0, page) * Math.Clamp(pageSize, 1, 500);
-            return (await activeAuctionFilterService.QueryAuctions(filters, pageSize, offset)).ToList();
+            var activeQuery = new ActiveAuctionQuery(filters, tags, armorSet, List("categories"), nameContains,
+                order, Math.Max(0, page), Math.Clamp(pageSize, 1, ActiveAuctionQueryEngine.MaxPageSize), perTagLimit);
+
+            if (activeReplica.IsReady)
+                return WithSuggestions(await activeQueryService.QueryAsync(activeQuery, cancellationToken), suggestions);
+
+            var resolvedTags = await activeQueryService.ResolveTagsAsync(activeQuery);
+            if (resolvedTags.Length is >= 1 and <= 4)
+                return WithSuggestions(await DbFallback(activeQuery, resolvedTags, filters), suggestions);
+            Response.Headers["Retry-After"] = "30";
+            return StatusCode(StatusCodes.Status503ServiceUnavailable, new { error = "not_ready" });
         }
+
+        private static ActiveAuctionQueryResult WithSuggestions(ActiveAuctionQueryResult result, ActiveQuerySuggestion[] suggestions)
+            => suggestions == null ? result : result with { Suggestions = suggestions };
+
+        private async Task<ActiveAuctionQueryResult> QueryActiveFromDatabase(ActiveAuctionQuery q, string[] tags, Dictionary<string, string> filters)
+        {
+            var itemIds = tags.Select(t => itemDetails.GetItemIdForTag(t)).ToArray();
+            var now = DateTime.UtcNow;
+            var select = fe.AddFilters(context.Auctions.AsNoTracking()
+                .Where(a => itemIds.Contains(a.ItemId) && a.End > now), filters);
+            if (!string.IsNullOrEmpty(q.ItemNameContains))
+                select = select.Where(a => a.ItemName.Contains(q.ItemNameContains));
+            if (q.SellerId != null)
+                select = select.Where(a => a.AuctioneerId == q.SellerId);
+            var ordered = q.OrderBy switch
+            {
+                ActiveSortOrder.ENDING_SOON => select.OrderBy(a => a.End),
+                ActiveSortOrder.NEWEST => select.OrderByDescending(a => a.Start),
+                ActiveSortOrder.HIGHEST_PRICE => select.OrderByDescending(a => a.HighestBidAmount == 0 ? a.StartingBid : a.HighestBidAmount),
+                _ => select.OrderBy(a => a.HighestBidAmount == 0 ? a.StartingBid : a.HighestBidAmount)
+            };
+            var items = await ordered.ThenBy(a => a.UId).Skip(q.Page * q.PageSize).Take(q.PageSize)
+                .Select(a => new ActiveAuctionPreview
+                {
+                    Uuid = a.Uuid,
+                    Tag = a.Tag,
+                    ItemName = a.ItemName,
+                    Tier = a.Tier,
+                    Bin = a.Bin,
+                    StartingBid = a.StartingBid,
+                    HighestBidAmount = a.HighestBidAmount,
+                    Start = a.Start,
+                    End = a.End,
+                    Count = a.Count,
+                    AuctioneerId = a.AuctioneerId
+                }).ToListAsync();
+            // no facets without the replica, the total is only a lower bound
+            return new ActiveAuctionQueryResult(items, q.Page * q.PageSize + items.Count, new Dictionary<string, int>(),
+                false, DateTime.UtcNow, tags);
+        }
+
+        /// <summary>
+        /// Number of active auctions the explorer knows about
+        /// </summary>
+        /// <returns>count, whether the store is ready and when it was last snapshotted</returns>
+        [Route("auctions/active/count")]
+        [HttpGet]
+        [ResponseCache(Duration = 5, Location = ResponseCacheLocation.Any, NoStore = false)]
+        public object GetActiveCount()
+        {
+            return new { count = activeReplica.Set.Count, ready = activeReplica.IsReady, snapshotAt = activeReplica.Set.Snapshot.BuiltAt };
+        }
+
+        /// <summary>
+        /// Shows how a free text search is interpreted by the explorer (tags, filters, name)
+        /// </summary>
+        /// <param name="q">Search text like "final destination 7 sharpness"</param>
+        /// <param name="cancellationToken"></param>
+        [Route("auctions/active/resolve")]
+        [HttpGet]
+        [ResponseCache(Duration = 60, Location = ResponseCacheLocation.Any, NoStore = false, VaryByQueryKeys = ["q"])]
+        public Task<ResolvedActiveQuery> ResolveActiveQuery(string q, CancellationToken cancellationToken = default)
+            => activeSearchResolver.ResolveAsync(q, cancellationToken);
+
         /// <summary>
         /// Please credit us with providing data for whatever you are doing.
         /// You can also manually request a review to get older data on the discord.
@@ -383,20 +507,30 @@ namespace Coflnet.Sky.Api.Controller
         }
 
         /// <summary>
-        /// Longer time overview of auctions
+        /// Longer time overview of auctions.
+        /// Premium plus can search any date, premium only if EndAfter is within the last 30 days (older: premplus_required).
+        /// Every other user gets premplus_required. Pages above 10 need premium plus (max_page_exceeded).
         /// </summary>
         /// <param name="itemTag"></param>
-        /// <param name="query"></param>
+        /// <param name="query">Item filters, has to contain EndAfter and EndBefore (unix timestamp in seconds).
+        /// With premium these two names must not be repeated in another spelling (invalid_params).</param>
+        /// <param name="cache"></param>
         /// <returns></returns>
+        /// <exception cref="CoflnetException"></exception>
         [Route("auctions/tag/{itemTag}/archive/overview")]
         [HttpGet]
-        [ResponseCache(Duration = 120, Location = ResponseCacheLocation.Any, NoStore = false, VaryByQueryKeys = ["*"])]
-        public async Task<ArchiveResponse> GetArchived(string itemTag, [FromQuery] IDictionary<string, string> query)
+        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+        public async Task<ArchiveResponse> GetArchived(string itemTag, [FromQuery] IDictionary<string, string> query, [FromServices] IMemoryCache cache = null)
         {
-            if (!await premiumTierService.HasPremiumPlus(this))
-                throw new CoflnetException("premplus_required",
-                           "Sorry but you need to be a premium plus member to access this data, Authorization header with google/account token");
-            AssertArchiveQuery(query);
+            var hasPremiumPlus = await AssertArchiveAccess(query);
+            if (!hasPremiumPlus && GetPage(query) > MaxPageWithoutPremiumPlus) // has to run before the cache, it may hold a page loaded for premium plus
+                throw MaxPageExceeded();
+            return await cache.GetOrCreateShared(SharedResultCache.Key("archive-overview", query, itemTag),
+                        TimeSpan.FromSeconds(120), () => LoadArchived(itemTag, query));
+        }
+
+        private async Task<ArchiveResponse> LoadArchived(string itemTag, IDictionary<string, string> query)
+        {
             await Task.Delay(2000); // soft ratelimit for db
             List<AuctionPreview> preview = await GetRecentFor(itemTag, query, 1500);
             return new ArchiveResponse()
@@ -406,9 +540,48 @@ namespace Coflnet.Sky.Api.Controller
             };
         }
 
+        /// <summary>
+        /// The access rule of the archive search and export: premium plus has no date limit, premium only covers the last days.
+        /// Premium plus is checked first because owning it doesn't have to include the premium product.
+        /// </summary>
+        /// <returns>true with premium plus, false with premium</returns>
+        private async Task<bool> AssertArchiveAccess(IDictionary<string, string> query)
+        {
+            if (await premiumTierService.HasPremiumPlus(this))
+            {
+                AssertArchiveQuery(query);
+                return true;
+            }
+            if (!await premiumTierService.HasPremium(this))
+                throw new CoflnetException("premplus_required",
+                           $"Sorry but you need to be a premium plus member to access this data (premium covers the last {PremiumArchiveDays} days), Authorization header with google/account token");
+            AssertArchiveQuery(query);
+            AssertUnambiguousDates(query);
+            AssertWithinPremiumArchive(long.Parse(query["EndAfter"]));
+            return false;
+        }
+
+        /// <summary>Filter names are matched ignoring case further down, so only the exact, checked keys may be present</summary>
+        private static void AssertUnambiguousDates(IDictionary<string, string> query)
+        {
+            if (query.Keys.Any(k => IsOtherSpelling(k, "EndAfter") || IsOtherSpelling(k, "EndBefore")))
+                throw new CoflnetException("invalid_params", "Please provide EndAfter and EndBefore only once and in exactly this spelling");
+        }
+
+        private static bool IsOtherSpelling(string key, string name)
+            => key != name && key.Trim().Equals(name, StringComparison.OrdinalIgnoreCase);
+
+        private void AssertWithinPremiumArchive(long endAfter)
+        {
+            var oldestAllowed = time.GetUtcNow() - TimeSpan.FromDays(PremiumArchiveDays) - PremiumArchiveTolerance;
+            if (endAfter < oldestAllowed.ToUnixTimeSeconds())
+                throw new CoflnetException("premplus_required",
+                           $"Premium covers the last {PremiumArchiveDays} days, you need premium plus to access older data");
+        }
+
         private static void AssertArchiveQuery(IDictionary<string, string> query)
         {
-            if (!query.ContainsKey("EndAfter") || !query.ContainsKey("EndBefore"))
+            if (query == null || !query.ContainsKey("EndAfter") || !query.ContainsKey("EndBefore"))
                 throw new CoflnetException("missing_params", "Please provide EndAfter and EndBefore filters in query");
             if (!long.TryParse(query["EndAfter"], out var after) || !long.TryParse(query["EndBefore"], out var before))
                 throw new CoflnetException("invalid_params", "Please provide valid dates in EndAfter and EndBefore filters in query (unix timestamp in seconds)");
@@ -418,24 +591,99 @@ namespace Coflnet.Sky.Api.Controller
         /// <summary>
         /// Request an export of auction data to discord webhook
         /// Export can contain contact details and inventory checks, access will be revoked if missuse is reported.
+        /// Premium plus can export any date, premium only if EndAfter is within the last 30 days (older: premplus_required).
+        /// Every other user gets premplus_required.
         /// </summary>
         /// <param name="itemTag"></param>
-        /// <param name="request"></param>
+        /// <param name="request">The filters have to contain EndAfter and EndBefore (unix timestamp in seconds).
+        /// With premium these two names must not be repeated in another spelling (invalid_params).</param>
         /// <returns></returns>
         /// <exception cref="CoflnetException"></exception>
         [Route("auctions/tag/{itemTag}/archive/export")]
         [HttpPost]
-        public async Task<Auctions.Client.Model.ExportRequest> RequestExport(string itemTag, [FromBody] ExportRequestCreate request)
+        public async Task<ArchiveExportSummary> RequestExport(string itemTag, [FromBody] ExportRequestCreate request)
         {
-            if (!await premiumTierService.HasPremiumPlus(this))
-                throw new CoflnetException("premplus_required",
-                           "Sorry but you need to be a premium plus member to access this data, Authorization header with google/account token");
-            AssertArchiveQuery(request.Filters);
+            await AssertArchiveAccess(request.Filters);
             var mapped = mapper.Map<Auctions.Client.Model.ExportRequest>(request);
             mapped.ItemTag = itemTag;
+            mapped.Columns = request.FullAuctions ? new List<string> { ArchiveExportSummary.FullColumnsPreset } : null;
             var user = await premiumTierService.GetUserOrDefault(this);
             mapped.ByEmail = user.Email;
-            return await exportApi.ExportPostAsync(mapped);
+            return ArchiveExportSummary.From(await FromExportService(() => exportApi.ExportPostAsync(mapped)));
+        }
+
+        /// <summary>
+        /// The archive exports of the signed-in user, newest first: waiting and running ones, and finished ones for 7 days, with a download
+        /// link while the file is available. Needs a login, no premium (an export stays downloadable after premium ran out).
+        /// </summary>
+        /// <returns></returns>
+        /// <exception cref="CoflnetException">not_logged_in</exception>
+        [Route("auctions/archive/exports")]
+        [HttpGet]
+        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+        public async Task<List<ArchiveExportSummary>> GetArchiveExports()
+        {
+            var user = await RequireUser("see your exports");
+            var jobs = await FromExportService(() => exportApi.ExportJobsEmailGetAsync(user.Email));
+            return ArchiveExportSummary.Visible(jobs, time.GetUtcNow().UtcDateTime);
+        }
+
+        /// <summary>
+        /// Stops a waiting or running archive export of the signed-in user.
+        /// </summary>
+        /// <param name="jobId">Id of the export</param>
+        /// <returns></returns>
+        /// <exception cref="CoflnetException">not_logged_in, or not_found / not_abortable from the export service</exception>
+        [Route("auctions/archive/exports/{jobId:guid}/abort")]
+        [HttpPost]
+        public async Task AbortArchiveExport(Guid jobId)
+        {
+            var user = await RequireUser("stop an export");
+            await FromExportService(async () =>
+            {
+                await exportApi.ExportJobsEmailJobIdAbortPostAsync(user.Email, jobId);
+                return true;
+            });
+        }
+
+        /// <summary>
+        /// Rejections of the export service (too_many_exports, invalid_filter, not_found ...) become a <see cref="CoflnetException"/>,
+        /// so the user gets a 400 with the service's slug and message instead of an internal error.
+        /// </summary>
+        internal static async Task<T> FromExportService<T>(Func<Task<T>> call)
+        {
+            try
+            {
+                return await call();
+            }
+            catch (Auctions.Client.Client.ApiException e) when (e.ErrorCode is >= 400 and < 500 && ReadServiceError(e.ErrorContent) is { } error)
+            {
+                throw new CoflnetException(error.slug, error.message);
+            }
+        }
+
+        internal static (string slug, string message)? ReadServiceError(object content)
+        {
+            try
+            {
+                var body = Newtonsoft.Json.Linq.JObject.Parse(content?.ToString() ?? "");
+                var slug = body.GetValue("slug", StringComparison.OrdinalIgnoreCase)?.ToString();
+                if (string.IsNullOrWhiteSpace(slug))
+                    return null;
+                return (slug, body.GetValue("message", StringComparison.OrdinalIgnoreCase)?.ToString() ?? slug);
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+
+        private async Task<GoogleUser> RequireUser(string action)
+        {
+            var user = await premiumTierService.GetUserOrDefault(this);
+            if (string.IsNullOrEmpty(user?.Email))
+                throw new CoflnetException("not_logged_in", $"Please log in to {action}");
+            return user;
         }
 
         /// <summary>
@@ -469,17 +717,26 @@ namespace Coflnet.Sky.Api.Controller
             return await ToPreview(filter, itemId, orderedSelect);
         }
 
+        private async Task RequirePremiumPlusForDeepPages()
+        {
+            if (!await premiumTierService.HasPremiumPlus(this))
+                throw MaxPageExceeded();
+            this.DisableResponseCaching();
+        }
+
+        private static CoflnetException MaxPageExceeded()
+            => new("max_page_exceeded", $"Sorry you are only allowed to query {MaxPageWithoutPremiumPlus} pages");
+
+        private static int GetPage(IDictionary<string, string> query)
+            => query.TryGetValue("page", out var value) && int.TryParse(value, out var page) ? page : 0;
+
         private async Task<List<AuctionPreview>> ToPreview(IDictionary<string, string> query, int itemId, IOrderedQueryable<SaveAuction> baseSelect)
         {
             var filter = new Dictionary<string, string>(query);
-            int page = 0;
-            if (filter.ContainsKey("page"))
-            {
-                int.TryParse(filter["page"], out page);
-                filter.Remove("page");
-                if (page > 10 && !await premiumTierService.HasPremiumPlus(this))
-                    throw new CoflnetException("max_page_exceeded", "Sorry you are only allowed to query 10 pages");
-            }
+            var page = GetPage(filter);
+            filter.Remove("page");
+            if (page > MaxPageWithoutPremiumPlus)
+                await RequirePremiumPlusForDeepPages();
             filter["ItemId"] = itemId.ToString();
             var pageSize = 12;
             var select = fe.AddFilters(baseSelect, filter)
@@ -624,38 +881,64 @@ namespace Coflnet.Sky.Api.Controller
         [ResponseCache(Duration = 600, Location = ResponseCacheLocation.Any, NoStore = false)]
         public async Task<IEnumerable<SupplyElement>> GetLowestBins()
         {
-            var client = new RestClient(config["API_BASE_URL"]);
             var lowSupply = await IndexerClient.LowSupply();
-            var result = new List<SupplyElement>();
-            var tasks = lowSupply.Where(s => s.Value > 2).Select(
-            async item =>
+            var candidates = lowSupply.Where(s => s.Value > 2).Select(s => (tag: s.Key, supply: (long)s.Value));
+            return await BuildSupplyElements(candidates);
+        }
+
+        private const int SupplyLookupConcurrency = 16;
+        private static readonly TimeSpan SupplyLookupTimeout = TimeSpan.FromSeconds(3);
+
+        /// <summary>Loads the lowest bin of an item in its own scope (a DbContext can't be shared between tasks), replaceable for tests</summary>
+        internal Func<IServiceProvider, string, CancellationToken, Task<(long cost, string uuid, long slbin)>> LowestBinLookup =
+            (services, tag, token) => services.GetRequiredService<PricesService>().GetLowestBinData(tag, null, token);
+
+        internal async Task<List<SupplyElement>> BuildSupplyElements(IEnumerable<(string tag, long supply)> candidates)
+        {
+            var list = candidates.ToList();
+            var elements = new SupplyElement[list.Count];
+            // bounded so the lookups can't exhaust the database connection pool
+            await Parallel.ForEachAsync(Enumerable.Range(0, list.Count),
+                new ParallelOptions { MaxDegreeOfParallelism = SupplyLookupConcurrency },
+                async (i, _) => elements[i] = await TryBuildSupplyElement(list[i].tag, list[i].supply));
+            var result = elements.Where(e => e != null).ToList();
+            WarnIfMostFailed(list.Count, result.Count);
+            return result;
+        }
+
+        private void WarnIfMostFailed(int total, int succeeded)
+        {
+            var failed = total - succeeded;
+            if (failed * 2 > total)
+                logger.LogWarning("Low supply page: {failed} of {total} candidates were skipped", failed, total);
+        }
+
+        private async Task<SupplyElement> TryBuildSupplyElement(string tag, long supply)
+        {
+            try
             {
                 using var scope = factory.CreateScope();
-                var tempService = scope.ServiceProvider.GetRequiredService<Client.Api.IPricesApi>();
-                try
-                {
-                    var data = await tempService.ApiItemPriceItemTagGetAsync(item.Key);
-                    if (data.Median < 1_000_000 && data.Volume > 0)
-                        return;
+                var data = await scope.ServiceProvider.GetRequiredService<Client.Api.IPricesApi>().ApiItemPriceItemTagGetAsync(tag);
+                if (data.Median < 1_000_000 && data.Volume > 0)
+                    return null;
 
-                    var lowestBinTask = client.ExecuteAsync(CreateRequestTo($"/api/item/price/{item.Key}/bin"));
-                    var lbinData = JsonConvert.DeserializeObject<BinResponse>((await lowestBinTask).Content);
-                    result.Add(new SupplyElement()
-                    {
-                        Supply = item.Value,
-                        Tag = item.Key,
-                        Median = data.Median,
-                        LbinData = lbinData,
-                        Volume = data.Volume
-                    });
-                }
-                catch (Exception e)
+                using var timeout = new CancellationTokenSource(SupplyLookupTimeout);
+                var lbin = await LowestBinLookup(scope.ServiceProvider, tag, timeout.Token);
+                return new SupplyElement()
                 {
-                    logger.LogError(e, "getting average price data for low supply page");
-                }
-            });
-            await Task.WhenAll(tasks);
-            return result;
+                    Supply = supply,
+                    Tag = tag,
+                    Median = data.Median,
+                    LbinData = new BinResponse(lbin.cost, lbin.uuid, lbin.slbin),
+                    Volume = data.Volume
+                };
+            }
+            catch (Exception e)
+            {
+                // a single item without price data is not worth an error, the page works without it
+                logger.LogDebug(e, "getting price data for low supply item {tag}", tag);
+                return null;
+            }
         }
 
         /*
@@ -704,14 +987,6 @@ namespace Coflnet.Sky.Api.Controller
                     }).Select(a => a.Result).ToList();
                 }
         */
-        private static RestRequest CreateRequestTo(string path)
-        {
-            var lbinReq = new RestRequest(path)
-            {
-                Timeout = TimeSpan.FromSeconds(3)
-            };
-            return lbinReq;
-        }
     }
 }
 

@@ -42,17 +42,18 @@ public class ListPriceRecommend : ICustomModifier
 
 
         var priceEst = data.PriceEst[13];
-        if (priceEst == null || priceEst.Median == 0)
-        {
+        if (priceEst == null)
             return;
-        }
-        var suggestedPrice = priceEst.Median;
-        var priceSource = "median";
+        var (baseline, priceSource) = Baseline(priceEst);
+        var hasAiValue = priceSource == AiSource;
+        if (baseline == 0)
+            return;
+        var suggestedPrice = baseline;
         var priceInfo = JsonConvert.DeserializeObject<PriceInfo>(data.Loaded[nameof(ListPriceRecommend)].Result);
         // Recommended is null whenever the item wasn't sent as flip to the player, which is the common case
         var hasFlipEstimate = priceInfo.Recommended > 0;
 
-        if ((priceEst == null || priceEst.Volume <= 0.5) && !hasFlipEstimate)
+        if (priceEst.Volume <= 0.5 && !hasFlipEstimate && !hasAiValue)
         {
             data.mods.Add([
                 new DescModification("Looks like this is not sold often"),
@@ -61,7 +62,7 @@ public class ListPriceRecommend : ICustomModifier
             ]);
             return;
         }
-        if (priceEst.MedianKey.Replace("&comb", "") != priceEst.ItemKey && !hasFlipEstimate)
+        if (!hasFlipEstimate && !hasAiValue && priceEst.MedianKey?.Replace("&comb", "") != priceEst.ItemKey)
         {
             data.mods.Add([
                 new DescModification("item has too few similar sales"),
@@ -87,7 +88,7 @@ public class ListPriceRecommend : ICustomModifier
             priceSource = "lbin (as configured)";
             suggestedPrice = priceEst.Lbin.Price - 1;
         }
-        if (hasFlipEstimate && !priceInfo.WasListedBefore && !priceInfo.WasChanged)
+        if (hasFlipEstimate && !priceInfo.WasListedBefore && !priceInfo.WasChanged && IsEstimateOfThisItem(priceInfo, data))
         {
             suggestedPrice = priceInfo.Recommended.Value;
             priceSource = "Flip estimate";
@@ -97,7 +98,7 @@ public class ListPriceRecommend : ICustomModifier
             suggestedPrice = priceInfo.LastListings.First();
             priceSource = McColorCodes.GREEN + "last listings of item";
         }
-        else if (priceEst.Lbin.Price > priceEst.Median && priceEst.LbinKey == priceEst.ItemKey
+        else if (priceEst.Lbin.Price > baseline && priceEst.LbinKey == priceEst.ItemKey
             && priceEst.Volume > 3 && (priceEst.Volatility < 10 || priceEst.Volatility < 30 && priceEst.Volume > 15)
             && !data.inventory.Settings.PreferLbinInSuggestions)
         {
@@ -106,9 +107,9 @@ public class ListPriceRecommend : ICustomModifier
         }
 
         var generalSellTime = TimeSpan.FromMinutes(priceEst.AvgSellTime);
-        if (suggestedPrice > priceEst.Median)
+        if (suggestedPrice > baseline)
             generalSellTime = generalSellTime.Multiply(2) + TimeSpan.FromMinutes(20);
-        else if (suggestedPrice < priceEst.Median)
+        else if (suggestedPrice < baseline)
             generalSellTime = generalSellTime.Divide(1.2);
         var list = new List<DescModification>
         {
@@ -118,7 +119,9 @@ public class ListPriceRecommend : ICustomModifier
         if (data.inventory.Settings.SuggestQuicksell)
         {
             var (quickPrice, fromMedian) = SniperClient.InstaSellPrice(priceEst);
-            suggestedPrice = Math.Min(suggestedPrice, (long)quickPrice);
+            // without a median there is no instasell price, an AI value then stays as it is
+            if (quickPrice > 0)
+                suggestedPrice = Math.Min(suggestedPrice, (long)quickPrice);
             list.Add(new($"{McColorCodes.YELLOW}Quicksell enabled, reduced the recommendation"));
             list.Add(new($"{McColorCodes.GRAY}/cofl set suggestQuicksell false, to disable"));
         }
@@ -154,6 +157,17 @@ public class ListPriceRecommend : ICustomModifier
         data.mods.Add(list);
     }
 
+    private const string AiSource = "AI finder";
+
+    /// <summary>The AI finder estimate when available, the median otherwise.</summary>
+    internal static (long price, string source) Baseline(PriceEstimate priceEst)
+    {
+        var aiValue = (long)priceEst.SelfLearningEstimatedValue;
+        if (aiValue > 0)
+            return (aiValue, AiSource);
+        return (priceEst.Median, "median");
+    }
+
     /// <summary>Gets recommend text.</summary>
     public static string GetRecommendText(PriceEstimate pricing, ModDescriptionService modService)
     {
@@ -185,7 +199,8 @@ public class ListPriceRecommend : ICustomModifier
             {
                 result.WasChanged = true;
             }
-            var sameitemListings = recentListingsOfItem.Where(o => o.AuctioneerId == targetAuction.AuctioneerId).ToList();
+            result.PurchasedTag = likelyPurchase?.Tag;
+            var sameitemListings = recentListingsOfItem.Where(o => o.AuctioneerId == targetAuction.AuctioneerId && o.Tag == targetAuction.Tag).ToList();
 
             result.LastListings = sameitemListings.Where(o => o.Start > DateTime.UtcNow.AddMinutes(-10) && ComparisonKey(o) == ComparisonKey(targetAuction)).Select(a => a.StartingBid).ToList();
             if (itemUuid != null)
@@ -197,6 +212,15 @@ public class ListPriceRecommend : ICustomModifier
         });
         preRequest.ToLoad.Add(nameof(ListPriceRecommend), task);
         return;
+    }
+
+    /// <summary>
+    /// Crafting keeps the uuid of one input item, so a flip estimate stored for that uuid may belong to the input item.
+    /// Only trust it when the purchase was found and has the tag of the item being listed.
+    /// </summary>
+    private static bool IsEstimateOfThisItem(PriceInfo priceInfo, DataContainer data)
+    {
+        return priceInfo.PurchasedTag != null && priceInfo.PurchasedTag == data.auctionRepresent[13].auction?.Tag;
     }
 
     private string ComparisonKey(Core.SaveAuction likelyPurchase)
@@ -228,6 +252,8 @@ public class ListPriceRecommend : ICustomModifier
         public bool WasChanged { get; set; }
         /// <summary>Gets or sets the was listed before.</summary>
         public bool WasListedBefore { get; set; }
+        /// <summary>Gets or sets the tag of the item the player bought with the same uuid.</summary>
+        public string PurchasedTag { get; set; }
     }
 
     private async Task<List<Core.SaveAuction>> LoadLastListings(Core.SaveAuction targetAuction, string playerUuid)
@@ -245,15 +271,25 @@ public class ListPriceRecommend : ICustomModifier
         var uuid = targetAuction.FlatenedNBT?.GetValueOrDefault("uuid");
         if (uuid != null)
             uidLong = ModDescriptionService.GetUidFromString(uuid);
-        var query = context.Auctions
-            .Where(a => a.ItemId == itemId && a.End > DateTime.UtcNow.AddDays(-14)
+        var minEnd = DateTime.UtcNow.AddDays(-14);
+        var ofItem = await LoadWithDetails(context.Auctions
+            .Where(a => a.ItemId == itemId && a.End > minEnd
                 && (a.SellerId == context.Players.Where(p => p.UuId == playerUuid).Select(p => p.Id).FirstOrDefault()
-                    || a.NBTLookup.Any(n => n.KeyId == key && n.Value == uidLong)))
-            .AsSplitQuery().AsNoTracking()
+                    || a.NBTLookup.Any(n => n.KeyId == key && n.Value == uidLong))));
+        // separate query for any item id of the uuid, crafting keeps the uuid of an input item but changes the tag
+        if (uuid == null)
+            return ofItem.OrderByDescending(o => o.Start).ToList();
+        var ofUid = await LoadWithDetails(context.Auctions
+            .Where(a => a.NBTLookup.Any(n => n.KeyId == key && n.Value == uidLong) && a.End > minEnd && a.ItemId != itemId));
+        return ofItem.Concat(ofUid).OrderByDescending(o => o.Start).ToList();
+    }
+
+    private static Task<List<Core.SaveAuction>> LoadWithDetails(IQueryable<Core.SaveAuction> query)
+    {
+        return query.AsSplitQuery().AsNoTracking()
             .Include(a => a.Enchantments)
             .Include(a => a.NbtData)
             .Take(10)
             .ToListAsync();
-        return (await query).OrderByDescending(o => o.Start).ToList();
     }
 }

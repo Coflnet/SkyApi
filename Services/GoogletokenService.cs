@@ -89,6 +89,8 @@ public class GoogletokenService
     {
         try
         {
+            // GET /api/premium/transactions intentionally accepts tokens issued to third-party spending apps.
+            // Callers that authorize purchases, account linking, or other writes must enforce their own client restrictions.
             var tokenData = await GoogleJsonWebSignature.ValidateAsync(token);
 
             GoogleWebSignaturesValidatedSuccessfully.Inc();

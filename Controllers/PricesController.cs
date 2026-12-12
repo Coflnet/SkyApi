@@ -1,3 +1,5 @@
+using System;
+using Microsoft.Extensions.Caching.Memory;
 using System.Linq;
 using System.Threading.Tasks;
 using Coflnet.Sky.Api.Services;
@@ -113,14 +115,19 @@ public class PricesController : ControllerBase
     /// </summary>
     /// <param name="itemTag">The tag of the item</param>
     /// <param name="count">How many items to search for (and include in cost)</param>
+    /// <param name="minAgeSeconds">Ignore auction house listings younger than this many seconds (0 to 3600, default 0), freshly listed underpriced auctions are sniped within seconds. Ignored for bazaar items</param>
     /// <returns>The current buy and cost (for how much given count could be sold) and how many items are available for purchase</returns>
     [Route("item/price/{itemTag}/current")]
     [HttpGet]
-    [ResponseCache(Duration = 180, Location = ResponseCacheLocation.Any, NoStore = false, VaryByQueryKeys = new string[] { "count" })]
-    public async Task<CurrentPrice> GetCurrentPrice(string itemTag, int count = 1)
+    [ResponseCache(Duration = 180, Location = ResponseCacheLocation.Any, NoStore = false, VaryByQueryKeys = new string[] { "count", "minAgeSeconds" })]
+    public async Task<CurrentPrice> GetCurrentPrice(string itemTag, int count = 1, int minAgeSeconds = 0)
     {
-        return await priceService.GetCurrentPrice(itemTag, count);
+        return await priceService.GetCurrentPrice(itemTag, count, ClampMinAge(minAgeSeconds));
     }
+
+    /// <summary>Clamps the requested minimum listing age to 0..3600 seconds, null when no filter is requested.</summary>
+    internal static TimeSpan? ClampMinAge(int seconds)
+        => seconds <= 0 ? null : TimeSpan.FromSeconds(Math.Min(seconds, 3600));
     /// <summary>
     /// Gets the price history for an item for the last 24 hours
     /// </summary>
@@ -171,13 +178,51 @@ public class PricesController : ControllerBase
     public async Task<IEnumerable<AveragePrice>> GetFullHistory(string itemTag)
     {
         var id = itemDetails.GetItemIdForTag(itemTag, true);
-        var all = await context.Prices.Where(p => p.ItemId == id).ToListAsync();
-        if (all.Count == 0)
+        var aggregated = await context.Prices.Where(p => p.ItemId == id).ToListAsync();
+        var all = await AppendMissingRecentDays(aggregated, DateTime.UtcNow, async start =>
         {
+            try
+            {
+                return await priceService.GetHistory(itemTag, start, DateTime.UtcNow, null);
+            }
+            catch (Exception e)
+            {
+                logger.LogError(e, "Could not fill recent full history for {itemTag}", itemTag);
+                return Enumerable.Empty<AveragePrice>();
+            }
+        });
+        if (all.Count == 0)
             Response.Headers["X-Item-Id"] = id.ToString();
-            return Enumerable.Empty<AveragePrice>();
-        }
         return all;
+    }
+
+    /// <summary>How far back the full history is filled from auctions when the daily aggregate is missing or stale</summary>
+    private static readonly TimeSpan MaxFullHistoryFill = TimeSpan.FromDays(180);
+
+    /// <summary>
+    /// The daily Prices aggregate can lag behind or have no rows at all (e.g. items added after it stalled),
+    /// appends the days after its last row from the source the month/week history use.
+    /// </summary>
+    private static async Task<List<AveragePrice>> AppendMissingRecentDays(
+        List<AveragePrice> aggregated, DateTime now, Func<DateTime, Task<IEnumerable<AveragePrice>>> loadSince)
+    {
+        var start = FullHistoryGapStart(aggregated, now);
+        if (start == null)
+            return aggregated;
+        var recent = await loadSince(start.Value);
+        return aggregated.Concat(recent.Where(p => p.Date >= start.Value)).ToList();
+    }
+
+    /// <summary>Start of the period missing from the aggregate, null when it already contains the previous day</summary>
+    private static DateTime? FullHistoryGapStart(IReadOnlyCollection<AveragePrice> aggregated, DateTime now)
+    {
+        var earliest = (now - MaxFullHistoryFill).Date;
+        if (aggregated.Count == 0)
+            return earliest;
+        var dayAfterLast = aggregated.Max(p => p.Date).Date.AddDays(1);
+        if (dayAfterLast >= now.Date.AddDays(-1))
+            return null;
+        return dayAfterLast < earliest ? earliest : dayAfterLast;
     }
 
     /// <summary>
@@ -191,14 +236,21 @@ public class PricesController : ControllerBase
     [Route("item/price/{itemTag}/history/year")]
     [HttpGet]
     [Authorize]
-    [ResponseCache(Duration = 3600 * 2, Location = ResponseCacheLocation.Any, NoStore = false, VaryByQueryKeys = new string[] { "*" })]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
     public async Task<PricesService.PriceStatistics> GetYearHistory(string itemTag,
         [FromQuery] IDictionary<string, string> filters,
         [FromServices] PremiumTierService premiumService,
-        [FromServices] PlayerNameService playerNameApi)
+        [FromServices] PlayerNameService playerNameApi,
+        [FromServices] IMemoryCache cache = null)
     {
         if (!await premiumService.HasPremium(this))
             throw new CoflnetException("premium_required", "This endpoint is only available for premium users");
+        var key = SharedResultCache.Key("price-year", filters, itemTag);
+        return await cache.GetOrCreateShared(key, TimeSpan.FromHours(2), () => LoadYearHistory(itemTag, filters, playerNameApi));
+    }
+
+    private async Task<PricesService.PriceStatistics> LoadYearHistory(string itemTag, IDictionary<string, string> filters, PlayerNameService playerNameApi)
+    {
     var result = await priceService.GetDetailedHistory(itemTag, DateTime.UtcNow - TimeSpan.FromDays(360), DateTime.UtcNow, itemTag == "ENCHANTED_BOOK" ? null : (filters as Dictionary<string, string> ?? new Dictionary<string, string>(filters ?? new Dictionary<string,string>())));
         var playerNames = await playerNameApi.GetNames(result.RecentSamples.Select(a => a.Seller).ToList());
         result.RecentSamples = result.RecentSamples.Select(a =>
@@ -219,10 +271,13 @@ public class PricesController : ControllerBase
     public async Task<PricesService.AdvancedAnalysisResult> GetAnalysis(string itemTag,
         [FromQuery] int days = 7,
         [FromQuery] IDictionary<string, string> filters = null,
-        [FromServices] PremiumTierService premiumService = null)
+        [FromServices] PremiumTierService premiumService = null,
+        [FromServices] IMemoryCache cache = null)
     {
         if (days < 1) days = 1;
         if (days > 365) days = 365;
+        if (days > 7)
+            this.DisableResponseCaching();
 
         if (days > 7 && days <= 30)
         {
@@ -241,7 +296,12 @@ public class PricesController : ControllerBase
         if (dictFilters != null)
             dictFilters.Remove("days");
 
-        return await priceService.GetAdvancedAnalysis(itemTag, DateTime.UtcNow - TimeSpan.FromDays(days), DateTime.UtcNow, dictFilters);
+        Task<PricesService.AdvancedAnalysisResult> Load() =>
+            priceService.GetAdvancedAnalysis(itemTag, DateTime.UtcNow - TimeSpan.FromDays(days), DateTime.UtcNow, dictFilters);
+        if (days <= 7)
+            return await Load();
+        // premium range, the http cache is off so keep the expensive query on the server
+        return await cache.GetOrCreateShared(SharedResultCache.Key("price-analysis", dictFilters, itemTag, days), TimeSpan.FromSeconds(300), Load);
     }
 
     /// <summary>
@@ -356,12 +416,25 @@ public class PricesController : ControllerBase
             filterList.Add(("Rarity", asAuction.Tier.ToString()));
         }
         var all = filterList.GroupBy(g => g.key).Select(g => g.OrderBy(f => f.value.Length).First()).ToDictionary(f => f.key, f => f.value);
-        all.Remove("UnlockedSlots");
-        all.Remove("PerfectGemsCount");
-        all.Remove("FlawlessGemsCount");
-        all.Remove("HasAttribute");
-        all.Remove("unknown"); // not yet added enchants
-        return all;
+        return RemoveUnsuitableItemFilters(all);
+    }
+
+    /// <summary>
+    /// Filters that never produce a useful exact value filter from a single item.
+    /// The counter filters grow continuously, so an exact value would match nothing.
+    /// </summary>
+    internal static readonly HashSet<string> NonExactItemFilters = new()
+    {
+        "UnlockedSlots", "PerfectGemsCount", "FlawlessGemsCount", "HasAttribute",
+        "unknown", // not yet added enchants
+        "CompactBlocks", "ChampionCombatXp", "HecatombRuns", "ToxophiliteCombatXp", "StatsBook", "SecondsHeld"
+    };
+
+    internal static Dictionary<string, string> RemoveUnsuitableItemFilters(Dictionary<string, string> filters)
+    {
+        foreach (var name in NonExactItemFilters)
+            filters.Remove(name);
+        return filters;
     }
 
     /// <summary>

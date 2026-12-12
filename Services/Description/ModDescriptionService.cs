@@ -4,7 +4,6 @@ using System.Diagnostics;
 using System.Globalization;
 using System.Linq;
 using System.Runtime.CompilerServices;
-using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using System.Threading;
@@ -25,6 +24,7 @@ using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using SkyApi.Services.Description;
 using static Coflnet.Sky.Core.Services.ExoticColorService;
 
@@ -61,7 +61,7 @@ public partial class ModDescriptionService : IDisposable
     /// <summary>
     /// Gets a value indicating whether the service is running in development mode.
     /// </summary>
-    public static bool IsDevMode { get; } = System.Net.Dns.GetHostName().Contains("ekwav");
+    public static bool IsDevMode { get; internal set; } = System.Net.Dns.GetHostName().Contains("ekwav");
     private readonly ICraftsApi craftsApi;
     private readonly ISniperClient sniperClient;
     private readonly AhListChecker ahListChecker;
@@ -88,7 +88,18 @@ public partial class ModDescriptionService : IDisposable
     private readonly FlipTracker.Client.Api.ITrackerApi trackerApi;
     private readonly IItemsApi itemsApi;
     private readonly Core.Services.ExoticColorService exoticColorService;
+    private readonly Mod.GoalService? goalService;
+    private readonly IInstanceSettingsClient? instanceSettings;
+    private static readonly TimeSpan InstanceSettingsTtl = TimeSpan.FromSeconds(20);
+    private static readonly TimeSpan NoSettingsTtl = TimeSpan.FromSeconds(15);
+    // backoff so an outage of the instance settings service doesn't make every request wait for the lookup
+    private static readonly TimeSpan InstanceFailureTtl = TimeSpan.FromSeconds(5);
     private readonly TimeSpan settingsTimeout;
+    private static readonly Prometheus.Counter SettingsLookupFailures = Prometheus.Metrics.CreateCounter(
+        "sky_api_description_settings_lookup_failures_total", "Settings lookups that faulted after a retry or timed out, the update is published without user id",
+        new Prometheus.CounterConfiguration { LabelNames = new[] { "stage" } });
+    private const int SettingsFailureLogInterval = 100;
+    private long settingsFailureLogCounter;
     private readonly TimeSpan accountInfoTimeout;
     private readonly TimeSpan sniperTimeout;
     private static volatile ImmutableHashSet<string> automaticBazaarShardTags = ImmutableHashSet.Create<string>(StringComparer.OrdinalIgnoreCase);
@@ -134,7 +145,9 @@ public partial class ModDescriptionService : IDisposable
                                  Core.Services.HypixelItemService itemService,
                                  FlipTracker.Client.Api.ITrackerApi trackerApi,
                                  IItemsApi itemsApi,
-                                 Core.Services.ExoticColorService exoticColorService)
+                                 Core.Services.ExoticColorService exoticColorService,
+                                 Mod.GoalService? goalService = null,
+                                 IInstanceSettingsClient? instanceSettings = null)
     {
         this.craftsApi = craftsApi;
         this.settingsService = settingsService;
@@ -154,13 +167,25 @@ public partial class ModDescriptionService : IDisposable
         this.trackerApi = trackerApi;
         this.itemsApi = itemsApi;
         this.exoticColorService = exoticColorService;
+        this.goalService = goalService;
+        this.instanceSettings = instanceSettings;
         settingsTimeout = GetTimeout(config, "DESCRIPTION_SETTINGS_TIMEOUT_MS", 750);
         accountInfoTimeout = GetTimeout(config, "DESCRIPTION_ACCOUNT_TIMEOUT_MS", 250);
         sniperTimeout = GetTimeout(config, "DESCRIPTION_SNIPER_TIMEOUT_MS", 1000);
+        PublishUserIdTimeout = GetTimeout(config, "DESCRIPTION_PUBLISH_USER_TIMEOUT_MS", 5000);
+        MaxPendingPublishBytes = long.TryParse(config?["DESCRIPTION_PUBLISH_MAX_PENDING_BYTES"], out var maxBytes) && maxBytes > 0
+            ? maxBytes : DefaultMaxPendingPublishBytes;
     }
 
     private static TimeSpan GetTimeout(IConfiguration config, string key, int defaultMilliseconds) =>
         TimeSpan.FromMilliseconds(int.TryParse(config?[key], out var value) ? Math.Max(1, value) : defaultMilliseconds);
+
+    /// <summary>AI values are requested for the AiEstimate lore field and for modifiers that price with them.</summary>
+    internal static bool NeedsAiValues(DescriptionSetting settings, IEnumerable<ICustomModifier> modifiers)
+    {
+        return settings.Fields.Any(f => f.Contains(DescriptionField.AiEstimate))
+            || modifiers.Any(m => m is ListPriceRecommend);
+    }
 
     private void Register(Regex chestName, ICustomModifier modifier) => customModifiers.Add((chestName, modifier));
 
@@ -192,6 +217,9 @@ public partial class ModDescriptionService : IDisposable
         Register(ChestNamePatterns.PaidChest, new KuudraChestInfo());
         Register(ChestNamePatterns.OrderOptions, new BazaarFlipSuggest());
         Register(ChestNamePatterns.BoosterCookie, new BoosterCookieValueInfo());
+        // all matching modifiers run (GetMatchingModifiers returns every match in registration order),
+        // so the catch-all goal guide sits last and works on top of the screen specific ones.
+        Register(ChestNamePatterns.AnyChest, new GoalGuideModifier());
     }
 
     /// <summary>
@@ -205,20 +233,35 @@ public partial class ModDescriptionService : IDisposable
         customModifiers.Where(m => m.ChestName.IsMatch(chestName ?? "Crafting")).ToArray();
 
     private readonly MemoryCache settingsCache = new(new MemoryCacheOptions { SizeLimit = 1000 });
+    // signed-out entries live apart so they can't evict signed-in entries (which hold subscriptions)
+    private readonly MemoryCache instanceCache = new(new MemoryCacheOptions { SizeLimit = 5000 });
     private readonly ConcurrentDictionary<string, Lazy<Task<SettingsCacheEntry>>> settingsLoads = new();
     private int disposed;
+    internal static TimeSpan NoSettingsTtlForTests => NoSettingsTtl;
+    internal static TimeSpan InstanceSettingsTtlForTests => InstanceSettingsTtl;
+    internal static TimeSpan InstanceFailureTtlForTests => InstanceFailureTtl;
+    internal int SignedInCacheCountForTests => settingsCache.Count;
+    internal int InstanceCacheCountForTests => instanceCache.Count;
 
-    private sealed class SettingsCacheEntry(SelfUpdatingValue<DescriptionSetting> settings, Task<SelfUpdatingValue<AccountInfo>> accountInfo) : IDisposable
+    // the (conId, "userId") binding is what SkyModCommands writes on login/logout
+    internal Func<string, Task<SelfUpdatingValue<string>>> UserBindingFactory { get; set; } =
+        conId => SelfUpdatingValue<string>.Create(conId, "userId", () => null);
+
+    private sealed class SettingsCacheEntry(SelfUpdatingValue<DescriptionSetting> settings, Task<SelfUpdatingValue<AccountInfo>> accountInfo,
+        IDisposable userBinding = null) : IDisposable
     {
         private int disposed;
         public SelfUpdatingValue<DescriptionSetting> Settings { get; } = settings;
         public Task<SelfUpdatingValue<AccountInfo>> AccountInfo { get; } = accountInfo;
+        /// <summary>The user id of the binding the entry was loaded for, null for signed-out entries.</summary>
+        public string? UserId { get; init; }
 
         public void Dispose()
         {
             if (Interlocked.Exchange(ref disposed, 1) != 0)
                 return;
 
+            userBinding?.Dispose();
             Settings.Dispose();
             _ = AccountInfo.ContinueWith(static task => task.Result.Dispose(), CancellationToken.None,
                 TaskContinuationOptions.ExecuteSynchronously | TaskContinuationOptions.OnlyOnRanToCompletion, TaskScheduler.Default);
@@ -283,22 +326,24 @@ public partial class ModDescriptionService : IDisposable
     /// <param name="auctionRepresent">Already parsed descriptions whose canonical item IDs should be forwarded.</param>
     /// <returns>A list of processed <see cref="Item"/> objects with descriptions applied.</returns>
     public List<Item> ProduceInventory(InventoryData inventoryData, string playerId, string userId, List<(SaveAuction auction, string[] desc)> auctionRepresent = null)
+        => PublishInventory(inventoryData, InventoryToItems(inventoryData, auctionRepresent), new PublishTarget(playerId, userId));
+
+    private List<Item> PublishInventory(InventoryData inventoryData, List<Item> items, PublishTarget target)
     {
+        var playerId = target.PlayerId;
         try
         {
-            var items = InventoryToItems(inventoryData, auctionRepresent);
             ahListChecker.CheckItems(items, playerId);
-            var inventoryhash = SHA256.Create().ComputeHash(Encoding.UTF8.GetBytes(inventoryData.FullInventoryNbt));
             // anonymous player only ineresting if ah contains seller
             if (playerId == null && !items.Any(i => i?.Description?.Contains("Seller") ?? false))
                 return items;
-            ProduceInventory(inventoryData.ChestName, playerId, userId, items, inventoryData.Position);
+            ProduceOrDefer(inventoryData, items, target);
             return items;
         }
-        catch (Exception e)
+        catch (Exception e) when (e is not OutOfMemoryException)
         {
             logger.LogError(e, "failed to parse inventory");
-            foreach (var item in InventoryToItems(inventoryData))
+            foreach (var item in items)
             {
                 try
                 {
@@ -322,71 +367,127 @@ public partial class ModDescriptionService : IDisposable
     /// <param name="userId"></param>
     /// <param name="items"></param>
     /// <param name="position"></param>
-    public void ProduceInventory(string chestName, string playerId, string userId, List<Item> items, BlockPos position = null)
+    /// <param name="heldSlot">index into <paramref name="items"/> of the held item, null when unknown</param>
+    /// <param name="receivedAt">when the upload arrived, keeps updates ordered; defaults to now</param>
+    /// <param name="profileTab">Optional profile line captured with a Bazaar orders or storage view.</param>
+    public void ProduceInventory(string chestName, string playerId, string userId, List<Item> items, BlockPos position = null, int? heldSlot = null, DateTime? receivedAt = null, string? profileTab = null)
     {
-        stateService.Produce(playerId, new()
+        stateService.Produce(playerId, BuildInventoryUpdate(chestName, userId, items, position, heldSlot, receivedAt, profileTab));
+        logger.LogInformation("produced state update " + playerId + " " + chestName);
+    }
+
+    private static bool CarriesProfileTab(string? title)
+        => title is "Your Bazaar Orders" or "Co-op Bazaar Orders" or "Chest" or "Large Chest" or "Chest Storage" or "Medium Shelves"
+            || (title != null && (title.StartsWith("Ender Chest", StringComparison.Ordinal) || title.Contains("Backpack (Slot")
+                || title.Contains("Chest+") || title.Contains("Huntaxe") || title.StartsWith("Hunting Toolkit", StringComparison.Ordinal)));
+
+    private static UpdateMessage BuildInventoryUpdate(string chestName, string? userId, List<Item> items, BlockPos position, int? heldSlot, DateTime? receivedAt, string? profileTab)
+    {
+        var uploadTime = receivedAt ?? DateTime.UtcNow;
+        return new()
         {
             Kind = UpdateMessage.UpdateKind.INVENTORY,
+            Tab = CarriesProfileTab(chestName) && profileTab is { Length: <= 96 }
+                && profileTab.StartsWith("Profile: ", StringComparison.Ordinal) ? [profileTab] : null,
             Chest = new ChestView
             {
                 Name = chestName,
                 Items = items,
                 Position = position,
-                OpenedAt = DateTime.UtcNow
+                OpenedAt = uploadTime,
+                HeldSlot = heldSlot
             },
             UserId = userId,
-            ReceivedAt = DateTime.UtcNow
-        });
-        logger.LogInformation("produced state update " + playerId + " " + chestName);
+            ReceivedAt = uploadTime
+        };
     }
 
     internal List<Item> InventoryToItems(InventoryData modDescription, List<(SaveAuction auction, string[] desc)> auctionRepresent = null)
     {
-        // Reuse the description parser for special shard IDs; preserve other inventory IDs.
-        auctionRepresent ??= ConvertToAuctions(modDescription);
-        return NBT.File(Convert.FromBase64String(modDescription.FullInventoryNbt)).RootTag.Get<NbtList>("i").Select((t, index) =>
+        NbtList items = null;
+        if (auctionRepresent == null)
+            (auctionRepresent, items) = ParseInventory(modDescription, keepItemTags: true);
+        items ??= ReadItemTags(modDescription.FullInventoryNbt, new NbtReadBudget());
+        return InventoryItems(items, auctionRepresent);
+    }
+
+    private List<Item> InventoryItems(NbtList items, List<(SaveAuction auction, string[] desc)> auctionRepresent)
+    {
+        var failures = new NbtItemFailures();
+        var petInfo = new ParsedPetInfoAllowance();
+        var result = new List<Item>(items.Count);
+        for (var index = 0; index < items.Count; index++)
         {
             try
             {
-                var compound = t as NbtCompound;
-                if (compound.Count == 0)
-                    return new Item();
-
-                var parsedTag = auctionRepresent[index].auction?.Tag;
-                var item = new Item()
-                { // order of parsing is important
-                    Enchantments = NBT.GetEnchants(compound),
-                    Tag = parsedTag?.StartsWith("SHARD_") == true ? parsedTag : NBT.ItemID(compound),
-                    ItemName = NBT.GetName(compound),
-                    Description = string.Join('\n', NBT.GetLore(compound)),
-                    Color = NBT.GetColor(compound),
-                    Count = (byte)NBT.Count(compound),
-                    ExtraAttributes = GetRemainingAttributes(compound)
-                };
-                if (!item.ExtraAttributes?.TryGetValue("tier", out _) ?? false)
-                {
-                    foreach (var line in NBT.GetLore(compound).Reverse())
-                    {
-                        if (NBT.TryFindTierInString(line, out Tier tier))
-                            item.ExtraAttributes["tier"] = tier;
-                    }
-                }
-                itemSkinHandler.StoreIfNeeded(item.Tag, compound);
-
-                return item;
+                var compound = (NbtCompound)items[index];
+                result.Add(compound.Count == 0 ? new Item() : InventoryItemFromNbt(compound, auctionRepresent[index].auction?.Tag, petInfo));
             }
-            catch (Exception e)
+            catch (Exception e) when (e is not OutOfMemoryException)
             {
-                logger.LogError(e, "parsing nbt to item");
-                return new Item();
+                failures.Add(e, index, items[index]);
+                result.Add(new Item());
             }
-        }).ToList();
+        }
+        failures.Log(logger, "item", items.Count);
+        return result;
     }
 
-    private static Dictionary<string, object> GetRemainingAttributes(NbtCompound compound)
+    private Item InventoryItemFromNbt(NbtCompound compound, string parsedTag, ParsedPetInfoAllowance petInfo)
+    {
+        List<string> lore = null;
+        var item = new Item()
+        { // order of parsing is important
+            Enchantments = NBT.GetEnchants(compound),
+            Tag = parsedTag?.StartsWith("SHARD_") == true ? parsedTag : NBT.ItemID(compound),
+            ItemName = NBT.GetName(compound),
+            Description = string.Join('\n', lore = NBT.GetLore(compound).ToList()),
+            Color = NBT.GetColor(compound),
+            Count = (byte)NBT.Count(compound),
+            ExtraAttributes = GetRemainingAttributes(compound, petInfo)
+        };
+        if (!item.ExtraAttributes?.TryGetValue("tier", out _) ?? false)
+        {
+            foreach (var line in Enumerable.Reverse(lore))
+            {
+                if (NBT.TryFindTierInString(line, out Tier tier))
+                    item.ExtraAttributes["tier"] = tier;
+            }
+        }
+        itemSkinHandler.StoreIfNeeded(item.Tag, compound);
+
+        return item;
+    }
+
+    /// <summary>
+    /// Total petInfo characters parsed per <see cref="InventoryToItems"/> call. Parsed json stays in the items for the whole
+    /// request (about 60 bytes per value). The largest real petInfo is 352 characters, so a full 90 slot view uses about 32,000.
+    /// </summary>
+    internal const int MaxParsedPetInfoCharsPerCall = 131_072;
+
+    /// <summary>Remaining parsed petInfo characters of one <see cref="InventoryToItems"/> call.</summary>
+    internal sealed class ParsedPetInfoAllowance
+    {
+        private int remaining = MaxParsedPetInfoCharsPerCall;
+
+        /// <summary>True and charges the length if it still fits, false otherwise.</summary>
+        public bool TryCharge(int length)
+        {
+            if (length > remaining)
+                return false;
+            remaining -= length;
+            return true;
+        }
+    }
+
+    private const int MaxChestNameTagLength = 200;
+    private const int MaxLoggedChestNbtLength = 50_000;
+
+    private static Dictionary<string, object> GetRemainingAttributes(NbtCompound compound, ParsedPetInfoAllowance petInfo)
     {
         var extraAttributes = NbtData.AsDictonary(NBT.GetReducedExtra(compound));
-        if (extraAttributes != null && extraAttributes.TryGetValue("petInfo", out var pet) && pet is string petString)
+        // parsed json is kept for the whole request as one token per value, long ones stay raw
+        if (extraAttributes != null && extraAttributes.TryGetValue("petInfo", out var pet) && pet is string { Length: <= NBT.MaxParsedPetInfoLength } petString && petInfo.TryCharge(petString.Length))
         {
             var info = JsonConvert.DeserializeObject<Dictionary<string, object>>(petString);
             if (info.TryGetValue("extraData", out var extra) && extra is Newtonsoft.Json.Linq.JObject jobj)
@@ -409,13 +510,14 @@ public partial class ModDescriptionService : IDisposable
     /// <returns></returns>
     public async Task<IEnumerable<IEnumerable<DescModification>>> GetModifications(InventoryDataWithSettings inventory, string mcName, string sessionId)
     {
+        ValidateLoreLayout(inventory.Settings?.Fields);
         using var activity = ActivitySource.StartActivity("description.modifications", ActivityKind.Internal);
-        activity?.SetTag("description.chest_name", inventory.ChestName);
+        activity?.SetTag("description.chest_name", inventory.ChestName?.Truncate(MaxChestNameTagLength));
         if (mcName == "23jxhnny")
         {
             logger.LogInformation("23jxhnny content: " + JsonConvert.SerializeObject(inventory));
         }
-        var auctionRepresent = ConvertToAuctions(inventory);
+        var (auctionRepresent, itemTags) = ParseInventory(inventory, keepItemTags: inventory.ChestName != "Game Menu");
         activity?.SetTag("description.item_count", auctionRepresent.Count);
         var hasSkyblockMenu = auctionRepresent.Any(a => a.auction?.Tag == "SKYBLOCK_MENU");
         if (inventory.ChestName == "Game Menu" || !hasSkyblockMenu)
@@ -429,29 +531,36 @@ public partial class ModDescriptionService : IDisposable
         try
         {
             // compute descriptions and return everything computed on error
-            await ComputeDescriptions(inventory, mcName, sessionId, auctionRepresent, result);
-            if (inventory.ChestName != null && inventory.Settings?.HighlightInfo?.Chestname == inventory.ChestName &&
-                (inventory.Settings.HighlightInfo.Position == null ||
-                (inventory.Settings.HighlightInfo?.Position?.Equals(inventory.Position) ?? false)))
+            await ComputeDescriptions(inventory, mcName, sessionId, auctionRepresent, itemTags, result);
+            if (inventory.Settings?.HighlightInfo is { SlotId: >= 0 } highlight &&
+                highlight.SlotId < auctionRepresent.Count && highlight.SlotId < result.Count &&
+                inventory.ChestName != null && highlight.Chestname == inventory.ChestName &&
+                (highlight.Position == null || highlight.Position.Equals(inventory.Position)))
             {
-                // add info about the chestname
-                var slotId = inventory.Settings.HighlightInfo.SlotId;
-                // ensure the result list has enough slots
-                while (result.Count <= slotId)
-                {
-                    result.Add(new List<DescModification>());
-                }
-                result[slotId].Add(new(DescModification.ModType.HIGHLIGHT, 0, inventory.Settings.HighlightInfo.HexColor));
-                Console.WriteLine($"Highlighting {inventory.Settings.HighlightInfo.Chestname} at {inventory.Settings.HighlightInfo.Position} with color {inventory.Settings.HighlightInfo.HexColor}");
+                // Empty slots can share a modification list. Only change the selected slot.
+                result[highlight.SlotId] = [.. result[highlight.SlotId], new(DescModification.ModType.HIGHLIGHT, 0, highlight.HexColor)];
             }
         }
-        catch (Exception e)
+        catch (Exception e) when (e is not CoflnetException { Slug: "invalid_lore_layout" })
         {
             activity?.SetStatus(ActivityStatusCode.Error, e.Message);
             logger.LogError(e, "failed to compute descriptions");
         }
         ApplyCustomSettings(inventory, result);
         return result;
+    }
+
+    private const int MaxLoreFields = 64;
+
+    private static void ValidateLoreLayout(List<List<DescriptionField>>? fields)
+    {
+        if (fields == null)
+            return;
+
+        // Bound both the outer loop and the total number of fields rendered per item.
+        if (fields.Count > MaxLoreFields ||
+            fields.Sum(line => line == null ? MaxLoreFields + 1L : line.Count) > MaxLoreFields)
+            throw new CoflnetException("invalid_lore_layout", $"Lore layouts support up to {MaxLoreFields} lines and {MaxLoreFields} fields in total, with an array of fields for each line");
     }
 
     private static void ApplyCustomSettings(InventoryDataWithSettings inventory, List<List<DescModification>> result)
@@ -463,26 +572,27 @@ public partial class ModDescriptionService : IDisposable
                 item.RemoveAll(m => m.Type == DescModification.ModType.HIGHLIGHT);
             }
         }
-        if (inventory.Settings?.ReplaceAquaWith != null
-        || inventory.Settings?.ReplaceGoldWith != null
-        || inventory.Settings?.ReplaceWhiteWith != null
-        || inventory.Settings?.ReplaceYellowWith != null
-        || inventory.Settings?.ReplaceGrayWith != null)
+        // A replacement is one Minecraft formatting character, so the generated text cannot grow.
+        if (inventory.Settings?.ReplaceAquaWith is { Length: 1 }
+        || inventory.Settings?.ReplaceGoldWith is { Length: 1 }
+        || inventory.Settings?.ReplaceWhiteWith is { Length: 1 }
+        || inventory.Settings?.ReplaceYellowWith is { Length: 1 }
+        || inventory.Settings?.ReplaceGrayWith is { Length: 1 })
         {
             var startTime = DateTime.Now;
             foreach (var item in result)
             {
                 foreach (var mod in item)
                 {
-                    if (!string.IsNullOrEmpty(inventory.Settings?.ReplaceAquaWith))
+                    if (inventory.Settings?.ReplaceAquaWith is { Length: 1 })
                         mod.Value = mod.Value.Replace(McColorCodes.AQUA, "§" + inventory.Settings.ReplaceAquaWith);
-                    if (!string.IsNullOrEmpty(inventory.Settings?.ReplaceGoldWith))
+                    if (inventory.Settings?.ReplaceGoldWith is { Length: 1 })
                         mod.Value = mod.Value.Replace(McColorCodes.GOLD, "§" + inventory.Settings.ReplaceGoldWith);
-                    if (!string.IsNullOrEmpty(inventory.Settings?.ReplaceWhiteWith))
+                    if (inventory.Settings?.ReplaceWhiteWith is { Length: 1 })
                         mod.Value = mod.Value.Replace(McColorCodes.WHITE, "§" + inventory.Settings.ReplaceWhiteWith);
-                    if (!string.IsNullOrEmpty(inventory.Settings?.ReplaceYellowWith))
+                    if (inventory.Settings?.ReplaceYellowWith is { Length: 1 })
                         mod.Value = mod.Value.Replace(McColorCodes.YELLOW, "§" + inventory.Settings.ReplaceYellowWith);
-                    if (!string.IsNullOrEmpty(inventory.Settings?.ReplaceGrayWith))
+                    if (inventory.Settings?.ReplaceGrayWith is { Length: 1 })
                         mod.Value = mod.Value.Replace(McColorCodes.GRAY, "§" + inventory.Settings.ReplaceGrayWith);
                 }
             }
@@ -500,6 +610,7 @@ public partial class ModDescriptionService : IDisposable
         /// The auction representations derived from the inventory NBT.
         /// </summary>
         public List<(SaveAuction auction, string[] desc)>? auctionRepresent;
+        internal NbtList? ItemTags;
         /// <summary>
         /// The resulting description modifications per auction.
         /// </summary>
@@ -516,14 +627,25 @@ public partial class ModDescriptionService : IDisposable
         /// The Minecraft username of the player.
         /// </summary>
         public string? mcName;
+        /// <summary>
+        /// Task resolving the Coflnet user id of the requesting player (null if unknown). Set once the settings lookup started.
+        /// </summary>
+        public Task<string?>? userId => userIdSource.Task;
+        /// <summary>Task resolving the subscription of the requesting user (empty info if unknown), set together with <see cref="userId"/>.</summary>
+        public Task<AccountInfo?>? accountInfo => accountInfoSource.Task;
+        /// <summary>When the request arrived, used for the published update so it can't be reordered by lookup latency.</summary>
+        internal readonly DateTime ReceivedAt = DateTime.UtcNow;
+        internal readonly TaskCompletionSource<string?> userIdSource = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        internal readonly TaskCompletionSource<AccountInfo?> accountInfoSource = new(TaskCreationOptions.RunContinuationsAsynchronously);
     }
 
-    private async Task ComputeDescriptions(InventoryDataWithSettings inventory, string mcName, string sessionId, List<(SaveAuction auction, string[] desc)> auctionRepresent, List<List<DescModification>> result)
+    private async Task ComputeDescriptions(InventoryDataWithSettings inventory, string mcName, string sessionId, List<(SaveAuction auction, string[] desc)> auctionRepresent, NbtList? itemTags, List<List<DescModification>> result)
     {
         var matchingModifiers = GetMatchingModifiers(inventory.ChestName);
         var preRequest = new PreRequestContainer()
         {
             auctionRepresent = auctionRepresent,
+            ItemTags = itemTags,
             result = result,
             inventory = inventory,
             mcName = mcName,
@@ -539,29 +661,45 @@ public partial class ModDescriptionService : IDisposable
                 logger.LogError(e, "failed to use custom pre modifier " + item.ChestName);
             }
         }
+        preRequest.ItemTags = null;
         CheckUpToDateCache();
 
-        var (userSettings, userInfoTask) = await GetSettingForConid(mcName, sessionId, inventory.Settings);
-        inventory.Settings = inventory.Settings?.Fields != null ? inventory.Settings : userSettings;
-        inventory.Settings ??= DescriptionSetting.Default;
-        var pricesTask = GetPrices(auctionRepresent.Select(a => a.auction),
-            inventory.Settings.Fields.Any(f => f.Contains(DescriptionField.AiEstimate)));
+        var (userSettings, userInfoTask, boundUserId, lateUserId) = await GetSettingForConid(mcName, sessionId, inventory.Settings);
+        if (inventory.Settings?.Fields == null)
+        {
+            inventory.Settings = userSettings ?? DescriptionSetting.Default;
+            ValidateLoreLayout(inventory.Settings.Fields);
+        }
+        var pricesTask = inventory.Settings.Disabled ? null
+            : GetPrices(auctionRepresent.Select(a => a.auction), NeedsAiValues(inventory.Settings, matchingModifiers.Select(m => m.Modifier)));
         var userInfo = await userInfoTask;
+        // the response content (userIdSource, DataContainer.userId) intentionally keeps userInfo.UserId, only the publish uses the bound user
+        preRequest.userIdSource.TrySetResult(userInfo.UserId);
+        preRequest.accountInfoSource.TrySetResult(userInfo);
 
         List<Item> items = new();
-        using (ActivitySource.StartActivity("inventory.publish", ActivityKind.Internal))
+        if (itemTags != null)
         {
+            using var publishActivity = ActivitySource.StartActivity("inventory.publish", ActivityKind.Internal);
             try
             {
-                items = ProduceInventory(inventory, mcName, userInfo.UserId, auctionRepresent);
+                // the binding knows the user even when the (slow, optional) account info lookup timed out
+                var publishUserId = boundUserId ?? userInfo.UserId;
+                var target = new PublishTarget(mcName, publishUserId, preRequest.ReceivedAt, UserIdResolution.For(publishUserId, lateUserId));
+                items = PublishInventory(inventory, InventoryItems(itemTags, auctionRepresent), target);
+                itemTags = null;
+                // goals keep the HEAD gate, they must not start running for requests whose account info lookup timed out
+                if (!string.IsNullOrEmpty(userInfo.UserId) && goalService != null)
+                    await goalService.OnInventory(userInfo.UserId, mcName, items, inventory.ForceGoalRefresh, inventory.Settings,
+                        auctionRepresent.Select(a => a.auction?.Tag).ToList());
             }
-            catch (Exception e)
+            catch (Exception e) when (e is not OutOfMemoryException)
             {
                 logger.LogError(e, "failed to publish inventory");
             }
         }
 
-        if (inventory.Settings.Disabled)
+        if (pricesTask == null)
         {
             result.AddRange(Enumerable.Repeat(new List<DescModification>(), auctionRepresent.Count));
             if (inventory.Version >= 2 && (inventory.ChestName?.EndsWith("Menu") ?? false))
@@ -618,7 +756,8 @@ public partial class ModDescriptionService : IDisposable
             accountInfo = userInfo,
             flips = flips?.ToLookup(f => f.AuctionId),
             Loaded = preRequest.ToLoad,
-            mcName = mcName
+            mcName = mcName,
+            userId = userInfo.UserId
         };
 
         using var renderActivity = ActivitySource.StartActivity("description.render", ActivityKind.Internal);
@@ -659,29 +798,50 @@ public partial class ModDescriptionService : IDisposable
         {
             await task;
         }
+        // one list per item slot, everything after is added by the modifiers below
+        var slotListCount = container.mods.Count;
         foreach (var item in matchingModifiers)
         {
             try
             {
-                var modifier = item.Modifier;
-                var disableName = modifier.DisableInfoName;
-                if (disableName != null && modifier.IsInfoDisabled(container))
-                {
-                    // player turned this info display off: skip it and leave only an invisible
-                    // empty-space handle so it can be re-enabled without cluttering the tooltip.
-                    InfoDisplayDisable.AddReenablePlaceholder(container, disableName);
-                    continue;
-                }
-                var addedFromIndex = container.mods.Count;
-                modifier.Apply(container);
-                // one place stamps the standardized disable button onto the display it just added.
-                InfoDisplayDisable.StampDisableButton(container, addedFromIndex, disableName);
+                ApplyModifier(container, item.Modifier, slotListCount);
             }
             catch (Exception e)
             {
                 logger.LogError(e, "failed to apply custom modifier " + item.ChestName);
             }
         }
+    }
+
+    /// <summary>
+    /// Runs one custom modifier: skips it when the player disabled it (leaving only the re-enable
+    /// placeholder), wraps and stamps what it added and lets modifiers that must not hide the panel of
+    /// the screen join their list with it.
+    /// </summary>
+    /// <param name="container">The data of the open screen, its mods hold one list per item slot first</param>
+    /// <param name="modifier">The modifier to run</param>
+    /// <param name="slotListCount">Number of item slot lists at the start of mods</param>
+    internal static void ApplyModifier(DataContainer container, ICustomModifier modifier, int slotListCount)
+    {
+        var disableName = modifier.DisableInfoName;
+        if (disableName != null && modifier.IsInfoDisabled(container))
+        {
+            // player turned this info display off: skip it and leave only an invisible
+            // empty-space handle so it can be re-enabled without cluttering the tooltip.
+            var placeholderFrom = container.mods.Count;
+            InfoDisplayDisable.AddReenablePlaceholder(container, disableName);
+            if (modifier.AbsorbsPreviousPanel)
+                InfoDisplayJoin.Apply(container.mods, slotListCount, placeholderFrom, appendAfterPanel: true);
+            return;
+        }
+        var addedFromIndex = container.mods.Count;
+        modifier.Apply(container);
+        // one place keeps every panel line short enough for the screen, before the disable handle is added
+        InfoDisplayWrap.Apply(container.mods, addedFromIndex);
+        // one place stamps the standardized disable button onto the display it just added.
+        InfoDisplayDisable.StampDisableButton(container, addedFromIndex, disableName);
+        if (modifier.AbsorbsPreviousPanel)
+            InfoDisplayJoin.Apply(container.mods, slotListCount, addedFromIndex);
     }
 
     private void CheckUpToDateCache()
@@ -814,6 +974,8 @@ public partial class ModDescriptionService : IDisposable
                 .Select(a => a.auction.FlatenedNBT?.GetValueOrDefault("uid")).Where(v => v != null)
                 .Distinct()
                 .ToDictionary(uid => GetUidFromString(uid));
+        if (numericIds.Count == 0)
+            return Array.Empty<ListingSum>().ToLookup(a => "");
         var key = DiHandler.GetService<NBT>().GetKeyId("uid");
         using var scope = scopeFactory.CreateScope();
         using var context = scope.ServiceProvider.GetRequiredService<HypixelContext>();
@@ -873,54 +1035,109 @@ public partial class ModDescriptionService : IDisposable
         return NBT.UidToLong(u.Substring(u.Length - 12));
     }
 
-    private async Task<(DescriptionSetting Settings, Task<AccountInfo> AccountInfo)> GetSettingForConid(string playeruuid, string sessionId, DescriptionSetting requestSettings)
+    private async Task<SettingsResolution> GetSettingForConid(string playeruuid, string sessionId, DescriptionSetting requestSettings)
     {
         var fallback = requestSettings ?? DescriptionSetting.Default;
         if (string.IsNullOrEmpty(sessionId) && !IsDevMode)
-            return (fallback, Task.FromResult(new AccountInfo()));
+            return new(fallback, Task.FromResult(new AccountInfo()), null, null);
         if (IsDevMode)
-            return (DescriptionSetting.Default, Task.FromResult(new AccountInfo { UserId = "1" }));
+            return new(DescriptionSetting.Default, Task.FromResult(new AccountInfo { UserId = "1" }), null, null);
 
         using var activity = ActivitySource.StartActivity("settings.resolve", ActivityKind.Internal);
-        if (settingsCache.TryGetValue<SettingsCacheEntry>(sessionId, out var cached))
+        if (playeruuid == null)
+            return new(fallback, Task.FromResult(new AccountInfo()), null, null);
+        // keyed by the hashed id (name + session) so equal session ids of different players can't collide
+        var cacheKey = idConverter.ComputeConnectionId(playeruuid, sessionId).Item2;
+        if (settingsCache.TryGetValue<SettingsCacheEntry>(cacheKey, out var cached)
+            || instanceCache.TryGetValue(cacheKey, out cached))
         {
             activity?.SetTag("cache.hit", true);
-            return (cached.Settings.Value ?? fallback, GetAccountInfo(cached));
+            return new(cached.Settings.Value ?? fallback, GetAccountInfo(cached), cached.UserId, null);
         }
 
         activity?.SetTag("cache.hit", false);
-        var lazy = settingsLoads.GetOrAdd(sessionId, _ => new Lazy<Task<SettingsCacheEntry>>(
-            () => LoadSettings(playeruuid, sessionId), LazyThreadSafetyMode.ExecutionAndPublication));
+        var entry = await LoadSettingsOnce(cacheKey, activity);
+        if (entry == null)
+            return new(fallback, Task.FromResult(new AccountInfo()), null, () => ResolveUserIdLater(cacheKey));
+        return new(entry.Settings.Value ?? fallback, GetAccountInfo(entry), entry.UserId, null);
+    }
+
+    /// <summary>
+    /// One attempt within the response budget, no retry on the response path (it would add latency and amplify an outage).
+    /// A null result means no entry (failed, timed out, or the load produced none); the publish then resolves the user later.
+    /// </summary>
+    private async Task<SettingsCacheEntry?> LoadSettingsOnce(string cacheKey, Activity? activity)
+    {
+        var result = await TryLoadSettings(cacheKey, activity);
+        if (result.Outcome != SettingsLoadOutcome.Loaded)
+            OnSettingsLookupFailed(result.Outcome);
+        return result.Entry;
+    }
+
+    private enum SettingsLoadOutcome { Loaded, TimedOut, Faulted }
+
+    private async Task<(SettingsCacheEntry? Entry, SettingsLoadOutcome Outcome)> TryLoadSettings(string cacheKey, Activity? activity, TimeSpan? timeout = null)
+    {
+        var lazy = settingsLoads.GetOrAdd(cacheKey, _ => new Lazy<Task<SettingsCacheEntry>>(
+            () => LoadSettings(cacheKey), LazyThreadSafetyMode.ExecutionAndPublication));
         var load = lazy.Value;
-        _ = RemoveSettingsLoadWhenComplete(sessionId, lazy, load);
+        _ = RemoveSettingsLoadWhenComplete(cacheKey, lazy, load);
         try
         {
-            var entry = await load.WaitAsync(settingsTimeout);
-            if (entry == null)
-                return (fallback, Task.FromResult(new AccountInfo()));
-            return (entry.Settings.Value ?? fallback, GetAccountInfo(entry));
+            return (await load.WaitAsync(timeout ?? settingsTimeout), SettingsLoadOutcome.Loaded);
         }
         catch (TimeoutException)
         {
             activity?.SetTag("settings.fallback", "timeout");
-            logger.LogWarning("Settings lookup timed out after {TimeoutMs}ms", settingsTimeout.TotalMilliseconds);
+            return (null, SettingsLoadOutcome.TimedOut);
         }
         catch (Exception e)
         {
             activity?.SetStatus(ActivityStatusCode.Error, e.Message);
             activity?.SetTag("settings.fallback", "error");
-            logger.LogWarning(e, "Settings lookup failed; using request defaults");
+            logger.LogDebug(e, "Settings lookup failed");
+            // a faulted load must not be joined again by the retry
+            RemoveSettingsLoad(cacheKey, lazy);
+            return (null, SettingsLoadOutcome.Faulted);
         }
-        return (fallback, Task.FromResult(new AccountInfo()));
     }
 
-    private async Task<SettingsCacheEntry> LoadSettings(string playeruuid, string sessionId)
+    private void OnSettingsLookupFailed(SettingsLoadOutcome outcome)
     {
-        var conId = idConverter.ComputeConnectionId(playeruuid, sessionId).Item2;
-        var userId = await settingsService.GetCurrentValue<string>("mod", conId, () => null);
-        if (userId == null)
-            return null;
+        var stage = outcome == SettingsLoadOutcome.TimedOut ? "settings_timeout" : "settings_error";
+        SettingsLookupFailures.WithLabels(stage).Inc();
+        var count = Interlocked.Increment(ref settingsFailureLogCounter);
+        if (count % SettingsFailureLogInterval == 1)
+            logger.LogWarning("Settings lookup failed ({Stage}), publishing without user id ({Count} failures so far)", stage, count);
+    }
 
+    private void RemoveSettingsLoad(string cacheKey, Lazy<Task<SettingsCacheEntry>> lazy) =>
+        ((ICollection<KeyValuePair<string, Lazy<Task<SettingsCacheEntry>>>>)settingsLoads).Remove(new(cacheKey, lazy));
+
+    private async Task<SettingsCacheEntry> LoadSettings(string conId)
+    {
+        // one call for signed-in loads (the common case): the binding fetches and subscribes in parallel
+        var binding = await UserBindingFactory(conId);
+        var userId = binding.Value;
+        if (string.IsNullOrEmpty(userId))
+        {
+            binding.Dispose();
+            return await LoadInstanceOrEmptySettings(conId);
+        }
+
+        try
+        {
+            return await LoadAccountSettings(conId, userId, binding);
+        }
+        catch
+        {
+            binding.Dispose();
+            throw;
+        }
+    }
+
+    private async Task<SettingsCacheEntry> LoadAccountSettings(string conId, string userId, SelfUpdatingValue<string> binding)
+    {
         var accountInfo = SelfUpdatingValue<AccountInfo>.Create(userId, "accountInfo", () => new());
         SelfUpdatingValue<DescriptionSetting> description;
         try
@@ -934,20 +1151,83 @@ public partial class ModDescriptionService : IDisposable
             throw;
         }
 
-        var entry = new SettingsCacheEntry(description, accountInfo);
+        var entry = new SettingsCacheEntry(description, accountInfo, binding) { UserId = userId };
+        // AfterChange runs once Value is set; subscribe before caching so no change is missed
+        binding.AfterChange += newUserId => EvictWhenUserChanged(conId, entry, userId, newUserId);
+        if (!TryCacheEntry(conId, entry, new MemoryCacheEntryOptions { Size = 1, SlidingExpiration = TimeSpan.FromMinutes(30) }))
+            return null;
+        // a change published during the load or before the subscription was attached
+        EvictWhenUserChanged(conId, entry, userId, binding.Value);
+        _ = RemoveSettingsEntryOnAccountFailure(conId, entry);
+        return entry;
+    }
+
+    // a logout or another login must not keep serving the old account's settings
+    private void EvictWhenUserChanged(string conId, SettingsCacheEntry entry, string cachedUserId, string newUserId)
+    {
+        if (Volatile.Read(ref disposed) != 0 || newUserId == cachedUserId)
+            return;
+        if (settingsCache.TryGetValue<SettingsCacheEntry>(conId, out var current) && ReferenceEquals(current, entry))
+            settingsCache.Remove(conId); // eviction callback disposes the entry and its subscriptions
+    }
+
+    /// <summary>
+    /// Signed-out users: use the settings stored per mod instance. Found, not found and failed results
+    /// are cached shortly (no live updates for them, and a login has to replace them quickly).
+    /// </summary>
+    private async Task<SettingsCacheEntry> LoadInstanceOrEmptySettings(string conId)
+    {
+        var result = await GetInstanceDescription(conId);
+        // a null value is the negative entry, the callers fall back to the request/default settings
+        var entry = new SettingsCacheEntry(SelfUpdatingValue<DescriptionSetting>.CreateNoUpdate(result.Setting),
+            Task.FromResult(SelfUpdatingValue<AccountInfo>.CreateNoUpdate(new AccountInfo())));
+        if (Volatile.Read(ref disposed) != 0)
+            return entry;
+        instanceCache.Set(conId, entry, new MemoryCacheEntryOptions { Size = 1, AbsoluteExpirationRelativeToNow = GetInstanceTtl(result.Status) });
+        return entry;
+    }
+
+    // a failure is cached only briefly (defaults meanwhile), the state is unknown so it is asked again soon
+    private static TimeSpan GetInstanceTtl(InstanceSettingsStatus status) => status switch
+    {
+        InstanceSettingsStatus.Found => InstanceSettingsTtl,
+        InstanceSettingsStatus.Failed => InstanceFailureTtl,
+        _ => NoSettingsTtl
+    };
+
+    private async Task<InstanceSettingsResult> GetInstanceDescription(string conId)
+    {
+        if (instanceSettings == null)
+            return InstanceSettingsResult.None;
+        try
+        {
+            return await instanceSettings.GetDescription(conId, CancellationToken.None);
+        }
+        catch (Exception e)
+        {
+            logger.LogWarning(e, "Instance settings lookup failed; using defaults");
+            return InstanceSettingsResult.Failed;
+        }
+    }
+
+    private bool TryCacheEntry(string key, SettingsCacheEntry entry, MemoryCacheEntryOptions options)
+    {
         if (Volatile.Read(ref disposed) != 0)
         {
             entry.Dispose();
-            return null;
+            return false;
         }
 
-        settingsCache.Set(sessionId, entry, new MemoryCacheEntryOptions
+        try
         {
-            Size = 1,
-            SlidingExpiration = TimeSpan.FromMinutes(30)
-        }.RegisterPostEvictionCallback(static (_, value, _, _) => (value as IDisposable)?.Dispose()));
-        _ = RemoveSettingsEntryOnAccountFailure(sessionId, entry);
-        return entry;
+            settingsCache.Set(key, entry, options.RegisterPostEvictionCallback(static (_, value, _, _) => (value as IDisposable)?.Dispose()));
+        }
+        catch (ObjectDisposedException)
+        {
+            entry.Dispose();
+            return false;
+        }
+        return true;
     }
 
     private async Task RemoveSettingsEntryOnAccountFailure(string sessionId, SettingsCacheEntry entry)
@@ -997,8 +1277,7 @@ public partial class ModDescriptionService : IDisposable
         }
         finally
         {
-            if (settingsLoads.TryGetValue(sessionId, out var current) && ReferenceEquals(current, lazy))
-                settingsLoads.TryRemove(sessionId, out _);
+            RemoveSettingsLoad(sessionId, lazy);
         }
     }
 
@@ -1138,6 +1417,8 @@ public partial class ModDescriptionService : IDisposable
                 break;
             case DescriptionField.NONE:
                 break; // ignore
+            case DescriptionField.DefaultLore:
+                break; // handled by the caller, which turns the mods so far into inserts
             default:
                 if (Random.Shared.Next() % 100 == 0)
                     logger.LogError("Invalid description type " + item);
@@ -1921,22 +2202,32 @@ public partial class ModDescriptionService : IDisposable
     /// <param name="inventory"></param>
     /// <returns></returns>
     public List<(SaveAuction auction, string[] desc)> ConvertToAuctions(InventoryData inventory)
+        => ParseInventory(inventory, keepItemTags: false).Auctions;
+
+    private (List<(SaveAuction auction, string[] desc)> Auctions, NbtList ItemTags) ParseInventory(InventoryData inventory, bool keepItemTags)
     {
         if (inventory.JsonNbt != null && inventory.FullInventoryNbt != null)
         {
             throw new CoflnetException("invalid_inventory", "Please only provide `fullInventoryNbt` (hypixel api item bytes format, aka gzipped base64 encoded nbt) or `jsonNbt` (mineflayer or chattriggers json of full inventory)");
         }
-        if (inventory.JsonNbt != null)
+        if (inventory.JsonNbt is object jsonNbt)
         {
-            return (new InventoryParser().Parse(inventory.JsonNbt) as IEnumerable<SaveAuction>)
-                    .Select(a => (a, a?.Context?.GetValueOrDefault("lore")?.Split("\n") ?? new string[0])).ToList();
+            if (jsonNbt is JValue { Value: string jsonValue })
+                jsonNbt = jsonValue;
+            if (jsonNbt is string json)
+                jsonNbt = JsonConvert.DeserializeObject(json);
+            var slots = jsonNbt as JArray ?? (jsonNbt as JObject)?["slots"] as JContainer;
+            if (slots != null)
+                new NbtReadBudget().ChargeItems(slots.Count);
+            return (new InventoryParser().Parse(jsonNbt)
+                    .Select(a => (a, a?.Context?.GetValueOrDefault("lore")?.Split("\n") ?? new string[0])).ToList(), null);
         }
         var nbtString = inventory.FullInventoryNbt;
         if (inventory.ChestName == "Obsidian Chest")
         {
-            Console.WriteLine("Obsidian Chest received: " + nbtString);
+            Console.WriteLine("Obsidian Chest received: " + nbtString.Truncate(MaxLoggedChestNbtLength));
         }
-        return GetAuctionsFromNbt(nbtString);
+        return ParseBinaryInventory(nbtString, new NbtReadBudget(), keepItemTags);
     }
 
     /// <summary>
@@ -1946,99 +2237,144 @@ public partial class ModDescriptionService : IDisposable
     /// <returns>A list of tuples, each containing an auction and its description lines.</returns>
     public List<(SaveAuction auction, string[] desc)> GetAuctionsFromNbt(string nbtString)
     {
-        var nbt = NBT.File(Convert.FromBase64String(nbtString));
-        var auctionRepresent = nbt.RootTag.Get<NbtList>("i").Select(t =>
-        {
-            try
-            {
-                var compound = t as NbtCompound;
-                if (compound.Count == 0)
-                    return (null, new string[0]);
-                string placeAuctionTag = null;
-                if (NBT.ItemID(compound) == null)
-                {
-                    // TODO: maybe parse "§aRabbit Dog§8 - §7[21§7] §aEmployee" and "§9Rabbit Cousin§8 - §7[75§7] §9Assistant"
-                    var name = NBT.GetName(compound);
-                    var typeId = compound?.Get<NbtString>("id").StringValue;
-                    if (typeId == "minecraft:black_stained_glass_pane" || name == null)
-                    {
-                        // empty slot in menu
-                        return (null, []);
-                    }
-                    if (typeId == "minecraft:arrow" && (name == "§aGo Back" || name == "Go Back"))
-                    {
-                        // this is the go back arrow of the menu, use it as marker
-                        return (new SaveAuction() { Tag = "GO_BACK", ItemName = "§aGo Back" }, new string[0]);
-                    }
-                    if (typeId == "minecraft:enchanted_book")
-                    {
-                        // continue for bazaar orders (they don't have an id) we create a virtual one
-                    }
-                    else if (name.EndsWith(" Essence"))
-                    {
-                        placeAuctionTag = name; // bazaar essence
-                    }
-                    else if (name.Contains(" Essence §8x"))
-                    { // dugeons essence (rward chest)
-                        var parts = name.Substring(2).Split(" Essence §8x");
-                        return (new() { Tag = "ESSENCE_" + parts.First().ToUpper(), Count = int.Parse(parts.Last().Replace(",", "")) }, NBT.GetLore(compound).ToArray());
-                    }
-                    else if (name == "§aOpen Reward Chest")
-                    {
-                        return (new() { Tag = "SKYBLOCK_CLAIM_CHEST" }, NBT.GetLore(compound).ToArray());
-                    }
-                    else if (name?.EndsWith("Scaffolding") ?? false)
-                    {
-                        return (new SaveAuction() { Tag = "SKYBLOCK_MENU", ItemName = name }, new string[0]);
-                    }
-                    else if (name == "§aFlip Order")
-                    {
-                        return (null, NBT.GetLore(compound).ToArray());
-                    }
-                    else if (name.EndsWith(" Shard"))
-                    {
-                        if (TryGetShardTagFromName(name, out var tag))
-                            return (new SaveAuction() { Tag = tag, ItemName = name }, NBT.GetLore(compound).ToArray());
-                    }
-                    else if (!name?.StartsWith("§8Quiver ") ?? true) // special variats are §8Quiver Flint Arrow
-                        return (null, string.IsNullOrWhiteSpace(name) ? [] : NBT.GetLore(compound).ToArray()); // skip all items without id
-                    else
-                        // quiver arrow when selected a bow
-                        return (new SaveAuction() { Tag = "SKYBLOCK_MENU", ItemName = "§8Quiver Arrow" }, new string[0]);
-                }
-                var auction = new SaveAuction();
-                auction.Context = new Dictionary<string, string>();
-                NBT.FillFromTag(auction, compound, true);
-                if (auction.ItemName == "§a§lYour Score Summary")
-                {
-                    // dungeon completion menu
-                    return (new SaveAuction() { Tag = "SKYBLOCK_MENU", ItemName = "Dungeons" }, new string[0]);
-                }
-                if (placeAuctionTag != null)
-                    auction.Tag = "ESSENCE_" + EssenceNameCleanup.Replace(placeAuctionTag, "").ToUpper();
+        return GetAuctionsFromNbt(nbtString, new NbtReadBudget());
+    }
 
-                if (auction.Tag == "ATTRIBUTE_SHARD")
-                {
-                    // this is a new attribute shard, we need to set the tag
-                    if (TryGetShardTagFromName(auction.ItemName, out var tag))
-                        auction.Tag = tag;
-                }
-                if (auction.Tier == Tier.UNKNOWN && (auction.Tag?.StartsWith("PET_") ?? false))
-                {
-                    var tier = auction.FlatenedNBT.Where(kv => kv.Key == "tier").Select(kv => kv.Value).FirstOrDefault();
-                    if (tier != default && Enum.TryParse<Tier>(tier, true, out var parsedTier))
-                        auction.Tier = parsedTier;
-                }
-                var desc = NBT.GetLore(compound);
-                return (auction, desc.ToArray());
-            }
-            catch (Exception e)
+    /// <summary>
+    /// Parses a base64-encoded NBT string and charges it to <paramref name="budget"/>, which can be shared by several calls.
+    /// Throws a <see cref="CoflnetException"/> (nbt_too_large, invalid_nbt) when the budget is exceeded or the data is malformed.
+    /// </summary>
+    public List<(SaveAuction auction, string[] desc)> GetAuctionsFromNbt(string nbtString, NbtReadBudget budget)
+        => ParseBinaryInventory(nbtString, budget, keepItemTags: false).Auctions;
+
+    private static NbtList ReadItemTags(string encoded, NbtReadBudget budget)
+    {
+        var nbt = NBT.File(Convert.FromBase64String(encoded), budget);
+        var items = nbt.RootTag.Get<NbtList>("i") ?? throw new CoflnetException("invalid_nbt", "The NBT data is malformed");
+        budget.ChargeItems(items.Count);
+        return items;
+    }
+
+    private (List<(SaveAuction auction, string[] desc)> Auctions, NbtList ItemTags) ParseBinaryInventory(string nbtString, NbtReadBudget budget, bool keepItemTags)
+    {
+        var tagsBefore = budget.RemainingTags;
+        var items = ReadItemTags(nbtString, budget);
+        // Flattened entries share the per-payload limit with the decoded tags.
+        var derivedAllowed = NbtReadBudget.MaxTagsPerPayload - (tagsBefore - budget.RemainingTags);
+        var failures = new NbtItemFailures();
+        var auctionRepresent = new List<(SaveAuction auction, string[] desc)>(items.Count);
+        long derived = 0;
+        for (var index = 0; index < items.Count; index++)
+        {
+            var parsed = ParseNbtItemOrNull(items[index], index, failures, keepItemTags);
+            auctionRepresent.Add(parsed);
+            var entries = parsed.auction?.FlatenedNBT?.Count ?? 0;
+            derived += entries;
+            if (derived > derivedAllowed)
+                throw new CoflnetException("nbt_too_large", "The NBT data exceeds the allowed size, tag count or nesting depth");
+            budget.ChargeDerivedTags(entries);
+        }
+        failures.Log(logger, "auction", items.Count);
+        return (auctionRepresent, keepItemTags ? items : null);
+    }
+
+    private (SaveAuction auction, string[] desc) ParseNbtItemOrNull(NbtTag item, int index, NbtItemFailures failures, bool keepItemTags)
+    {
+        try
+        {
+            return ParseNbtItem((NbtCompound)item, keepItemTags);
+        }
+        catch (Exception e) when (e is not OutOfMemoryException)
+        {
+            failures.Add(e, index, item);
+            return (null, new string[0]);
+        }
+    }
+
+    private (SaveAuction auction, string[] desc) ParseNbtItem(NbtCompound compound, bool keepItemTags)
+    {
+        if (compound.Count == 0)
+            return (null, new string[0]);
+        string placeAuctionTag = null;
+        if (NBT.ItemID(compound) == null)
+        {
+            // TODO: maybe parse "§aRabbit Dog§8 - §7[21§7] §aEmployee" and "§9Rabbit Cousin§8 - §7[75§7] §9Assistant"
+            var name = NBT.GetName(compound);
+            var typeId = compound?.Get<NbtString>("id").StringValue;
+            if (typeId == "minecraft:black_stained_glass_pane" || name == null)
             {
-                logger.LogError(e, "parsing nbt to auction: " + t);
-                return (null, new string[0]);
+                // empty slot in menu
+                return (null, []);
             }
-        }).ToList();
-        return auctionRepresent;
+            if (typeId == "minecraft:arrow" && (name == "§aGo Back" || name == "Go Back"))
+            {
+                // this is the go back arrow of the menu, use it as marker
+                return (new SaveAuction() { Tag = "GO_BACK", ItemName = "§aGo Back" }, new string[0]);
+            }
+            if (typeId == "minecraft:enchanted_book")
+            {
+                // continue for bazaar orders (they don't have an id) we create a virtual one
+            }
+            else if (name.EndsWith(" Essence"))
+            {
+                placeAuctionTag = name; // bazaar essence
+            }
+            else if (name.Contains(" Essence §8x"))
+            { // dugeons essence (rward chest)
+                var parts = name.Substring(2).Split(" Essence §8x");
+                return (new() { Tag = "ESSENCE_" + parts.First().ToUpper(), Count = int.Parse(parts.Last().Replace(",", "")) }, NBT.GetLore(compound).ToArray());
+            }
+            else if (name == "§aOpen Reward Chest")
+            {
+                return (new() { Tag = "SKYBLOCK_CLAIM_CHEST" }, NBT.GetLore(compound).ToArray());
+            }
+            else if (name?.EndsWith("Scaffolding") ?? false)
+            {
+                return (new SaveAuction() { Tag = "SKYBLOCK_MENU", ItemName = name }, new string[0]);
+            }
+            else if (name == "§aFlip Order")
+            {
+                return (null, NBT.GetLore(compound).ToArray());
+            }
+            else if (name.EndsWith(" Shard"))
+            {
+                if (TryGetShardTagFromName(name, out var tag))
+                    return (new SaveAuction() { Tag = tag, ItemName = name }, NBT.GetLore(compound).ToArray());
+            }
+            else if (!name?.StartsWith("§8Quiver ") ?? true) // special variats are §8Quiver Flint Arrow
+                return (null, string.IsNullOrWhiteSpace(name) ? [] : NBT.GetLore(compound).ToArray()); // skip all items without id
+            else
+                // quiver arrow when selected a bow
+                return (new SaveAuction() { Tag = "SKYBLOCK_MENU", ItemName = "§8Quiver Arrow" }, new string[0]);
+        }
+        if (NBT.GetName(compound) == null)
+            return (null, []); // hidden gui decoration with an id but no name (hide_tooltip)
+        var auction = new SaveAuction();
+        auction.Context = new Dictionary<string, string>();
+        // FillFromTag rewrites ExtraAttributes. Keep the decoded slot intact for PlayerState.
+        NBT.FillFromTag(auction, keepItemTags ? (NbtCompound)compound.Clone() : compound, true);
+        if (auction.ItemName == "§a§lYour Score Summary")
+        {
+            // dungeon completion menu
+            return (new SaveAuction() { Tag = "SKYBLOCK_MENU", ItemName = "Dungeons" }, new string[0]);
+        }
+        if (placeAuctionTag != null)
+            auction.Tag = "ESSENCE_" + EssenceNameCleanup.Replace(placeAuctionTag, "").ToUpper();
+
+        if (auction.Tag == "ATTRIBUTE_SHARD")
+        {
+            // this is a new attribute shard, we need to set the tag
+            if (TryGetShardTagFromName(auction.ItemName, out var tag))
+                auction.Tag = tag;
+        }
+        if (auction.Tier == Tier.UNKNOWN && (auction.Tag?.StartsWith("PET_") ?? false))
+        {
+            var tier = auction.FlatenedNBT.Where(kv => kv.Key == "tier").Select(kv => kv.Value).FirstOrDefault();
+            if (tier != default && Enum.TryParse<Tier>(tier, true, out var parsedTier))
+                auction.Tier = parsedTier;
+        }
+        var desc = NBT.GetLore(compound);
+        return (auction, desc.ToArray());
     }
 
     /// <summary>
@@ -2049,6 +2385,43 @@ public partial class ModDescriptionService : IDisposable
     /// <returns>true if a matching shard tag was found; otherwise, false.</returns>
     public static bool TryGetShardTagFromName(string name, out string tag)
     {
+        if (TryGetExactShardTagFromName(name, out tag))
+            return true;
+        var clearedname = ShardNameCleanup.Replace(name, "");
+        ExpectedFailureLog.Shared.Log(ExpectedFailureLog.ShardName, () => $"unknown shard name {name}, {clearedname}");
+        // only a distance below MaxShardNameDistance is accepted, so names that much longer than every key can't match
+        if (clearedname.Length > Constants.ShardNames.Keys.Max(k => k.Length) + MaxShardNameDistance - 1)
+        {
+            ExpectedFailureLog.Shared.Log(ExpectedFailureLog.ShardName, () => $"unknown shard name {name}, not using it");
+            tag = null;
+            return false;
+        }
+        var closestDistance = Constants.ShardNames
+            .Select(s => (s, Distance: Fastenshtein.Levenshtein.Distance(clearedname.Replace(' ', '_'), s.Key)))
+            .OrderBy(x => x.Distance)
+            .FirstOrDefault();
+        if (closestDistance.Distance < MaxShardNameDistance)
+        {
+            var matched = "SHARD_" + closestDistance.s.Value.ToUpper();
+            tag = matched;
+            ExpectedFailureLog.Shared.Log(ExpectedFailureLog.ShardName, () => $"using closest shard name {matched} for {name}");
+            return true;
+        }
+        ExpectedFailureLog.Shared.Log(ExpectedFailureLog.ShardName, () => $"unknown shard name {name}, not using it");
+        tag = null;
+        return false;
+    }
+
+    private const int MaxShardNameDistance = 3;
+
+    /// <summary>
+    /// Resolves a shard tag from its display name only when the name is known exactly (shard name mapping or bazaar product), never by fuzzy matching.
+    /// </summary>
+    /// <param name="name">The display name of the shard.</param>
+    /// <param name="tag">When this method returns, contains the resolved shard tag if found; otherwise, null.</param>
+    /// <returns>true if the name matched exactly; otherwise, false.</returns>
+    public static bool TryGetExactShardTagFromName(string name, out string tag)
+    {
         var clearedname = ShardNameCleanup.Replace(name, "");
         if (Constants.ShardNames.TryGetValue(clearedname, out var shardTag))
             tag = "SHARD_" + shardTag.ToUpper();
@@ -2056,22 +2429,8 @@ public partial class ModDescriptionService : IDisposable
             tag = "SHARD_" + clearedname.Replace(' ', '_').ToUpperInvariant();
         else
         {
-            Console.WriteLine($"unknown shard name {name}, {clearedname}");
-            var closestDistance = Constants.ShardNames
-                .Select(s => (s, Distance: Fastenshtein.Levenshtein.Distance(clearedname.Replace(' ', '_'), s.Key)))
-                .OrderBy(x => x.Distance)
-                .FirstOrDefault();
-            if (closestDistance.Distance < 3)
-            {
-                tag = "SHARD_" + closestDistance.s.Value.ToUpper();
-                Console.WriteLine($"using closest shard name {tag} for {name}");
-            }
-            else
-            {
-                Console.WriteLine($"unknown shard name {name}, not using it");
-                tag = null;
-                return false;
-            }
+            tag = null;
+            return false;
         }
         return true;
     }
@@ -2100,7 +2459,7 @@ public partial class ModDescriptionService : IDisposable
         using var timeout = new CancellationTokenSource(sniperTimeout);
         try
         {
-            return await sniperClient.GetPrices(auctions, includeAi).WaitAsync(timeout.Token);
+            return await sniperClient.GetInventoryPrices(auctions, includeAi).WaitAsync(timeout.Token);
         }
         catch (OperationCanceledException) when (timeout.IsCancellationRequested)
         {
@@ -2174,5 +2533,6 @@ public partial class ModDescriptionService : IDisposable
             return;
         settingsCache.Compact(1);
         settingsCache.Dispose();
+        instanceCache.Dispose();
     }
 }

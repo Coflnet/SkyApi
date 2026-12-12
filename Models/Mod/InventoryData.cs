@@ -32,6 +32,12 @@ public class InventoryData
     /// Optional server context for non-Hypixel integrations.
     /// </summary>
     public string Server;
+    /// <summary>
+    /// Optional index into the slot list of <see cref="FullInventoryNbt"/> of the item the player holds, sent by newer mods
+    /// </summary>
+    public int? HeldSlot;
+    /// <summary>The profile tab line captured with a Bazaar orders or storage view, when available.</summary>
+    public string? ProfileTab { get; set; }
 }
 
 /// <summary>
@@ -47,6 +53,8 @@ public class InventoryDataWithSettings : InventoryData
     /// Incremental version of the client library to know supported features
     /// </summary>
     public int Version { get; set; }
+    /// <summary>Restores goal HUD and command guidance after a backend reconnect.</summary>
+    public bool ForceGoalRefresh { get; set; }
 }
 
 /// <summary>Represents a pricing breakdown.</summary>

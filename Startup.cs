@@ -17,6 +17,8 @@ using Coflnet.Sky.Commands.Shared;
 using Newtonsoft.Json;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Diagnostics;
+using Microsoft.AspNetCore.Mvc;
+using Coflnet.Payments.Client.Api;
 using System.Net;
 using StackExchange.Redis;
 using AspNetCoreRateLimit;
@@ -35,6 +37,7 @@ using Microsoft.AspNetCore.Authentication;
 using Microsoft.IdentityModel.Tokens;
 using OpenTelemetry.Trace;
 using System.Text;
+using System.Threading;
 using System.Threading.Tasks;
 
 namespace Coflnet.Sky.Api
@@ -64,6 +67,7 @@ namespace Coflnet.Sky.Api
         public void ConfigureServices(IServiceCollection services)
         {
             services.AddControllers().AddNewtonsoftJson();
+            services.PostConfigure<MvcOptions>(options => options.InputFormatters.Insert(0, new PlaySubscriptionPurchaseInputFormatter()));
             services.AddSwaggerGenNewtonsoftSupport();
             
             // Add Custom Authentication that integrates with existing Google token system
@@ -74,6 +78,8 @@ namespace Coflnet.Sky.Api
             
             services.AddSwaggerGen(c =>
             {
+                // object values are written as a null-only schema, which the client generator turns into an empty enum
+                c.DocumentFilter<Coflnet.OpenApi.NullOnlySchemaDocumentFilter>();
                 c.SwaggerDoc("v1", new OpenApiInfo
                 {
                     Title = "SkyApi",
@@ -123,6 +129,8 @@ namespace Coflnet.Sky.Api
                     .AllowAnyOrigin());
             });
 
+            // registered before the exporter so the url is redacted before it is exported
+            services.AddOpenTelemetry().WithTracing(builder => builder.AddProcessor(new Services.UrlRedactionProcessor()));
             services.AddJaeger(Configuration, 0.001, 60);
             services.AddOpenTelemetry().WithTracing(builder => builder
                 .AddSource(DeepSeekChatService.ActivitySourceName)
@@ -130,16 +138,21 @@ namespace Coflnet.Sky.Api
                 .AddSource(BazaarTelemetry.SourceName));
             services.AddScoped<PricesService>();
             services.AddSingleton<GoogletokenService>();
+            services.AddSingleton<PlayCheckoutAccountLabel>();
             services.AddSingleton<IAccountDeletionClient, IndexerAccountDeletionClient>();
             services.AddSingleton<AccountDeletionService>();
             services.AddSingleton<ApiKeyService>();
+            services.AddMemoryCache();
+            services.AddSingleton<Services.Mod.IModUserResolver, Services.Mod.ModUserResolver>();
+            services.AddSingleton<Services.Mod.IModUserPublisher, Services.Mod.ModUserPublisher>();
+            services.AddSingleton<Services.Mod.IBoosterCookieService, Services.Mod.BoosterCookieService>();
+            services.AddSingleton<Services.Mod.IPendingBazaarSearchService, Services.Mod.PendingBazaarSearchService>();
+            services.AddSingleton<Coflnet.Sky.Commands.Shared.Goals.GoalPlanner>();
+            services.AddSingleton<Services.Mod.GoalService>();
             services.AddSingleton<AuctionService>();
-            services.AddHttpClient("DonutApi", client =>
-            {
-                client.BaseAddress = new Uri(Configuration["DONUT_API_BASE_URL"] ?? "http://donutapi.donut.svc.cluster.local:8000");
-            });
             services.AddDbContext<HypixelContext>();
             services.AddTransient<KatService>();
+            services.AddSingleton<PetLevelingService>();
             services.AddSingleton<PremiumTierService>();
             services.AddSingleton<Core.Services.HypixelItemService>();
             services.AddSingleton<Core.Services.IHypixelItemStore>(di => di.GetRequiredService<Core.Services.HypixelItemService>());
@@ -159,12 +172,17 @@ namespace Coflnet.Sky.Api
                 client.Timeout = TimeSpan.FromSeconds(3);
             });
             services.AddScoped<BazaarUserOrders>();
+            services.AddScoped<IBazaarUserOrders>(sp => sp.GetRequiredService<BazaarUserOrders>());
+            services.AddScoped<IVerifiedAccountResolver, VerifiedAccountResolver>();
+            services.AddSingleton<IPurseLoader, PurseLoader>();
+            services.AddScoped<BazaarPlanService>();
             services.AddSingleton<LegalManifestService>();
             services.AddHostedService(service =>
                 service.GetRequiredService<LegalManifestService>());
             services.AddSingleton<FilterPobularityService>();
             services.AddSingleton<NetworthService>();
             services.AddSingleton<MinionCompactionService>();
+            services.AddSingleton<MinionMarketService>();
             services.AddSingleton<IScrapingDetectionService, ScrapingDetectionService>();
             services.AddScoped<AiRateLimitFilter>();
             services.AddSingleton<EmbeddingService>();
@@ -174,7 +192,13 @@ namespace Coflnet.Sky.Api
 
             services.AddSingleton<ItemSkinHandler>();
             services.AddHostedService<ItemSkinHandler>(di => di.GetService<ItemSkinHandler>());
-            services.AddSingleton<DonutModDescriptionService>();
+            services.AddHttpClient(ModRatCheckService.HttpClientName, client =>
+            {
+                client.BaseAddress = new Uri(Configuration["RATCHECK_BASE_URL"] ?? "https://isthisarat.com");
+                client.Timeout = TimeSpan.FromSeconds(10);
+                client.DefaultRequestHeaders.UserAgent.ParseAdd("SkyApi/1.0 (+https://sky.coflnet.com; mod rat check proxy)");
+            });
+            services.AddSingleton<ModRatCheckService>();
             services.AddResponseCaching();
             services.AddResponseCompression();
             var redisOptions = ConfigurationOptions.Parse(Configuration["REDIS_HOST"]);
@@ -286,11 +310,15 @@ namespace Coflnet.Sky.Api
                 bypassToken));
             services.AddSingleton<DiscordBot.Client.Api.IMessageApi>(new DiscordBot.Client.Api.MessageApi(Configuration["DISCORD_BOT_BASE_URL"]));
             services.AddCoflService();
+            services.AddPaymentSingleton<IGooglePlaySubscriptionApi>(url => new GooglePlaySubscriptionApi(url));
+            services.AddSingleton<ItemFilterSearchService>();
+            services.AddActiveAuctions();
+            services.AddSingleton<ActiveAuctionHintService>();
             services.AddSingleton<Coflnet.Sky.Indexer.Client.Api.IUserApi>(
                 new Coflnet.Sky.Indexer.Client.Api.UserApi(Configuration["INDEXER_BASE_URL"]));
-            services.AddSingleton<Mayor.Client.Api.IElectionPeriodsApiApi>(a =>
+            services.AddSingleton<Mayor.Client.Api.IElectionPeriodsApi>(a =>
             {
-                return new Mayor.Client.Api.ElectionPeriodsApiApi(Configuration["MAYOR_BASE_URL"]);
+                return new Mayor.Client.Api.ElectionPeriodsApi(Configuration["MAYOR_BASE_URL"]);
             });
             services.AddSingleton<Proxy.Client.Api.IBaseApi>(a =>
             {
@@ -308,6 +336,7 @@ namespace Coflnet.Sky.Api
             {
                 c.BaseAddress = new Uri(Configuration["MOD_BASE_URL"]);
             });
+            services.AddSingleton<Coflnet.Sky.Api.Services.Description.IInstanceSettingsClient, Coflnet.Sky.Api.Services.Description.InstanceSettingsClient>();
 
             services.AddSingleton<Trade.Client.Api.ITradeApi>(p =>
             {
@@ -315,12 +344,32 @@ namespace Coflnet.Sky.Api
             });
             services.AddSingleton<PlayerState.Client.Api.IPlayerStateApi>(p =>
                 new PlayerState.Client.Api.PlayerStateApi(Configuration["PLAYERSTATE_BASE_URL"]));
+            services.AddSingleton<PlayerState.Client.Api.ITaskApi>(p =>
+                new PlayerState.Client.Api.TaskApi(Configuration["PLAYERSTATE_BASE_URL"]));
+            services.AddSingleton<PlayerState.Client.Api.ITaskGearApi>(p =>
+                new PlayerState.Client.Api.TaskGearApi(Configuration["PLAYERSTATE_BASE_URL"]));
+            services.AddSingleton<PlayerState.Client.Api.IRecommendationApi>(p =>
+                new PlayerState.Client.Api.RecommendationApi(Configuration["PLAYERSTATE_BASE_URL"]));
+            services.AddSingleton<Coflnet.Sky.Api.Services.Description.IAdvisorPurchases, Coflnet.Sky.Api.Services.Description.AdvisorPurchases>();
+            services.AddSingleton<Coflnet.Sky.Api.Services.Description.IVerifiedMcNames, Coflnet.Sky.Api.Services.Description.VerifiedMcNames>();
+            services.AddSingleton(TimeProvider.System);
+            services.AddSingleton<Coflnet.Sky.Api.Services.Tasks.IPublicTaskService, Coflnet.Sky.Api.Services.Tasks.PublicTaskService>();
+            services.AddSingleton<Coflnet.Sky.Api.Services.Tasks.Setups.IItemPriceSource, Coflnet.Sky.Api.Services.Tasks.Setups.PricesServiceSource>();
+            services.AddSingleton<Coflnet.Sky.Api.Services.Tasks.Setups.IItemResaleService, Coflnet.Sky.Api.Services.Tasks.Setups.ItemResaleService>();
+            services.AddSingleton<Coflnet.Sky.Api.Services.Tasks.Setups.IGearSetupService, Coflnet.Sky.Api.Services.Tasks.Setups.GearSetupService>();
+            services.AddSingleton<Coflnet.Sky.Api.Services.Tasks.Setups.IGearModelService, Coflnet.Sky.Api.Services.Tasks.Setups.GearModelService>();
+            services.AddSingleton<Coflnet.Sky.Api.Services.Tasks.Setups.Measured.IMeasuredSetupPricer, Coflnet.Sky.Api.Services.Tasks.Setups.Measured.MeasuredSetupPricer>();
+            services.AddSingleton<Coflnet.Sky.Api.Services.Tasks.Setups.ITaskSetupsService, Coflnet.Sky.Api.Services.Tasks.Setups.TaskSetupsService>();
+            services.AddSingleton<Coflnet.Sky.Api.Services.Tasks.Setups.Acquisition.IGearListingSource, Coflnet.Sky.Api.Services.Tasks.Setups.Acquisition.ActiveAuctionGearListingSource>();
+            services.AddSingleton<Coflnet.Sky.Api.Services.Tasks.Setups.Acquisition.IGearPriceBook, Coflnet.Sky.Api.Services.Tasks.Setups.Acquisition.ModDescriptionPriceBook>();
+            services.AddSingleton<Coflnet.Sky.Api.Services.Tasks.Setups.Acquisition.IGearAcquisitionService, Coflnet.Sky.Api.Services.Tasks.Setups.Acquisition.GearAcquisitionService>();
             services.AddSingleton<Coflnet.Sky.Bazaar.Flipper.Client.Api.IFleetApi>(p => new Coflnet.Sky.Bazaar.Flipper.Client.Api.FleetApi(Configuration["BAZAARFLIPPER_BASE_URL"]));
             services.AddSingleton<AhListChecker>();
 
             services.AddSingleton<TfmService>();
             services.AddSingleton<ModDescriptionService>();
             services.AddSingleton<AuctionConverter>();
+            services.AddHttpClient<IArchivedAuctionsReader, HttpArchivedAuctionsReader>(c => c.Timeout = Timeout.InfiniteTimeSpan);
             services.AddSingleton<Auctions.Client.Api.IExportApi>(p => new Auctions.Client.Api.ExportApi(Configuration["AUCTIONS_BASE_URL"]));
             services.AddSingleton<MappingCenter>(di =>
             {
@@ -349,6 +398,9 @@ namespace Coflnet.Sky.Api
             });
         }
 
+        internal static bool ShouldCaptureRequestBody(HttpContext context) =>
+            !Controller.PremiumController.IsPlaySubscriptionCompletion(context.Features.Get<IExceptionHandlerFeature>()?.Endpoint);
+
         /// <summary>
         /// This method gets called by the runtime. Use this method to configure the HTTP request pipeline.
         /// </summary>
@@ -356,7 +408,8 @@ namespace Coflnet.Sky.Api
         {
             app.UseExceptionHandler(errorApp =>
             {
-                ErrorHandler.Add(logger, errorApp, "api");
+                // The shared handler captures short request bodies by default.
+                ErrorHandler.Add(logger, errorApp, "api", ShouldCaptureRequestBody);
             });
             if (env.IsDevelopment())
             {
@@ -440,7 +493,8 @@ namespace Coflnet.Sky.Api
                 }
             });
 
-            app.UseClientRateLimiting();
+            app.UseWhen(context => !Controller.PremiumController.IsPlaySubscriptionCompletion(context.GetEndpoint()),
+                branch => branch.UseClientRateLimiting());
           /*  app.Use(async (context, next) =>
             {
                 if (context.Request.Method == HttpMethods.Post)

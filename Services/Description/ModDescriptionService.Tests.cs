@@ -13,6 +13,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Moq;
 using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
 using NUnit.Framework;
 using System.IO;
 using System.Threading.Tasks;
@@ -30,16 +31,30 @@ namespace SkyApi.Services.Description;
 public class ModDescriptionServiceTests
 {
 
+    [TestCase("{}", false)]
+    [TestCase("{\"forceGoalRefresh\":true}", true)]
+    [TestCase("{\"forceGoalRefresh\":false}", false)]
+    public void InventoryRequest_ForceGoalRefreshIsOptionalAndBindsClientProperty(string json, bool expected)
+    {
+        JsonConvert.DeserializeObject<InventoryDataWithSettings>(json).ForceGoalRefresh.Should().Be(expected);
+    }
+
     Mock<ISynchronousClient> synchronousClient;
     Mock<IAsynchronousClient> asynchronousClient = null!;
     Mock<IReadableConfiguration> readableConfiguration;
     Mock<ISettingsApi> settingsApi;
     Mock<ISniperClient> sniperClient;
     Mock<ICraftsApi> craftsApi;
+    Mock<IInstanceSettingsClient> instanceClient;
+    Mock<IStateUpdateService> stateUpdates;
+    bool originalDevMode;
     ModDescriptionService service;
     [SetUp]
     public void NewMethod()
     {
+        originalDevMode = ModDescriptionService.IsDevMode;
+        instanceClient = new Mock<IInstanceSettingsClient>();
+        stateUpdates = new Mock<IStateUpdateService>();
         synchronousClient = new Mock<ISynchronousClient>();
         asynchronousClient = new Mock<IAsynchronousClient>();
         readableConfiguration = new Mock<IReadableConfiguration>();
@@ -57,8 +72,229 @@ public class ModDescriptionServiceTests
         IItemsApi itemsApi = new Mock<IItemsApi>().Object;
         ItemSkinHandler itemSkinHandler = new ItemSkinHandler(itemsApi);
         service = new(craftsApi.Object, settingsService, Mock.Of<IdConverter>(), Mock.Of<IServiceScopeFactory>(),
-                    Mock.Of<BazaarApi>(), playerNameService, Mock.Of<ILogger<ModDescriptionService>>(), Mock.Of<IConfiguration>(), Mock.Of<IStateUpdateService>(), sniperClient.Object,
-                    itemSkinHandler, new(null, null, null), null, null, null, null, null);
+                    Mock.Of<BazaarApi>(), playerNameService, Mock.Of<ILogger<ModDescriptionService>>(), Mock.Of<IConfiguration>(), stateUpdates.Object, sniperClient.Object,
+                    itemSkinHandler, new(null, null, null), null, null, null, null, null, instanceSettings: instanceClient.Object);
+    }
+
+    [TestCase("{}", null)]
+    [TestCase("{\"heldSlot\":38}", 38)]
+    public void InventoryRequest_HeldSlotIsOptional(string json, int? expected)
+    {
+        JsonConvert.DeserializeObject<InventoryDataWithSettings>(json).HeldSlot.Should().Be(expected);
+    }
+
+    [TestCase(null)]
+    [TestCase(1)]
+    public void ProducedInventoryUpdate_CarriesTheHeldSlot(int? heldSlot)
+    {
+        UpdateMessage produced = null;
+        stateUpdates.Setup(s => s.Produce("player", It.IsAny<UpdateMessage>())).Callback<string, UpdateMessage>((_, m) => produced = m);
+        var inventory = new InventoryData { ChestName = "Inventory", FullInventoryNbt = TwoSlotInventoryNbt(), HeldSlot = heldSlot };
+
+        service.ProduceInventory(inventory, "player", "user");
+
+        produced.Chest.HeldSlot.Should().Be(heldSlot);
+        produced.Chest.Items.Should().HaveCount(2);
+    }
+
+    [TestCase("Your Bazaar Orders", true)]
+    [TestCase("Co-op Bazaar Orders", true)]
+    [TestCase("Ender Chest (2/9)", true)]
+    [TestCase("Large Backpack (Slot #3)", true)]
+    [TestCase("Chest", true)]
+    [TestCase("Hunting Toolkit", true)]
+    [TestCase("Inventory", false)]
+    public void OnlyOrdersAndStorageCarryTheProfileLine(string title, bool expected)
+    {
+        UpdateMessage produced = null;
+        stateUpdates.Setup(s => s.Produce("player", It.IsAny<UpdateMessage>())).Callback<string, UpdateMessage>((_, m) => produced = m);
+        service.ProduceInventory(new InventoryData
+        {
+            ChestName = title, FullInventoryNbt = TwoSlotInventoryNbt(), ProfileTab = "Profile: Kiwi"
+        }, "player", "user");
+        Assert.That(produced.Tab, Is.EqualTo(expected ? new[] { "Profile: Kiwi" } : null));
+    }
+
+    [Test]
+    public void HeldSlot_SurvivesTheStateUpdateSerialization()
+    {
+        var message = new UpdateMessage { Kind = UpdateMessage.UpdateKind.INVENTORY, Chest = new ChestView { Name = "Inventory", HeldSlot = 7 } };
+
+        var copy = MessagePack.MessagePackSerializer.Deserialize<UpdateMessage>(MessagePack.MessagePackSerializer.Serialize(message));
+
+        copy.Chest.HeldSlot.Should().Be(7);
+    }
+
+    [Test]
+    public async Task BinaryDescriptionRequestKeepsPublishedItemAttributesAndPricingAuctionsIndependent()
+    {
+        var boots = new fNbt.Tags.NbtCompound {
+            new fNbt.Tags.NbtString("id", "minecraft:leather_boots"),
+            new fNbt.Tags.NbtByte("Count", 1),
+            new fNbt.Tags.NbtCompound("tag") {
+                new fNbt.Tags.NbtCompound("ExtraAttributes") {
+                    new fNbt.Tags.NbtString("id", "SPEED_WITHER_BOOTS"),
+                    new fNbt.Tags.NbtString("uuid", "00000000-0000-0000-0000-000000000001"),
+                    new fNbt.Tags.NbtString("modifier", "fierce"),
+                    new fNbt.Tags.NbtInt("hot_potato_count", 10),
+                    new fNbt.Tags.NbtCompound("enchantments") { new fNbt.Tags.NbtInt("growth", 5) }
+                },
+                new fNbt.Tags.NbtCompound("display") {
+                    new fNbt.Tags.NbtString("Name", "§6Maxor's Boots"),
+                    new fNbt.Tags.NbtInt("color", 0x123456),
+                    new fNbt.Tags.NbtList("Lore", new[] { new fNbt.Tags.NbtString(null, "§6LEGENDARY BOOTS") })
+                }
+            }
+        };
+        var menu = new fNbt.Tags.NbtCompound {
+            new fNbt.Tags.NbtString("id", "minecraft:nether_star"),
+            new fNbt.Tags.NbtByte("Count", 1),
+            new fNbt.Tags.NbtCompound("tag") {
+                new fNbt.Tags.NbtCompound("ExtraAttributes") { new fNbt.Tags.NbtString("id", "SKYBLOCK_MENU") },
+                new fNbt.Tags.NbtCompound("display") { new fNbt.Tags.NbtString("Name", "§aSkyBlock Menu") }
+            }
+        };
+        var nbt = new fNbt.NbtFile(new fNbt.Tags.NbtCompound("") {
+            new fNbt.Tags.NbtList("i", new[] { new fNbt.Tags.NbtCompound(), boots, menu }) });
+        using var stream = new MemoryStream();
+        nbt.SaveToStream(stream, fNbt.NbtCompression.GZip);
+        var inventory = new InventoryDataWithSettings
+        {
+            ChestName = "Inventory",
+            FullInventoryNbt = Convert.ToBase64String(stream.ToArray()),
+            Settings = new DescriptionSetting { Fields = [[DescriptionField.TAG]] }
+        };
+        service.DeserializedCache.LastUpdate = DateTime.UtcNow;
+        UpdateMessage produced = null;
+        stateUpdates.Setup(s => s.Produce("player", It.IsAny<UpdateMessage>())).Callback<string, UpdateMessage>((_, m) => produced = m);
+        SaveAuction pricedBoots = null;
+        sniperClient.Setup(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), It.IsAny<bool>()))
+            .Returns<IEnumerable<SaveAuction>, bool>((auctions, _) =>
+            {
+                var slots = auctions.ToList();
+                pricedBoots = slots.Single(a => a?.Tag == "SPEED_WITHER_BOOTS");
+                return Task.FromResult(slots.Select(_ => new Coflnet.Sky.Sniper.Client.Model.PriceEstimate()).ToList());
+            });
+
+        var descriptions = (await service.GetModifications(inventory, "player", "")).ToList();
+
+        descriptions.Should().HaveCount(3);
+        descriptions[0].Should().BeEmpty();
+        descriptions[1].Single().Value.Should().Contain("SPEED_WITHER_BOOTS");
+        pricedBoots.Reforge.Should().Be(ItemReferences.Reforge.Fierce);
+        pricedBoots.FlatenedNBT.Should().Contain("hpc", "10").And.Contain("color", "18:52:86");
+        var publishedBoots = produced.Chest.Items[1];
+        publishedBoots.Tag.Should().Be("SPEED_WITHER_BOOTS");
+        publishedBoots.Enchantments.Should().Contain("growth", (byte)5);
+        publishedBoots.ExtraAttributes.Should().Contain("modifier", "fierce").And.Contain("hot_potato_count", 10)
+            .And.Contain("uid", "000000000001").And.NotContainKey("color");
+    }
+
+    [TestCase(null, "§e")]
+    [TestCase("b", "§b")]
+    [TestCase("ab", "§e")]
+    public async Task PricePaidWithoutItemUidsReturnsZeroSummaryWithoutHistoryServices(string colorSetting, string expectedColor)
+    {
+        SetupSignedOutUser();
+        service.DeserializedCache.LastUpdate = DateTime.UtcNow;
+        var inventory = new InventoryDataWithSettings
+        {
+            ChestName = "Inventory",
+            FullInventoryNbt = TwoSlotInventoryNbt("SKYBLOCK_MENU"),
+            Settings = new DescriptionSetting { Fields = [[DescriptionField.PRICE_PAID]], ReplaceYellowWith = colorSetting }
+        };
+
+        var result = (await service.GetModifications(inventory, "player", "")).ToList();
+
+        Assert.That(result[1].Select(mod => mod.Value), Does.Contain($"Price Paid summary: {expectedColor}0"));
+    }
+
+    [TestCase(-1)]
+    [TestCase(0)]
+    [TestCase(1)]
+    [TestCase(2)]
+    [TestCase(3)]
+    public async Task HighlightOnlySelectsExistingInventorySlots(int slot)
+    {
+        SetupSignedOutUser();
+        service.DeserializedCache.LastUpdate = DateTime.UtcNow;
+        var inventory = new InventoryDataWithSettings
+        {
+            ChestName = "Storage Menu", Version = 2,
+            FullInventoryNbt = TwoSlotInventoryNbt("SKYBLOCK_MENU"),
+            Settings = new DescriptionSetting { Fields = [], Disabled = true,
+                HighlightInfo = new() { Chestname = "Storage Menu", SlotId = slot } }
+        };
+
+        var result = (await service.GetModifications(inventory, "player", "")).ToList();
+
+        Assert.That(result, Has.Count.EqualTo(3)); // two inventory slots and the lore settings panel
+        var highlighted = result.Select((mods, i) => (mods, i))
+            .Where(row => row.mods.Any(mod => mod.Type == DescModification.ModType.HIGHLIGHT)).Select(row => row.i);
+        Assert.That(highlighted, Is.EqualTo(slot is 0 or 1 ? new[] { slot } : Array.Empty<int>()));
+    }
+
+    [TestCase(false)]
+    [TestCase(true)]
+    public void JsonInventoryUsesTheBinarySlotLimit(bool serialize)
+    {
+        var slots = new JArray(Enumerable.Repeat(JValue.CreateNull(), NbtReadBudget.MaxItemsPerPayload));
+        var inventory = new InventoryData
+        {
+            JsonNbt = serialize ? new JObject { ["slots"] = slots }.ToString(Formatting.None) : new JObject { ["slots"] = slots }
+        };
+        Assert.That(service.ConvertToAuctions(inventory), Has.Count.EqualTo(NbtReadBudget.MaxItemsPerPayload));
+
+        slots.Add(JValue.CreateNull());
+        inventory.JsonNbt = serialize ? slots.ToString(Formatting.None) : slots;
+        var exception = Assert.Throws<CoflnetException>(() => service.ConvertToAuctions(inventory));
+        Assert.That(exception.Slug, Is.EqualTo("nbt_too_large"));
+    }
+
+    [TestCase(64, 1, true)]
+    [TestCase(65, 0, false)]
+    [TestCase(2, 33, false)]
+    public async Task LoreLayoutBoundsLinesAndTotalFields(int lines, int fieldsPerLine, bool valid)
+    {
+        SetupSignedOutUser();
+        service.DeserializedCache.LastUpdate = DateTime.UtcNow;
+        var inventory = new InventoryDataWithSettings
+        {
+            ChestName = "Inventory", FullInventoryNbt = TwoSlotInventoryNbt("SKYBLOCK_MENU"),
+            Settings = new DescriptionSetting { Fields = Enumerable.Range(0, lines)
+                .Select(_ => Enumerable.Repeat(DescriptionField.TAG, fieldsPerLine).ToList()).ToList() }
+        };
+
+        if (valid)
+        {
+            var result = (await service.GetModifications(inventory, "player", "")).ToList();
+            Assert.That(result[1].Count(mod => mod.Value.Contains("SKYBLOCK_MENU")), Is.EqualTo(lines));
+        }
+        else
+        {
+            var exception = Assert.ThrowsAsync<CoflnetException>(() => service.GetModifications(inventory, "player", ""));
+            Assert.That(exception.Slug, Is.EqualTo("invalid_lore_layout"));
+            sniperClient.Verify(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), It.IsAny<bool>()), Times.Never);
+        }
+    }
+
+    private static string TwoSlotInventoryNbt(string itemId = "THEORETICAL_HOE_WHEAT_3", int bigAttributeLength = 0)
+    {
+        var hoe = new fNbt.Tags.NbtCompound() {
+            new fNbt.Tags.NbtString("id", "minecraft:diamond_hoe"), new fNbt.Tags.NbtByte("Count", 1),
+            new fNbt.Tags.NbtCompound("tag") {
+                new fNbt.Tags.NbtCompound("ExtraAttributes") { new fNbt.Tags.NbtString("id", itemId), new fNbt.Tags.NbtString("big", new string('x', bigAttributeLength)) },
+                new fNbt.Tags.NbtCompound("display") {
+                    new fNbt.Tags.NbtString("Name", "§9Wheat Hoe"),
+                    new fNbt.Tags.NbtList("Lore", new[] { new fNbt.Tags.NbtString(null, "§9RARE") })
+                }
+            }
+        };
+        var nbt = new fNbt.NbtFile(new fNbt.Tags.NbtCompound("") {
+            new fNbt.Tags.NbtList("i", new[] { new fNbt.Tags.NbtCompound(), hoe }) });
+        using var stream = new MemoryStream();
+        nbt.SaveToStream(stream, fNbt.NbtCompression.GZip);
+        return Convert.ToBase64String(stream.ToArray());
     }
 
     [Test]
@@ -192,7 +428,7 @@ public class ModDescriptionServiceTests
 
         var price = new Coflnet.Sky.Sniper.Client.Model.PriceEstimate { Median = 1000000, ItemKey = "item_key", MedianKey = "median_key" };
 
-        sniperClient.Setup(s => s.GetPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
+        sniperClient.Setup(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
             .Returns<IEnumerable<SaveAuction>, bool>((s, ai) => Task.FromResult(Enumerable.Repeat(price, s.Count()).ToList()));
 
         var res = await service.GetModifications(GetMockInventory(), "test", "test");
@@ -212,9 +448,9 @@ public class ModDescriptionServiceTests
         inventory.Settings = draft;
         settingsApi.Setup(api => api.GetSettingWithHttpInfoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(System.Net.HttpStatusCode.NoContent, null));
-        settingsApi.Setup(api => api.GetSettingWithHttpInfoAsync("mod", It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(System.Net.HttpStatusCode.OK, "\"preview-user\""));
-        sniperClient.Setup(s => s.GetPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
+        settingsApi.Setup(api => api.GetSettingWithHttpInfoAsync(It.IsAny<string>(), "userId", It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(System.Net.HttpStatusCode.OK, "\"\\\"preview-user\\\"\""));
+        sniperClient.Setup(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
             .Returns<IEnumerable<SaveAuction>, bool>((s, ai) => Task.FromResult(s.Select(_ => new Coflnet.Sky.Sniper.Client.Model.PriceEstimate()).ToList()));
 
         await service.GetModifications(inventory, "test", "test");
@@ -231,15 +467,294 @@ public class ModDescriptionServiceTests
         inventory.Settings = new DescriptionSetting { Fields = new() { new() { DescriptionField.LBIN } }, Disabled = true };
         settingsApi.Setup(api => api.GetSettingWithHttpInfoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(System.Net.HttpStatusCode.NoContent, null));
-        settingsApi.Setup(api => api.GetSettingWithHttpInfoAsync("mod", It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(System.Net.HttpStatusCode.OK, "\"preview-user\""));
-        sniperClient.Setup(s => s.GetPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
-            .Returns<IEnumerable<SaveAuction>, bool>((s, ai) => Task.FromResult(s.Select(_ => new Coflnet.Sky.Sniper.Client.Model.PriceEstimate { Median = 100 }).ToList()));
-
+        settingsApi.Setup(api => api.GetSettingWithHttpInfoAsync(It.IsAny<string>(), "userId", It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(System.Net.HttpStatusCode.OK, "\"\\\"preview-user\\\"\""));
         var result = (await service.GetModifications(inventory, "test", "test")).ToList();
 
         Assert.That(result, Is.Not.Empty);
         Assert.That(result.All(modifications => !modifications.Any()), Is.True);
+        sniperClient.Verify(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), It.IsAny<bool>()), Times.Never);
+    }
+
+    [TearDown]
+    public void RestoreDevMode() => ModDescriptionService.IsDevMode = originalDevMode;
+
+    private void SetupSignedOutUser()
+    {
+        // dev mode (hostname based) short-circuits the settings lookup
+        ModDescriptionService.IsDevMode = false;
+        settingsApi.Setup(api => api.GetSettingWithHttpInfoAsync(It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(System.Net.HttpStatusCode.NoContent, null));
+        sniperClient.Setup(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
+            .Returns<IEnumerable<SaveAuction>, bool>((s, ai) => Task.FromResult(s.Select(_ => new Coflnet.Sky.Sniper.Client.Model.PriceEstimate()).ToList()));
+    }
+
+    // the failure entry lives only seconds; a slow first request on a loaded host must not expire it
+    private void FreezeInstanceCacheClock()
+    {
+        var field = typeof(ModDescriptionService).GetField("instanceCache", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+        var frozen = new Microsoft.Extensions.Caching.Memory.MemoryCache(new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions
+        {
+            SizeLimit = 5000,
+            Clock = new FrozenClock()
+        });
+        ((IDisposable)field.GetValue(service)).Dispose();
+        field.SetValue(service, frozen);
+    }
+
+    private sealed class FrozenClock : Microsoft.Extensions.Internal.ISystemClock
+    {
+        public DateTimeOffset UtcNow { get; } = DateTimeOffset.UtcNow;
+    }
+
+    private static DescriptionSetting DisabledInstanceSettings() =>
+        new() { Fields = new() { new() { DescriptionField.LBIN } }, Disabled = true };
+
+    private async Task<InventoryDataWithSettings> RequestAsSignedOut()
+    {
+        var inventory = GetMockInventory();
+        inventory.Settings = null;
+        await service.GetModifications(inventory, "test", "test");
+        return inventory;
+    }
+
+    [Test]
+    public async Task SignedOutUserGetsInstanceSettings()
+    {
+        SetupSignedOutUser();
+        var expected = DisabledInstanceSettings();
+        instanceClient.Setup(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(InstanceSettingsResult.Found(expected));
+
+        var inventory = await RequestAsSignedOut();
+
+        Assert.That(inventory.Settings, Is.SameAs(expected));
+    }
+
+    [Test]
+    public async Task InstanceLookupUsesComputedHashedId()
+    {
+        SetupSignedOutUser();
+        instanceClient.Setup(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(InstanceSettingsResult.Found(DisabledInstanceSettings()));
+
+        await RequestAsSignedOut();
+
+        var expectedId = new IdConverter().ComputeConnectionId("test", "test").Item2;
+        instanceClient.Verify(c => c.GetDescription(expectedId, It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Test]
+    public async Task SignedOutUserWithoutInstanceSettingsGetsDefault()
+    {
+        SetupSignedOutUser();
+        instanceClient.Setup(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(InstanceSettingsResult.None);
+
+        var inventory = await RequestAsSignedOut();
+
+        inventory.Settings.Should().BeEquivalentTo(DescriptionSetting.Default);
+    }
+
+    [Test]
+    public async Task InstanceClientFailureFallsBackToDefault()
+    {
+        SetupSignedOutUser();
+        instanceClient.Setup(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>())).ThrowsAsync(new InvalidOperationException("down"));
+
+        var inventory = await RequestAsSignedOut();
+
+        inventory.Settings.Should().BeEquivalentTo(DescriptionSetting.Default);
+    }
+
+    [Test]
+    public async Task SignedOutLookupIsCachedNegatively()
+    {
+        SetupSignedOutUser();
+        instanceClient.Setup(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(InstanceSettingsResult.None);
+
+        await RequestAsSignedOut();
+        await RequestAsSignedOut();
+
+        instanceClient.Verify(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
+        settingsApi.Verify(api => api.GetSettingWithHttpInfoAsync(It.IsAny<string>(), "userId", It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Test]
+    public async Task FailedInstanceLookupIsCachedBrieflyWithDefaults()
+    {
+        SetupSignedOutUser();
+        instanceClient.Setup(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(InstanceSettingsResult.Failed);
+        FreezeInstanceCacheClock();
+
+        var first = await RequestAsSignedOut();
+        await RequestAsSignedOut();
+
+        first.Settings.Should().BeEquivalentTo(DescriptionSetting.Default);
+        instanceClient.Verify(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once,
+            "an outage must not make every request wait for the lookup");
+        ModDescriptionService.InstanceFailureTtlForTests.Should().BeLessThanOrEqualTo(TimeSpan.FromSeconds(5),
+            "the lookup is repeated once the short entry expired");
+    }
+
+    [Test]
+    public async Task ThrowingInstanceClientIsCachedBriefly()
+    {
+        SetupSignedOutUser();
+        instanceClient.Setup(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>())).ThrowsAsync(new InvalidOperationException("down"));
+
+        await RequestAsSignedOut();
+        await RequestAsSignedOut();
+
+        instanceClient.Verify(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Test]
+    public void NegativeAndInstanceTtlsAreShort()
+    {
+        ModDescriptionService.NoSettingsTtlForTests.Should().BeLessThanOrEqualTo(TimeSpan.FromSeconds(15));
+        ModDescriptionService.InstanceSettingsTtlForTests.Should().BeLessThanOrEqualTo(TimeSpan.FromSeconds(20));
+    }
+
+    [Test]
+    public async Task SignedOutEntriesStayOutOfTheSignedInCache()
+    {
+        SetupSignedOutUser();
+        instanceClient.Setup(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(InstanceSettingsResult.None);
+
+        for (int i = 0; i < 1200; i++)
+            await service.GetModifications(GetMockInventory(), "anon" + i, "sid");
+
+        service.SignedInCacheCountForTests.Should().Be(0);
+        service.InstanceCacheCountForTests.Should().Be(1200);
+    }
+
+    [Test]
+    public async Task InstanceSettingsAreCachedBetweenRequests()
+    {
+        SetupSignedOutUser();
+        instanceClient.Setup(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(InstanceSettingsResult.Found(DisabledInstanceSettings()));
+
+        await RequestAsSignedOut();
+        var second = await RequestAsSignedOut();
+
+        Assert.That(second.Settings.Disabled, Is.True);
+        instanceClient.Verify(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    private void SetupBinding(string key, string json) =>
+        settingsApi.Setup(api => api.GetSettingWithHttpInfoAsync(It.IsAny<string>(), key, It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(System.Net.HttpStatusCode.OK, json));
+
+    [Test]
+    public async Task LoggedOutSessionIgnoresStaleModBinding()
+    {
+        SetupSignedOutUser();
+        // login writes it with "mod" as the user, logout never clears it
+        settingsApi.Setup(api => api.GetSettingWithHttpInfoAsync("mod", It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(System.Net.HttpStatusCode.OK, "\"\\\"stale-user\\\"\""));
+        var expected = DisabledInstanceSettings();
+        instanceClient.Setup(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(InstanceSettingsResult.Found(expected));
+
+        var inventory = await RequestAsSignedOut();
+
+        Assert.That(inventory.Settings, Is.SameAs(expected));
+        settingsApi.Verify(api => api.GetSettingWithHttpInfoAsync("stale-user", "description", It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Never);
+    }
+
+    [Test]
+    public async Task EmptyUserIdBindingCountsAsSignedOut()
+    {
+        SetupSignedOutUser();
+        SetupBinding("userId", "\"\"");
+        instanceClient.Setup(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(InstanceSettingsResult.Found(DisabledInstanceSettings()));
+
+        var inventory = await RequestAsSignedOut();
+
+        Assert.That(inventory.Settings.Disabled, Is.True);
+    }
+
+    [Test]
+    public async Task SignedInSessionLoadsAccountDescription()
+    {
+        SetupSignedOutUser();
+        SetupBinding("userId", "\"\\\"user-1\\\"\"");
+
+        await RequestAsSignedOut();
+
+        settingsApi.Verify(api => api.GetSettingWithHttpInfoAsync("user-1", "description", It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
+        instanceClient.Verify(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Never);
+        service.SignedInCacheCountForTests.Should().Be(1);
+    }
+
+    [Test]
+    public async Task LogoutEvictsCachedAccountEntry()
+    {
+        SetupSignedOutUser();
+        SetupBinding("userId", "\"\\\"user-1\\\"\"");
+        var binding = SelfUpdatingValue<string>.CreateNoUpdate("user-1");
+        service.UserBindingFactory = _ => Task.FromResult(binding);
+        var expected = DisabledInstanceSettings();
+        instanceClient.Setup(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(InstanceSettingsResult.Found(expected));
+        await RequestAsSignedOut();
+        service.SignedInCacheCountForTests.Should().Be(1);
+
+        await binding.Update((string)null); // what /cofl logout publishes
+        service.UserBindingFactory = _ => Task.FromResult(SelfUpdatingValue<string>.CreateNoUpdate((string)null));
+        var inventory = await RequestAsSignedOut();
+
+        service.SignedInCacheCountForTests.Should().Be(0);
+        Assert.That(inventory.Settings, Is.SameAs(expected));
+    }
+
+    [Test]
+    public async Task LogoutDuringAccountLoadIsNotLost()
+    {
+        SetupSignedOutUser();
+        SetupBinding("userId", "\"\\\"user-1\\\"\"");
+        var binding = SelfUpdatingValue<string>.CreateNoUpdate("user-1");
+        service.UserBindingFactory = _ => Task.FromResult(binding);
+        // the logout is published while the account description is being loaded
+        settingsApi.Setup(api => api.GetSettingWithHttpInfoAsync("user-1", "description", It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns(async () =>
+            {
+                await binding.Update((string)null);
+                return new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(System.Net.HttpStatusCode.NoContent, null);
+            });
+        var expected = DisabledInstanceSettings();
+        instanceClient.Setup(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(InstanceSettingsResult.Found(expected));
+
+        await RequestAsSignedOut();
+        service.UserBindingFactory = _ => Task.FromResult(SelfUpdatingValue<string>.CreateNoUpdate((string)null));
+        settingsApi.Setup(api => api.GetSettingWithHttpInfoAsync(It.IsAny<string>(), "userId", It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(System.Net.HttpStatusCode.NoContent, null));
+        var inventory = await RequestAsSignedOut();
+
+        service.SignedInCacheCountForTests.Should().Be(0);
+        Assert.That(inventory.Settings, Is.SameAs(expected));
+    }
+
+    [Test]
+    public async Task SignedInColdLoadReadsUserBindingOnce()
+    {
+        SetupSignedOutUser();
+        SetupBinding("userId", "\"\\\"user-1\\\"\"");
+
+        await RequestAsSignedOut();
+
+        // no separate probe before the subscription, signed-in loads must stay fast
+        settingsApi.Verify(api => api.GetSettingWithHttpInfoAsync(It.IsAny<string>(), "userId", It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Test]
+    public async Task RepublishedSameUserKeepsCachedAccountEntry()
+    {
+        SetupSignedOutUser();
+        SetupBinding("userId", "\"\\\"user-1\\\"\"");
+        var binding = SelfUpdatingValue<string>.CreateNoUpdate("user-1");
+        service.UserBindingFactory = _ => Task.FromResult(binding);
+        await RequestAsSignedOut();
+
+        await binding.Update("user-1");
+
+        service.SignedInCacheCountForTests.Should().Be(1);
     }
 
     InventoryDataWithSettings GetMockInventory()
@@ -282,6 +797,31 @@ public class ModDescriptionServiceTests
         Assert.That(forwarded[1].Description, Does.Contain("Expired!"));
         Assert.That(forwarded[0].Tag, Is.Null);
         Assert.That(service.InventoryToItems(inventory)[1].Tag, Is.EqualTo(expected));
+    }
+
+    [Test]
+    public void HiddenTooltipItemWithIdIsTreatedAsEmptySlot()
+    {
+        var boots = new fNbt.Tags.NbtCompound() {
+            new fNbt.Tags.NbtInt("count", 1), new fNbt.Tags.NbtByte("Slot", 8),
+            new fNbt.Tags.NbtString("id", "minecraft:leather_boots"),
+            new fNbt.Tags.NbtCompound("components") {
+                new fNbt.Tags.NbtInt("minecraft:dyed_color", 333089),
+                new fNbt.Tags.NbtCompound("minecraft:tooltip_display") { new fNbt.Tags.NbtByte("hide_tooltip", 1) },
+                new fNbt.Tags.NbtCompound("minecraft:enchantments") { new fNbt.Tags.NbtInt("minecraft:depth_strider", 3) },
+                new fNbt.Tags.NbtCompound("minecraft:custom_data") {
+                    new fNbt.Tags.NbtString("id", "SPEED_WITHER_BOOTS"), new fNbt.Tags.NbtString("dye_item", "DYE_BLACK_ICE") }
+            }
+        };
+        var nbt = new fNbt.NbtFile(new fNbt.Tags.NbtCompound("") { new fNbt.Tags.NbtList("i", new[] { boots }) });
+        using var stream = new MemoryStream();
+        nbt.SaveToStream(stream, fNbt.NbtCompression.GZip);
+
+        var auctions = service.GetAuctionsFromNbt(Convert.ToBase64String(stream.ToArray()));
+
+        auctions.Should().HaveCount(1);
+        auctions[0].auction.Should().BeNull();
+        auctions[0].desc.Should().BeEmpty();
     }
 
     [Test]
@@ -356,7 +896,7 @@ public class ModDescriptionServiceTests
         if (reverseRecipes)
             recipes.Reverse();
         craftsApi.Setup(api => api.GetAllAsync(It.IsAny<int>(), It.IsAny<CancellationToken>())).ReturnsAsync(recipes);
-        sniperClient.Setup(s => s.GetPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
+        sniperClient.Setup(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
             .Returns<IEnumerable<SaveAuction>, bool>((items, _) => Task.FromResult(items.Select(_ => new Coflnet.Sky.Sniper.Client.Model.PriceEstimate()).ToList()));
 
         await service.GetModifications(inventory, "test", "");
@@ -379,7 +919,7 @@ public class ModDescriptionServiceTests
         {
             Fields = [[DescriptionField.TAG, DescriptionField.NONE, DescriptionField.MEDIAN_KEY, DescriptionField.ITEM_KEY]]
         };
-        sniperClient.Setup(s => s.GetPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
+        sniperClient.Setup(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
             .Returns<IEnumerable<SaveAuction>, bool>((items, _) => Task.FromResult(items.Select(_ =>
                 new Coflnet.Sky.Sniper.Client.Model.PriceEstimate { MedianKey = "median_key", ItemKey = "item_key" }).ToList()));
 
@@ -601,19 +1141,20 @@ public class ModDescriptionServiceTests
 
     private static IEnumerable<TestCaseData> MatchingModifierCases()
     {
+        // the catch-all goal guide always matches last
         // "Bazaar Orders" satisfies both "Bazaar Orders$" and "^Bazaar " (which only needs the trailing space)
-        yield return new TestCaseData("Bazaar Orders", new[] { typeof(BazaarOrderAdjust), typeof(BazaarInfo) });
+        yield return new TestCaseData("Bazaar Orders", new[] { typeof(BazaarOrderAdjust), typeof(BazaarInfo), typeof(GoalGuideModifier) });
         // 4 leading spaces also satisfy the 2-space "You  " prefix used for auction house highlighting
-        yield return new TestCaseData("You    Trade", new[] { typeof(TradeInfoDisplay), typeof(AuctionHouseHighlighting) });
-        yield return new TestCaseData("Create BIN Auction", new[] { typeof(ListPriceRecommend) });
-        yield return new TestCaseData("Auctions Browser", new[] { typeof(FlipOnNextPage), typeof(StartedAgoToEndsIn), typeof(AuctionHouseHighlighting) });
-        yield return new TestCaseData("Community Shop", new[] { typeof(BitsCoinValue), typeof(SkyblockGemsValue) });
-        yield return new TestCaseData(null, new[] { typeof(InventoryInfo) }); // null chest name falls back to "Crafting"
-        yield return new TestCaseData("Pet - Round 3", new[] { typeof(DarkAuctionPetAdjust) });
-        yield return new TestCaseData("(1/2) Fish Family", new[] { typeof(FishFamilyCalculator) });
-        yield return new TestCaseData("Obsidian Chest", new[] { typeof(DungeonChestInfo) });
-        yield return new TestCaseData("Paid Chest", new[] { typeof(KuudraChestInfo) });
-        yield return new TestCaseData("Something ➜ Instant Buy", new[] { typeof(BazaarPriceUpdater), typeof(InstantBuyMaxAmount) });
+        yield return new TestCaseData("You    Trade", new[] { typeof(TradeInfoDisplay), typeof(AuctionHouseHighlighting), typeof(GoalGuideModifier) });
+        yield return new TestCaseData("Create BIN Auction", new[] { typeof(ListPriceRecommend), typeof(GoalGuideModifier) });
+        yield return new TestCaseData("Auctions Browser", new[] { typeof(FlipOnNextPage), typeof(StartedAgoToEndsIn), typeof(AuctionHouseHighlighting), typeof(GoalGuideModifier) });
+        yield return new TestCaseData("Community Shop", new[] { typeof(BitsCoinValue), typeof(SkyblockGemsValue), typeof(GoalGuideModifier) });
+        yield return new TestCaseData(null, new[] { typeof(InventoryInfo), typeof(GoalGuideModifier) }); // null chest name falls back to "Crafting"
+        yield return new TestCaseData("Pet - Round 3", new[] { typeof(DarkAuctionPetAdjust), typeof(GoalGuideModifier) });
+        yield return new TestCaseData("(1/2) Fish Family", new[] { typeof(FishFamilyCalculator), typeof(GoalGuideModifier) });
+        yield return new TestCaseData("Obsidian Chest", new[] { typeof(DungeonChestInfo), typeof(GoalGuideModifier) });
+        yield return new TestCaseData("Paid Chest", new[] { typeof(KuudraChestInfo), typeof(GoalGuideModifier) });
+        yield return new TestCaseData("Something ➜ Instant Buy", new[] { typeof(BazaarPriceUpdater), typeof(InstantBuyMaxAmount), typeof(GoalGuideModifier) });
     }
 
     [TestCaseSource(nameof(MatchingModifierCases))]
@@ -688,4 +1229,337 @@ public class ModDescriptionServiceTests
          auction.SetFlattenedNbt(NBT.FlattenNbtData(item.ExtraAttributes));
          Assert.That("1", Is.EqualTo(auction.FlatenedNBT.GetValueOrDefault("veteran")), JsonConvert.SerializeObject(auction.FlatenedNBT, Formatting.Indented));
      }*/
+
+    [Test]
+    public void DefaultLoreFieldIsNotReportedAsInvalidDescriptionType()
+    {
+        var logger = new Mock<ILogger<ModDescriptionService>>();
+        service.logger = logger.Object;
+        var data = new DataContainer { PriceEst = new() { new Coflnet.Sky.Sniper.Client.Model.PriceEstimate() } };
+        var method = typeof(ModDescriptionService).GetMethod("AddFieldToBuilder", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance);
+
+        // the unknown type error is only logged for 1 in 100 calls, repeat until it would have fired
+        for (int i = 0; i < 3000; i++)
+            method.Invoke(service, new object[] { new SaveAuction(), 0, data, new System.Text.StringBuilder(), DescriptionField.DefaultLore });
+
+        logger.Verify(l => l.Log(LogLevel.Error, It.IsAny<EventId>(), It.IsAny<It.IsAnyType>(), It.IsAny<System.Exception>(), It.IsAny<System.Func<It.IsAnyType, System.Exception, string>>()), Times.Never);
+    }
+
+    private async Task<UpdateMessage> PublishInventoryAsSession()
+    {
+        UpdateMessage produced = null;
+        stateUpdates.Setup(s => s.Produce("player", It.IsAny<UpdateMessage>())).Callback<string, UpdateMessage>((_, m) => produced = m);
+        service.DeserializedCache.LastUpdate = DateTime.UtcNow;
+        var inventory = new InventoryDataWithSettings
+        {
+            ChestName = "Inventory", FullInventoryNbt = TwoSlotInventoryNbt("SKYBLOCK_MENU"),
+            Settings = new DescriptionSetting { Fields = [[DescriptionField.TAG]], Disabled = true }
+        };
+        await service.GetModifications(inventory, "player", "sid");
+        return produced;
+    }
+
+    private void SetupBoundUser(string userId = "user-1") =>
+        service.UserBindingFactory = _ => Task.FromResult(SelfUpdatingValue<string>.CreateNoUpdate(userId));
+
+    [Test]
+    public async Task LoggedInUserWithSlowAccountInfoPublishesWithBindingUserIdWithoutWaiting()
+    {
+        SetupSignedOutUser();
+        SetupBoundUser();
+        settingsApi.Setup(api => api.GetSettingWithHttpInfoAsync(It.IsAny<string>(), "accountInfo", It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns(async () =>
+            {
+                await Task.Delay(3000);
+                return new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(System.Net.HttpStatusCode.NoContent, null);
+            });
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+
+        var produced = await PublishInventoryAsSession();
+
+        produced.UserId.Should().Be("user-1");
+        watch.Elapsed.Should().BeLessThan(TimeSpan.FromSeconds(2));
+    }
+
+    [Test]
+    public async Task LoggedInUserWithoutAccountInfoRecordStillGetsUserId()
+    {
+        SetupSignedOutUser();
+        SetupBoundUser();
+
+        var produced = await PublishInventoryAsSession();
+
+        produced.UserId.Should().Be("user-1");
+    }
+
+    [Test]
+    public async Task PublishedUpdateKeepsTheRequestStartTime()
+    {
+        SetupSignedOutUser();
+        SetupBoundUser();
+        var before = DateTime.UtcNow;
+        settingsApi.Setup(api => api.GetSettingWithHttpInfoAsync(It.IsAny<string>(), "accountInfo", It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Returns(async () =>
+            {
+                await Task.Delay(400);
+                return new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(System.Net.HttpStatusCode.NoContent, null);
+            });
+
+        var produced = await PublishInventoryAsSession();
+
+        produced.ReceivedAt.Should().BeBefore(before.AddMilliseconds(300));
+    }
+
+    [Test]
+    public async Task SignedOutUserPublishesWithoutUserIdAndWithoutRetry()
+    {
+        SetupSignedOutUser();
+        var calls = 0;
+        service.UserBindingFactory = _ => { calls++; return Task.FromResult(SelfUpdatingValue<string>.CreateNoUpdate((string)null)); };
+        instanceClient.Setup(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(InstanceSettingsResult.Found(DisabledInstanceSettings()));
+
+        var produced = await PublishInventoryAsSession();
+
+        calls.Should().Be(1);
+        produced.UserId.Should().BeNull();
+    }
+
+    [Test]
+    public async Task FaultedSettingsLoadIsRetriedOnlyOffTheResponsePath()
+    {
+        SetupSignedOutUser();
+        var calls = 0;
+        service.UserBindingFactory = async _ =>
+        {
+            if (++calls == 1)
+            {
+                await Task.Delay(400);
+                throw new InvalidOperationException("settings unavailable");
+            }
+            return SelfUpdatingValue<string>.CreateNoUpdate("user-1");
+        };
+
+        var (produced, responded) = await PublishInventoryAsSessionDelayed();
+
+        responded.Should().BeLessThan(TimeSpan.FromMilliseconds(700), "the response path makes a single attempt");
+        (await produced).UserId.Should().Be("user-1");
+        calls.Should().Be(2);
+    }
+
+    [Test]
+    public async Task TimedOutSettingsLoadIsNotWaitedOnTwice()
+    {
+        SetupSignedOutUser();
+        var calls = 0;
+        service.UserBindingFactory = _ => { calls++; return new TaskCompletionSource<SelfUpdatingValue<string>>().Task; };
+        service.PublishUserIdTimeout = TimeSpan.FromMilliseconds(300);
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+
+        var (produced, responded) = await PublishInventoryAsSessionDelayed();
+
+        responded.Should().BeLessThan(TimeSpan.FromMilliseconds(1300));
+        (await produced).UserId.Should().BeNull();
+        calls.Should().Be(1);
+        watch.Elapsed.Should().BeLessThan(TimeSpan.FromMilliseconds(3000));
+    }
+
+    [Test]
+    public async Task SlowSettingsLookupStillPublishesWithUserId()
+    {
+        SetupSignedOutUser();
+        var calls = 0;
+        service.UserBindingFactory = async _ =>
+        {
+            calls++;
+            await Task.Delay(2000);
+            return SelfUpdatingValue<string>.CreateNoUpdate("user-1");
+        };
+
+        var (produced, _) = await PublishInventoryAsSessionDelayed();
+
+        (await produced).UserId.Should().Be("user-1");
+        calls.Should().Be(1, "the publish joins the in-flight lookup");
+    }
+
+    [Test]
+    public async Task LoreResponseDoesNotWaitForTheDelayedPublish()
+    {
+        SetupSignedOutUser();
+        service.UserBindingFactory = async _ =>
+        {
+            await Task.Delay(2000);
+            return SelfUpdatingValue<string>.CreateNoUpdate("user-1");
+        };
+
+        var (produced, responded) = await PublishInventoryAsSessionDelayed();
+
+        responded.Should().BeLessThan(TimeSpan.FromMilliseconds(1500));
+        produced.IsCompleted.Should().BeFalse();
+        (await produced).UserId.Should().Be("user-1");
+    }
+
+    [Test]
+    public async Task NotLoggedInSessionPublishesWithoutUserIdAndIsCounted()
+    {
+        SetupSignedOutUser();
+        service.UserBindingFactory = _ => Task.FromResult(SelfUpdatingValue<string>.CreateNoUpdate((string)null));
+        instanceClient.Setup(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(InstanceSettingsResult.Found(DisabledInstanceSettings()));
+        var before = PublishWithoutUserCount("not_logged_in");
+
+        var produced = await PublishInventoryAsSession();
+
+        produced.UserId.Should().BeNull();
+        PublishWithoutUserCount("not_logged_in").Should().Be(before + 1);
+    }
+
+    [Test]
+    public async Task ThrowingSettingsLookupStillPublishes()
+    {
+        SetupSignedOutUser();
+        var calls = 0;
+        service.UserBindingFactory = _ => { calls++; throw new InvalidOperationException("settings unavailable"); };
+        var before = PublishWithoutUserCount("error");
+
+        var (produced, _) = await PublishInventoryAsSessionDelayed();
+
+        (await produced).UserId.Should().BeNull();
+        calls.Should().Be(2, "one attempt on the response path and one for the delayed publish");
+        PublishWithoutUserCount("error").Should().Be(before + 1);
+    }
+
+    [Test]
+    public async Task DelayedPublishesPastTheCapArePublishedImmediatelyAndCounted()
+    {
+        SetupSignedOutUser();
+        service.UserBindingFactory = _ => new TaskCompletionSource<SelfUpdatingValue<string>>().Task;
+        service.PublishUserIdTimeout = TimeSpan.FromSeconds(30);
+        service.MaxPendingPublishBytes = 1;
+        var before = PublishWithoutUserCount("over_cap");
+
+        var (produced, _) = await PublishInventoryAsSessionDelayed();
+
+        (await produced).UserId.Should().BeNull();
+        PublishWithoutUserCount("over_cap").Should().Be(before + 1);
+        service.PendingPublishesForTests.Should().Be(0);
+        service.PendingPublishBytesForTests.Should().Be(0);
+    }
+
+    [Test]
+    public async Task LargeAttributeValuesCountTowardsTheBudget()
+    {
+        SetupSignedOutUser();
+        service.UserBindingFactory = _ => new TaskCompletionSource<SelfUpdatingValue<string>>().Task;
+        service.PublishUserIdTimeout = TimeSpan.FromSeconds(30);
+        service.MaxPendingPublishBytes = 50_000;
+        var before = PublishWithoutUserCount("over_cap");
+        var produced = new TaskCompletionSource<UpdateMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        stateUpdates.Setup(s => s.Produce("player", It.IsAny<UpdateMessage>())).Callback<string, UpdateMessage>((_, m) => produced.TrySetResult(m));
+        service.DeserializedCache.LastUpdate = DateTime.UtcNow;
+        var inventory = new InventoryDataWithSettings
+        {
+            ChestName = "Inventory", FullInventoryNbt = TwoSlotInventoryNbt("SKYBLOCK_MENU", 30_000),
+            Settings = new DescriptionSetting { Fields = [[DescriptionField.TAG]], Disabled = true }
+        };
+
+        await service.GetModifications(inventory, "player", "sid");
+
+        (await produced.Task.WaitAsync(TimeSpan.FromSeconds(5))).UserId.Should().BeNull();
+        PublishWithoutUserCount("over_cap").Should().Be(before + 1);
+        service.PendingPublishBytesForTests.Should().Be(0);
+    }
+
+    [Test]
+    public void ValueEstimateCountsStringsArraysAndLists()
+    {
+        ModDescriptionService.EstimateValueBytes(new string('x', 1000), 0).Should().BeGreaterThan(2000);
+        ModDescriptionService.EstimateValueBytes(new int[1000], 0).Should().BeGreaterThan(4000);
+        ModDescriptionService.EstimateValueBytes(new List<object>(Enumerable.Repeat<object>(new string('x', 100), 100)), 0).Should().BeGreaterThan(20_000);
+    }
+
+    [Test]
+    public void PendingPublishBudgetDefaultsTo64Megabytes()
+    {
+        service.MaxPendingPublishBytes.Should().Be(64L * 1024 * 1024);
+    }
+
+    [Test]
+    public async Task SuccessfulDelayedPublishReleasesTheBudget()
+    {
+        SetupSignedOutUser();
+        service.UserBindingFactory = async _ =>
+        {
+            await Task.Delay(1000);
+            return SelfUpdatingValue<string>.CreateNoUpdate("user-1");
+        };
+
+        var (produced, _) = await PublishInventoryAsSessionDelayed();
+        await produced;
+
+        await WaitForBudgetRelease();
+    }
+
+    [Test]
+    public async Task TimedOutDelayedPublishReleasesTheBudget()
+    {
+        SetupSignedOutUser();
+        service.UserBindingFactory = _ => new TaskCompletionSource<SelfUpdatingValue<string>>().Task;
+        service.PublishUserIdTimeout = TimeSpan.FromMilliseconds(200);
+
+        var (produced, _) = await PublishInventoryAsSessionDelayed();
+        await produced;
+
+        await WaitForBudgetRelease();
+    }
+
+    [Test]
+    public async Task DelayedPublishReleasesTheBudgetWhenProduceThrows()
+    {
+        SetupSignedOutUser();
+        var lookupGate = new TaskCompletionSource<SelfUpdatingValue<string>>();
+        service.UserBindingFactory = _ => lookupGate.Task;
+        var called = new TaskCompletionSource();
+        stateUpdates.Setup(s => s.Produce("player", It.IsAny<UpdateMessage>()))
+            .Callback<string, UpdateMessage>((_, _) => called.TrySetResult())
+            .Throws(new InvalidOperationException("kafka down"));
+        service.DeserializedCache.LastUpdate = DateTime.UtcNow;
+        var inventory = new InventoryDataWithSettings
+        {
+            ChestName = "Inventory", FullInventoryNbt = TwoSlotInventoryNbt("SKYBLOCK_MENU"),
+            Settings = new DescriptionSetting { Fields = [[DescriptionField.TAG]], Disabled = true }
+        };
+
+        await service.GetModifications(inventory, "player", "sid");
+        service.PendingPublishesForTests.Should().Be(1);
+        lookupGate.SetResult(SelfUpdatingValue<string>.CreateNoUpdate("user-1"));
+        await called.Task.WaitAsync(TimeSpan.FromSeconds(10));
+
+        await WaitForBudgetRelease();
+    }
+
+    private async Task WaitForBudgetRelease()
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(5);
+        while ((service.PendingPublishesForTests != 0 || service.PendingPublishBytesForTests != 0) && DateTime.UtcNow < deadline)
+            await Task.Delay(20);
+        service.PendingPublishesForTests.Should().Be(0);
+        service.PendingPublishBytesForTests.Should().Be(0);
+    }
+
+    private static double PublishWithoutUserCount(string reason) =>
+        ModDescriptionService.PublishWithoutUserForTests.WithLabels(reason).Value;
+
+    private async Task<(Task<UpdateMessage> Produced, TimeSpan Responded)> PublishInventoryAsSessionDelayed()
+    {
+        var produced = new TaskCompletionSource<UpdateMessage>(TaskCreationOptions.RunContinuationsAsynchronously);
+        stateUpdates.Setup(s => s.Produce("player", It.IsAny<UpdateMessage>())).Callback<string, UpdateMessage>((_, m) => produced.TrySetResult(m));
+        service.DeserializedCache.LastUpdate = DateTime.UtcNow;
+        var inventory = new InventoryDataWithSettings
+        {
+            ChestName = "Inventory", FullInventoryNbt = TwoSlotInventoryNbt("SKYBLOCK_MENU"),
+            Settings = new DescriptionSetting { Fields = [[DescriptionField.TAG]], Disabled = true }
+        };
+        var watch = System.Diagnostics.Stopwatch.StartNew();
+        await service.GetModifications(inventory, "player", "sid");
+        return (produced.Task.WaitAsync(TimeSpan.FromSeconds(10)), watch.Elapsed);
+    }
 }

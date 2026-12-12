@@ -12,7 +12,9 @@ using Coflnet.Sky.Api.Services;
 using System.Threading;
 using System.Net.Http;
 using System.Net.Http.Headers;
+using System.Security.Claims;
 using System.Text;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Configuration;
 using Newtonsoft.Json;
@@ -28,7 +30,7 @@ namespace Coflnet.Sky.Api.Controller
     [ApiController]
     [Route("api")]
     [ResponseCache(Duration = 0, Location = ResponseCacheLocation.None, NoStore = true)]
-    public class PremiumController : ControllerBase
+    public partial class PremiumController : ControllerBase
     {
         private const string LinkvertisePublicKey = """
             -----BEGIN PUBLIC KEY-----
@@ -136,18 +138,27 @@ namespace Coflnet.Sky.Api.Controller
 
         internal static void ForwardPaymentErrors(Exception ex)
         {
-            if (ex is not Coflnet.Payments.Client.Client.ApiException { ErrorContent: string errorContent })
-                return;
+            var message = UpstreamPaymentMessage(ex);
+            if (message != null)
+                throw new CoflnetException("payment_error", message);
+        }
 
+        /// <summary>The user facing message from a Payments error body, falling back to the exception message.</summary>
+        internal static string PaymentErrorMessage(Exception ex) => UpstreamPaymentMessage(ex) ?? ex.Message;
+
+        private static string? UpstreamPaymentMessage(Exception ex)
+        {
+            if (ex is not Coflnet.Payments.Client.Client.ApiException { ErrorContent: string errorContent })
+                return null;
             try
             {
                 var message = JsonConvert.DeserializeObject<ErrorResponse>(errorContent)?.Message;
-                if (!string.IsNullOrWhiteSpace(message))
-                    throw new CoflnetException("payment_error", message);
+                return string.IsNullOrWhiteSpace(message) ? null : message;
             }
-            catch (JsonReaderException)
+            catch (JsonException)
             {
-                // Preserve the original upstream exception when its body is not JSON.
+                // The upstream body is not an error object; keep the original exception message.
+                return null;
             }
         }
 
@@ -278,9 +289,9 @@ namespace Coflnet.Sky.Api.Controller
         /// <summary>Gets discount code details.</summary>
         [Route("discount/{code}")]
         [HttpGet]
-        public async Task<ValidatedDiscount> GetDiscountCodeDetails(string code)
+        public async Task<ValidatedDiscount> GetDiscountCodeDetails(string code, bool? isSubscription = null, string provider = null)
         {
-            return await topUpApi.TopUpDiscountValidateGetAsync(code);
+            return await topUpApi.TopUpDiscountValidateGetAsync(code, isSubscription, provider);
         }
 
         /// <summary>Represents a pricing request.</summary>
@@ -348,6 +359,10 @@ namespace Coflnet.Sky.Api.Controller
         /// <param name="provider">ad provider to use, either "linkvertise" (default) or "lootlabs"</param>
         [Route("linkvertise")]
         [HttpGet]
+        [ProducesResponseType(typeof(string), StatusCodes.Status200OK, "text/plain")]
+        [ProducesResponseType(StatusCodes.Status302Found)]
+        [ProducesResponseType(typeof(string), StatusCodes.Status400BadRequest, "text/plain")]
+        [ProducesResponseType(typeof(string), StatusCodes.Status401Unauthorized, "text/plain")]
         public async Task<IActionResult> Linkvertise(
             string? hash,
             string? state,
@@ -777,15 +792,8 @@ namespace Coflnet.Sky.Api.Controller
                 if (MustRejectDeclaredPurchase(
                         await HasCurrentAgreement(user.Id)))
                     return TermsAcceptanceRequired();
-                var requestedLocale = string.IsNullOrWhiteSpace(
-                    args.legalLocale)
-                        ? GetLocale()
-                        : args.legalLocale;
-                var legalLocale = requestedLocale.StartsWith(
-                    "de",
-                    StringComparison.OrdinalIgnoreCase)
-                        ? "de"
-                        : "en";
+                var legalLocale = SubscriptionDeclarationMapper.ResolveLegalLocale(
+                    args.legalLocale, GetLocale());
                 // One snapshot for every field so a concurrent manifest refresh cannot mix versions.
                 var manifest = legalManifest.Current
                     ?? throw new InvalidOperationException(
@@ -891,7 +899,8 @@ namespace Coflnet.Sky.Api.Controller
         }
 
         /// <summary>
-        /// Get transaction history
+        /// Get transaction history for the signed-in user. Third-party spending apps are intended
+        /// to use this read-only endpoint with a Google ID token issued to their own OAuth client.
         /// </summary>
         /// <returns></returns>
         [Route("premium/transactions")]
@@ -919,12 +928,21 @@ namespace Coflnet.Sky.Api.Controller
         /// <summary>
         /// Purchase a service 
         /// </summary>
+        /// <param name="subscriptionSlug">Slug of the subscription plan</param>
+        /// <param name="creatorCode">Optional creator code</param>
+        /// <param name="discountcode">Optional discount code</param>
+        /// <param name="assignSlots">Return to the slot management page after checkout</param>
+        /// <param name="provider">stripe, paypal or lemonsqueezy; defaults to lemonsqueezy</param>
+        /// <param name="country">Optional ISO country the buyer selected; defaults to the request country</param>
+        /// <param name="declaration">Optional early performance declaration (withdrawal right); required by Payments once its enforcement is on</param>
         /// <returns></returns>
         [Route("premium/subscription/{subscriptionSlug}")]
         [HttpPost]
         [Microsoft.AspNetCore.Authorization.Authorize]
-        public async Task<ActionResult<TopUpIdResponse>> PurchaseServiceSubscription(string subscriptionSlug, string creatorCode = null, string discountcode = null, bool assignSlots = false)
+        public async Task<ActionResult<TopUpIdResponse>> PurchaseServiceSubscription(string subscriptionSlug, string creatorCode = null, string discountcode = null, bool assignSlots = false, string provider = null, string country = null, [FromBody] SubscriptionDeclarationArgs declaration = null)
         {
+            if (!SubscriptionCheckoutRouter.TryNormalize(provider, out var normalizedProvider))
+                return BadRequest("Unknown subscription provider");
             var user = await GetUserOrDefault();
             if (user == default)
                 return Unauthorized("no googletoken header");
@@ -938,14 +956,180 @@ namespace Coflnet.Sky.Api.Controller
                 options.DiscountCode = discountcode;
                 if (assignSlots)
                     options.SuccessUrl = "https://sky.coflnet.com/account?slots=checkout#purchased-slots";
-                var link = await topUpApi.TopUpLemonsqueezySubscribePostAsync(user.Id.ToString(), subscriptionSlug, options);
+                options.Country = NormalizeCountry(country);
+                options.Region = RequestBuyerRegion(country);
+                var manifest = legalManifest.Current;
+                options.ServicePerformanceDeclaration = SubscriptionDeclarationMapper.ToDeclaration(
+                    declaration, GetLocale(), manifest?.PremiumEarlyStart, manifest?.Agreement, manifest?.Withdrawal);
+                var link = await SubscriptionCheckoutRouter.Subscribe(topUpApi, normalizedProvider, user.Id.ToString(), subscriptionSlug, options);
                 return Ok(link);
             }
             catch (Exception e)
             {
-                throw new CoflnetException("payment_error", e.Message);
+                // Payments explains country mismatches and unavailable providers in the error body.
+                var message = PaymentErrorMessage(e);
+                var slug = SubscriptionDeclarationMapper.DeclarationErrorSlug(message);
+                throw new CoflnetException(slug ?? "payment_error", message);
             }
         }
+        /// <summary>Gets the country of the caller as seen by Cloudflare; never cached.</summary>
+        /// <returns>The two letter country, null when unknown</returns>
+        [HttpGet]
+        [Route("premium/country")]
+        [ProducesResponseType(typeof(CountryResponse), 200)]
+        public CountryResponse GetCountry()
+        {
+            Request.Headers.TryGetValue("cf-ipcountry", out StringValues ipCountry);
+            // A CDN keys by url and would hand one visitor's country to every other visitor
+            Response.Headers["Cache-Control"] = "private, no-store";
+            return new CountryResponse { Country = CountryOfRequest(ipCountry.ToString()) };
+        }
+
+        /// <summary>The Cloudflare country; null when missing, XX (unknown) or T1 (Tor)</summary>
+        internal static string CountryOfRequest(string ipCountry)
+        {
+            var country = NormalizeCountry(ipCountry);
+            return country == "XX" ? null : country;
+        }
+
+        /// <summary>Gets the subscription providers the buyer can choose for a plan.</summary>
+        /// <param name="country">ISO country of the buyer</param>
+        /// <param name="productSlug">Optional plan slug; PayPal is only offered for plans it supports</param>
+        [HttpGet]
+        [Route("premium/subscription/providers")]
+        public async Task<IEnumerable<SubscriptionProviderOption>> GetSubscriptionProviders(string country = null, string productSlug = null)
+        {
+            var buyerCountry = RequestBuyerCountry(country);
+            var region = RequestBuyerRegion(country);
+            return await FallbackWhenPaymentsLacksEndpoint(
+                () => topUpApi.TopUpSubscribeProvidersGetAsync(buyerCountry, productSlug, region),
+                new List<SubscriptionProviderOption>());
+        }
+
+        /// <summary>
+        /// A Payments version without the endpoint answers 404; the website then keeps the Lemon Squeezy
+        /// checkout and shows no promotion, so answer "nothing new" instead of a 500 on every premium page view.
+        /// </summary>
+        internal static async Task<T> FallbackWhenPaymentsLacksEndpoint<T>(Func<Task<T>> call, T fallback)
+        {
+            try
+            {
+                return await call();
+            }
+            catch (Coflnet.Payments.Client.Client.ApiException e) when (e.ErrorCode == 404)
+            {
+                return fallback;
+            }
+        }
+
+        /// <summary>Gets the promotion applied automatically to new subscriptions.</summary>
+        /// <param name="country">ISO country of the buyer</param>
+        /// <returns>The discount, or 204 when there is none</returns>
+        [HttpGet]
+        [Route("premium/discount/auto")]
+        [ProducesResponseType(typeof(AutoDiscount), 200)]
+        [ProducesResponseType(204)]
+        public async Task<ActionResult<AutoDiscount>> GetAutoDiscount(string country = null, [FromServices] IMemoryCache cache = null)
+        {
+            var normalizedCountry = RequestBuyerCountry(country);
+            var region = RequestBuyerRegion(country);
+            var discount = await cache.GetOrCreateAsync(AutoDiscountCacheKey(normalizedCountry, region), entry =>
+            {
+                entry.AbsoluteExpirationRelativeToNow = TimeSpan.FromSeconds(60);
+                return FallbackWhenPaymentsLacksEndpoint(() => topUpApi.TopUpDiscountAutoGetAsync(normalizedCountry, region), (AutoDiscount)null);
+            });
+            if (discount == null)
+                return NoContent();
+            return Ok(discount);
+        }
+
+        internal static string AutoDiscountCacheKey(string country, string region = null)
+            => "premium-auto-discount-" + country + (region == null ? "" : "-" + region);
+
+        internal string RequestBuyerRegion(string country)
+        {
+            Request.Headers.TryGetValue("cf-ipcountry", out StringValues ipCountry);
+            Request.Headers.TryGetValue("cf-region-code", out StringValues regionCode);
+            return BuyerRegion(country, ipCountry.ToString(), regionCode.ToString());
+        }
+
+        /// <summary>
+        /// The Cloudflare region of the IP, only when the buyer country is the IP country; a selected
+        /// country elsewhere must not inherit the region of the IP.
+        /// </summary>
+        internal static string BuyerRegion(string country, string ipCountry, string regionCode)
+        {
+            var buyerCountry = BuyerCountry(country, ipCountry);
+            if (buyerCountry == null || buyerCountry != NormalizeCountry(ipCountry))
+                return null;
+            return NormalizeRegion(regionCode);
+        }
+
+        /// <summary>1-3 upper case ASCII letters or digits (ISO 3166-2 subdivision without country prefix) or null.</summary>
+        internal static string NormalizeRegion(string region)
+        {
+            var trimmed = region?.Trim();
+            if (trimmed is not { Length: >= 1 and <= 3 } || !trimmed.All(char.IsAsciiLetterOrDigit))
+                return null;
+            return trimmed.ToUpperInvariant();
+        }
+
+        private string RequestBuyerCountry(string country)
+        {
+            Request.Headers.TryGetValue("cf-ipcountry", out StringValues ipCountry);
+            return BuyerCountry(country, ipCountry.ToString());
+        }
+
+        /// <summary>
+        /// The selected country, else the Cloudflare IP country. Without any country Payments would list
+        /// every direct provider, so a buyer who can only use Lemon Squeezy would see promotion prices.
+        /// </summary>
+        internal static string BuyerCountry(string country, string ipCountry)
+        {
+            return NormalizeCountry(country) ?? NormalizeCountry(ipCountry);
+        }
+
+        /// <summary>Two letter upper case country or null; keeps the cache key space bounded.</summary>
+        internal static string NormalizeCountry(string country)
+        {
+            var trimmed = country?.Trim();
+            if (trimmed is not { Length: 2 } || !trimmed.All(char.IsAsciiLetter))
+                return null;
+            return trimmed.ToUpperInvariant();
+        }
+
+        internal static PremiumSubscription ToPremiumSubscription(UserSubscription s) => new()
+        {
+            ExternalId = s.ExternalId,
+            EndsAt = s.EndsAt,
+            ProductName = s.Product?.Title,
+            SlotCount = s.Product?.SlotCount ?? 0,
+            PaymentAmount = s.PaymentAmount,
+            RenewsAt = s.RenewsAt,
+            CreatedAt = s.CreatedAt,
+            ProviderSlug = s.ProviderSlug,
+            ManageUrl = s.ManageUrl,
+            CanResume = s.CanResume,
+            CanChangePlan = s.CanChangePlan,
+            Currency = s.Currency,
+            CurrentTermEndsAt = s.CurrentTermEndsAt,
+            CanExtendLongTerm = s.CanExtendLongTerm,
+            ExtensionPrice = (decimal)s.ExtensionPrice,
+            ExtensionTaxTreatment = s.ExtensionTaxTreatment,
+            RenewalPrice = (decimal)s.RenewalPrice,
+            ExtendedUntil = s.ExtendedUntil,
+            TermWeeks = s.Product == null ? null : TermWeeksOf(s.Product.OwnershipSeconds)
+        };
+
+        /// <summary>Term length in weeks with the ranges Payments uses to classify a plan: 4, 13 or 52; null otherwise.</summary>
+        internal static int? TermWeeksOf(long ownershipSeconds) => ownershipSeconds switch
+        {
+            >= 2332800 and <= 2678400 => 4,
+            >= 7516800 and <= 8035200 => 13,
+            31536000 => 52,
+            _ => null
+        };
+
         /// <summary>Gets the current user's subscriptions.</summary>
         [HttpGet]
         [Route("premium/subscription")]
@@ -957,16 +1141,7 @@ namespace Coflnet.Sky.Api.Controller
                 return Unauthorized("no googletoken header");
 
             var subscriptions = await subscriptionApi.ApiSubscriptionUUserIdGetAsync(user.Id.ToString());
-            var publicSubscriptions = subscriptions.Select(s => new PremiumSubscription
-            {
-                ExternalId = s.ExternalId,
-                EndsAt = s.EndsAt,
-                ProductName = s.Product?.Title,
-                SlotCount = s.Product?.SlotCount ?? 0,
-                PaymentAmount = s.PaymentAmount,
-                RenewsAt = s.RenewsAt,
-                CreatedAt = s.CreatedAt
-            }).ToArray();
+            var publicSubscriptions = subscriptions.Select(ToPremiumSubscription).ToArray();
             return Ok(publicSubscriptions);
         }
 
@@ -1006,6 +1181,309 @@ namespace Coflnet.Sky.Api.Controller
             return Ok();
         }
 
+        /// <summary>
+        /// Renews a 13 or 52 week subscription for another term instead of continuing every 4 weeks.
+        /// Stripe extends immediately, PayPal returns an approval url the buyer has to be redirected to.
+        /// </summary>
+        /// <param name="externalId">External id of the subscription as listed by the subscription endpoint</param>
+        /// <param name="declaration">Early performance declaration, the same body the subscription checkout takes</param>
+        /// <returns>Whether the term was extended or where to approve the extension</returns>
+        [HttpPost]
+        [Route("premium/subscription/{externalId}/extend")]
+        [Microsoft.AspNetCore.Authorization.Authorize]
+        [ProducesResponseType(typeof(SubscriptionExtensionResponse), 200)]
+        [ProducesResponseType(StatusCodes.Status428PreconditionRequired)]
+        [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+        public async Task<ActionResult<SubscriptionExtensionResponse>> ExtendSubscription(string externalId, [FromBody] SubscriptionDeclarationArgs declaration)
+        {
+            var user = await GetUserOrDefault();
+            if (user == default)
+                return Unauthorized("no googletoken header");
+            if (await MustRejectNewContract(user.Id, configuration))
+                return TermsAcceptanceRequired();
+            SubscriptionExtensionRequest request;
+            try
+            {
+                var manifest = legalManifest.Current;
+                request = BuildExtensionRequest(
+                    externalId, declaration, GetLocale(), manifest?.PremiumEarlyStart, manifest?.Agreement, manifest?.Withdrawal);
+            }
+            catch (InvalidOperationException e)
+            {
+                // the manifest changed while the page was open, same answer as the checkout
+                throw new CoflnetException("payment_error", e.Message);
+            }
+            return await RequestExtension(subscriptionApi, user.Id.ToString(), externalId, request, logger);
+        }
+
+        internal static SubscriptionExtensionRequest BuildExtensionRequest(
+            string externalId,
+            SubscriptionDeclarationArgs declaration,
+            string requestLocale,
+            LegalDeclarationSnapshot earlyStart,
+            LegalAgreementSnapshot agreement,
+            LegalDocumentSnapshot withdrawal)
+        {
+            var mapped = SubscriptionDeclarationMapper.ToDeclaration(declaration, requestLocale, earlyStart, agreement, withdrawal)
+                ?? throw new CoflnetException("service_performance_declaration_required",
+                    "The extension needs the early performance declaration.");
+            return new(mapped, ExtensionReturnUrl(externalId), ExtensionCancelUrl(externalId));
+        }
+
+        internal static string ExtensionReturnUrl(string externalId) =>
+            $"https://sky.coflnet.com/account?extended={Uri.EscapeDataString(externalId)}";
+
+        internal static string ExtensionCancelUrl(string externalId) =>
+            $"https://sky.coflnet.com/account?extend={Uri.EscapeDataString(externalId)}";
+
+        internal static async Task<SubscriptionExtensionResponse> RequestExtension(
+            ISubscriptionApi api, string userId, string externalId, SubscriptionExtensionRequest request, ILogger logger = null)
+        {
+            SubscriptionExtensionResult result;
+            try
+            {
+                result = await api.ApiSubscriptionUUserIdSubscriptionIdExtendPostAsync(userId, externalId, request);
+            }
+            catch (Coflnet.Payments.Client.Client.ApiException ex)
+            {
+                throw ToExtensionException(ex);
+            }
+            if (result.ApprovalUrl != null && !IsPayPalUrl(result.ApprovalUrl))
+            {
+                logger?.LogError("Payments returned an approval url outside paypal.com for a subscription extension");
+                throw new CoflnetException("extension_failed", "The extension could not be started. Try again later.");
+            }
+            return new SubscriptionExtensionResponse
+            {
+                Extended = result.Extended,
+                ApprovalUrl = result.ApprovalUrl,
+                TermEndsAt = result.TermEndsAt,
+                ExtendedUntil = result.ExtendedUntil
+            };
+        }
+
+        internal static bool IsPayPalUrl(string url)
+        {
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps)
+                return false;
+            return uri.Host == "paypal.com" || uri.Host.EndsWith(".paypal.com", StringComparison.Ordinal);
+        }
+
+        private static CoflnetException ToExtensionException(Coflnet.Payments.Client.Client.ApiException ex)
+        {
+            if (ex.ErrorCode is < 400 or >= 500)
+                return new CoflnetException("extension_failed", "The extension could not be started. Try again later.");
+            var message = PaymentErrorMessage(ex);
+            var slug = SubscriptionDeclarationMapper.DeclarationErrorSlug(message)
+                ?? (message == "extension_unavailable" ? "extension_unavailable" : "extension_failed");
+            return new CoflnetException(slug, message);
+        }
+
+        /// <summary>
+        /// Lists the longer terms (13 or 52 weeks of the same tier) a running subscription can switch to now:
+        /// what each charges now, how the paid days left are kept and how it continues every 4 weeks afterwards.
+        /// An empty list comes with an unavailableReason.
+        /// </summary>
+        /// <param name="externalId">External id of the subscription as listed by the subscription endpoint</param>
+        /// <returns>The terms that can be switched to</returns>
+        [HttpGet]
+        [Route("premium/subscription/{externalId}/terms")]
+        [Microsoft.AspNetCore.Authorization.Authorize]
+        [ProducesResponseType(typeof(SubscriptionTermOptionsResponse), 200)]
+        public async Task<ActionResult<SubscriptionTermOptionsResponse>> GetSubscriptionTerms(string externalId)
+        {
+            var user = await GetUserOrDefault();
+            if (user == default)
+                return Unauthorized("no googletoken header");
+            return await RequestTermOptions(subscriptionApi, user.Id.ToString(), externalId);
+        }
+
+        /// <summary>
+        /// Switches a running subscription to a longer term, charged now; the paid days left are kept on top.
+        /// Stripe completes it or returns the page to confirm the payment at, PayPal returns an approval url.
+        /// Rejections carry a slug such as term_switch_price_changed when the price shown is no longer the price charged.
+        /// </summary>
+        /// <param name="externalId">External id of the subscription as listed by the subscription endpoint</param>
+        /// <param name="args">The term, the early performance declaration and the price shown to the buyer</param>
+        /// <returns>Whether the term was switched or where to pay or approve it</returns>
+        [HttpPost]
+        [Route("premium/subscription/{externalId}/term")]
+        [Microsoft.AspNetCore.Authorization.Authorize]
+        [ProducesResponseType(typeof(SubscriptionTermSwitchResponse), 200)]
+        [ProducesResponseType(StatusCodes.Status428PreconditionRequired)]
+        [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+        public async Task<ActionResult<SubscriptionTermSwitchResponse>> SwitchSubscriptionTerm(string externalId, [FromBody] SubscriptionTermSwitchArgs args)
+        {
+            var user = await GetUserOrDefault();
+            if (user == default)
+                return Unauthorized("no googletoken header");
+            if (await MustRejectNewContract(user.Id, configuration))
+                return TermsAcceptanceRequired();
+            SubscriptionTermSwitchRequest request;
+            try
+            {
+                var manifest = legalManifest.Current;
+                request = BuildTermSwitchRequest(
+                    externalId, args, GetLocale(), manifest?.PremiumEarlyStart, manifest?.Agreement, manifest?.Withdrawal);
+            }
+            catch (InvalidOperationException e)
+            {
+                // the manifest changed while the page was open, same answer as the checkout
+                throw new CoflnetException("payment_error", e.Message);
+            }
+            return await RequestTermSwitch(subscriptionApi, user.Id.ToString(), externalId, request, logger);
+        }
+
+        internal static SubscriptionTermSwitchRequest BuildTermSwitchRequest(
+            string externalId,
+            SubscriptionTermSwitchArgs args,
+            string requestLocale,
+            LegalDeclarationSnapshot earlyStart,
+            LegalAgreementSnapshot agreement,
+            LegalDocumentSnapshot withdrawal)
+        {
+            if (args == null)
+                throw new CoflnetException("term_switch_failed", "The request body is missing.");
+            var declaration = SubscriptionDeclarationMapper.ToDeclaration(args.Declaration, requestLocale, earlyStart, agreement, withdrawal)
+                ?? throw new CoflnetException("service_performance_declaration_required",
+                    "The term switch needs the early performance declaration.");
+            var expected = args.ExpectedChargedNow
+                ?? throw new CoflnetException("expected_charged_now_required", "The price shown to the buyer is required.");
+            return new(args.Weeks, declaration, (double)expected, TermSwitchReturnUrl(externalId), TermSwitchCancelUrl(externalId));
+        }
+
+        internal static string TermSwitchReturnUrl(string externalId) =>
+            $"https://sky.coflnet.com/account?switched={Uri.EscapeDataString(externalId)}";
+
+        internal static string TermSwitchCancelUrl(string externalId) =>
+            $"https://sky.coflnet.com/account?switch={Uri.EscapeDataString(externalId)}";
+
+        internal static async Task<SubscriptionTermOptionsResponse> RequestTermOptions(
+            ISubscriptionApi api, string userId, string externalId)
+        {
+            Coflnet.Payments.Client.Model.SubscriptionTermOptions options;
+            try
+            {
+                options = await api.ApiSubscriptionUUserIdSubscriptionIdTermsGetAsync(userId, externalId);
+            }
+            catch (Coflnet.Payments.Client.Client.ApiException ex)
+            {
+                throw ToTermSwitchException(ex);
+            }
+            return new SubscriptionTermOptionsResponse
+            {
+                SubscriptionId = options.SubscriptionId,
+                CurrentWeeks = options.CurrentWeeks,
+                CurrentAccessEndsAt = options.CurrentAccessEndsAt,
+                UnavailableReason = options.UnavailableReason,
+                Pending = ToSafePending(options.Pending),
+                Terms = (options.Terms ?? []).Select(ToTermOption).ToList()
+            };
+        }
+
+        /// <summary>A pending switch is only passed on with a payment link the website may redirect to (same allowlist as the switch itself)</summary>
+        private static SubscriptionTermSwitchResponse ToSafePending(Coflnet.Payments.Client.Model.SubscriptionTermSwitchResult pending)
+        {
+            if (pending == null)
+                return null;
+            if (pending.ApprovalUrl != null && !IsPaymentApprovalUrl(pending.ApprovalUrl))
+                throw new CoflnetException("term_switch_failed", "The pending term switch has an unexpected payment link. Please contact support.");
+            return ToSwitchResponse(pending);
+        }
+
+        private static SubscriptionTermOptionResponse ToTermOption(Coflnet.Payments.Client.Model.SubscriptionTermOption t) => new()
+        {
+            Weeks = t.Weeks,
+            ProductSlug = t.ProductSlug,
+            Title = t.Title,
+            RegularPrice = (decimal)t.RegularPrice,
+            ChargedNow = (decimal)t.ChargedNow,
+            Currency = t.Currency,
+            TaxTreatment = t.TaxTreatment,
+            Promotion = t.Promotion == null ? null : new SubscriptionTermPromotionResponse
+            {
+                Code = t.Promotion.Code,
+                Name = t.Promotion.Name,
+                AmountType = t.Promotion.AmountType,
+                Amount = (decimal)t.Promotion.Amount,
+                ExpiresAt = t.Promotion.ExpiresAt
+            },
+            CurrentAccessEndsAt = t.CurrentAccessEndsAt,
+            NewAccessEndsAt = t.NewAccessEndsAt,
+            CarriedOverDays = t.CarriedOverDays,
+            FirstRenewalAt = t.FirstRenewalAt,
+            RenewsAsProductSlug = t.RenewsAsProductSlug,
+            RenewalPrice = (decimal)t.RenewalPrice,
+            RenewalWeeks = t.RenewalWeeks
+        };
+
+        private static SubscriptionTermSwitchResponse ToSwitchResponse(SubscriptionTermSwitchResult r) => new()
+        {
+            Switched = r.Switched,
+            Status = r.Status,
+            ApprovalUrl = r.ApprovalUrl,
+            Weeks = r.Weeks,
+            ProductSlug = r.ProductSlug,
+            ChargedNow = (decimal)r.ChargedNow,
+            Currency = r.Currency,
+            TaxTreatment = r.TaxTreatment,
+            PromotionCode = r.PromotionCode,
+            AccessUntil = r.AccessUntil,
+            FirstRenewalAt = r.FirstRenewalAt,
+            RenewsAsProductSlug = r.RenewsAsProductSlug,
+            RenewalPrice = (decimal)r.RenewalPrice,
+            RenewalWeeks = r.RenewalWeeks
+        };
+
+        internal static async Task<SubscriptionTermSwitchResponse> RequestTermSwitch(
+            ISubscriptionApi api, string userId, string externalId, SubscriptionTermSwitchRequest request, ILogger logger = null)
+        {
+            SubscriptionTermSwitchResult result;
+            try
+            {
+                result = await api.ApiSubscriptionUUserIdSubscriptionIdTermPostAsync(userId, externalId, request);
+            }
+            catch (Coflnet.Payments.Client.Client.ApiException ex)
+            {
+                throw ToTermSwitchException(ex);
+            }
+            if (result.ApprovalUrl != null && !IsPaymentApprovalUrl(result.ApprovalUrl))
+            {
+                logger?.LogError("Payments returned an approval url outside stripe and paypal for a term switch");
+                throw new CoflnetException("term_switch_failed", "The term switch could not be started. Try again later.");
+            }
+            return ToSwitchResponse(result);
+        }
+
+        private static readonly HashSet<string> TermSwitchSlugs =
+        [
+            "term_switch_unavailable", "subscription_not_active", "extension_booked", "term_not_paid", "no_longer_term",
+            "term_switch_not_offered", "subscription_not_switchable", "term_switch_pending", "term_switch_price_changed",
+            "renewal_due", "expected_charged_now_required"
+        ];
+
+        private static readonly string[] StripeHosts = ["invoice.stripe.com", "checkout.stripe.com", "billing.stripe.com"];
+
+        /// <summary>Whether the url is an https page of Stripe's hosted invoice, checkout or billing portal.</summary>
+        internal static bool IsStripeUrl(string url)
+        {
+            if (!Uri.TryCreate(url, UriKind.Absolute, out var uri) || uri.Scheme != Uri.UriSchemeHttps)
+                return false;
+            return StripeHosts.Contains(uri.Host);
+        }
+
+        internal static bool IsPaymentApprovalUrl(string url) => IsStripeUrl(url) || IsPayPalUrl(url);
+
+        private static CoflnetException ToTermSwitchException(Coflnet.Payments.Client.Client.ApiException ex)
+        {
+            if (ex.ErrorCode is < 400 or >= 500)
+                return new CoflnetException("term_switch_failed", "Switching the term is not available right now. Try again later.");
+            var message = PaymentErrorMessage(ex);
+            var slug = SubscriptionDeclarationMapper.DeclarationErrorSlug(message)
+                ?? (TermSwitchSlugs.Contains(message) ? message : "term_switch_failed");
+            return new CoflnetException(slug, message);
+        }
+
         private ObjectResult TermsAcceptanceRequired()
         {
             if (!TermsAcceptancePolicy.IsEffective())
@@ -1017,7 +1495,7 @@ namespace Coflnet.Sky.Api.Controller
             return StatusCode(StatusCodes.Status428PreconditionRequired, new
             {
                 slug = "terms_acceptance_required",
-                message = "Accept the current SkyCofl Agreement at https://sky.coflnet.com/premium before starting a new purchase, top-up, upgrade or subscription reactivation.",
+                message = "Accept the current SkyCofl Agreement at https://sky.coflnet.com/premium before starting a new purchase, top-up, upgrade, subscription reactivation or subscription renewal.",
                 agreementId = TermsAcceptancePolicy.CurrentAgreementId,
                 version = TermsAcceptancePolicy.CurrentVersion,
                 hash = TermsAcceptancePolicy.CurrentHash,
@@ -1091,8 +1569,13 @@ namespace Coflnet.Sky.Api.Controller
             }
         }
 
-        private async Task<GoogleUser?> GetUserOrDefault(bool isPurchase = false)
+        private async Task<GoogleUser?> GetUserOrDefault(bool isPurchase = false, bool authenticatedOnly = false)
         {
+            if (authenticatedOnly)
+                return User.Identity?.IsAuthenticated == true && int.TryParse(User.FindFirstValue(ClaimTypes.NameIdentifier), out var id)
+                    ? new GoogleUser { Id = id }
+                    : null;
+
             if (!Request.Headers.TryGetValue("GoogleToken", out StringValues value)
                 && !Request.Headers.TryGetValue("Authorization", out value))
                 return null;

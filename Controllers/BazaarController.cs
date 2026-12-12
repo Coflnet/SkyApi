@@ -1,3 +1,4 @@
+using Coflnet.Sky.Api.Helper;
 using System.Threading.Tasks;
 using Coflnet.Sky.Core;
 using Microsoft.AspNetCore.Mvc;
@@ -56,7 +57,7 @@ namespace Coflnet.Sky.Api.Controller
         /// <returns>An list of graph points</returns>
         [Route("{itemTag}/history/day")]
         [HttpGet]
-        [ResponseCache(Duration = 600, Location = ResponseCacheLocation.Any, NoStore = false)]
+        [ResponseCache(Duration = 300, Location = ResponseCacheLocation.Any, NoStore = false)]
         public async Task<List<Sky.Bazaar.Client.Model.GraphResult>> HistoryGraphDay(string itemTag)
         {
             return await bazaarClient.GetHistoryGraphAsync(itemTag, Ago(TimeSpan.FromDays(1)), Ago(TimeSpan.FromMilliseconds(2)));
@@ -98,6 +99,7 @@ namespace Coflnet.Sky.Api.Controller
                 {
                     throw new CoflnetException("no_premium_plus", "Sorry for custom timeframes of over a year ago you require prem+");
                 }
+                this.DisableResponseCaching();
             }
             var result = await bazaarClient.GetHistoryGraphAsync(itemTag,
                 start.HasValue ? start!.Value.RoundDown(TimeSpan.FromMinutes(1)) : null,
