@@ -96,10 +96,15 @@ public class GoogletokenService
             GoogleWebSignaturesValidatedSuccessfully.Inc();
             return tokenData;
         }
+        catch (InvalidJwtException)
+        {
+            GoogleWebSignaturesValidationFailed.Inc();
+            throw new CoflnetException("invalid_token", "The provided credential token could not be validated by google, try logging out and in again");
+        }
         catch (Exception e)
         {
-            logger.LogError(e, "Failed to validate google token");
-            throw new CoflnetException("invalid_token", $"{e.InnerException?.Message?? "The provided credential token could not be validated by google, try logging out and in again"}");
+            logger.LogError("Google token validation failed with {ErrorType}", e.GetType().Name);
+            throw new CoflnetException("invalid_token", "The provided credential token could not be validated by google, try logging out and in again");
         }
     }
 }

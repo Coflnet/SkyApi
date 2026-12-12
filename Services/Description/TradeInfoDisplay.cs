@@ -15,6 +15,8 @@ namespace Coflnet.Sky.Api.Services.Description;
 /// </summary>
 public class TradeInfoDisplay : ICustomModifier
 {
+    private const string CoinSuffix = " coins";
+
     /// <inheritdoc />
     public void Apply(DataContainer data)
     {
@@ -40,10 +42,9 @@ public class TradeInfoDisplay : ICustomModifier
             var column = i % 9;
             long value = 0;
             var item = data.Items[i];
-            if (item.ItemName?.EndsWith(" coins") ?? false)
+            if (item?.ItemName is { } name && name.EndsWith(CoinSuffix, StringComparison.Ordinal))
             {
-                var name = item.ItemName;
-                value = ParseCoinAmount(name.Substring(2, name.Length - 8));
+                value = ParseCoinAmount(Regex.Replace(name[..^CoinSuffix.Length], "§.", string.Empty));
             }
             else if (sniperPrice != null && sniperPrice.Median != 0)
             {

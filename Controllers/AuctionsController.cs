@@ -150,24 +150,40 @@ namespace Coflnet.Sky.Api.Controller
         [HttpGet]
         //[ResponseCache(Duration = 120, Location = ResponseCacheLocation.Any, NoStore = false)]
         [CacheControl(120)]
-        public async Task<EnchantColorMapper.ColorSaveAuction> getAuctionDetails(string auctionUuid)
+        [ProducesResponseType(typeof(EnchantColorMapper.ColorSaveAuction), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ErrorResponse), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ErrorResponse), StatusCodes.Status404NotFound)]
+        public async Task<ActionResult<EnchantColorMapper.ColorSaveAuction>> getAuctionDetails(string auctionUuid)
         {
-            var uid = auctionService.GetId(auctionUuid);
+            if (!Guid.TryParse(auctionUuid, out var uuid))
+                return BadRequest(new ErrorResponse { Slug = "invalid_auction_uuid", Message = "The auction UUID is invalid" });
+            var normalizedUuid = uuid.ToString("N");
+            var uid = auctionService.GetId(normalizedUuid);
             var result = await context.Auctions.Where(a => a.UId == uid)
                         .Include(a => a.Enchantments)
                         .Include(a => a.NbtData)
                         .Include(a => a.Bids).FirstOrDefaultAsync();
             if (result == null)
             {
-                // check archive
-                var archived = await auctionApi.ApiAuctionUuidGetWithHttpInfoAsync(auctionUuid);
-                if (archived.StatusCode == System.Net.HttpStatusCode.OK)
+                try
                 {
-                    result = JsonConvert.DeserializeObject<ApiSaveAuction>(archived.RawContent);
-                    logger.LogInformation($"Got auction {auctionUuid} from archive");
+                    var archived = await auctionApi.ApiAuctionUuidGetWithHttpInfoAsync(normalizedUuid);
+                    if (archived.StatusCode == System.Net.HttpStatusCode.OK)
+                    {
+                        result = JsonConvert.DeserializeObject<ApiSaveAuction>(archived.RawContent);
+                        logger.LogInformation("Got auction {AuctionUuid} from archive", auctionUuid);
+                    }
+                    else if (archived.StatusCode != System.Net.HttpStatusCode.NotFound)
+                        throw new Coflnet.Sky.Auctions.Client.Client.ApiException((int)archived.StatusCode, "Unexpected status from the auction archive");
+                }
+                catch (Coflnet.Sky.Auctions.Client.Client.ApiException e) when (e.ErrorCode == StatusCodes.Status404NotFound)
+                {
+                    // The generated client throws for a missing archive entry.
                 }
             }
-            if (result != null && string.IsNullOrEmpty(result.ItemName))
+            if (result == null)
+                return NotFound(new ErrorResponse { Slug = "auction_not_found", Message = $"The auction {auctionUuid} could not be found" });
+            if (string.IsNullOrEmpty(result.ItemName))
                 result.ItemName = ItemDetails.TagToName(result.Tag);
             if (activeReplica != null && hintService != null && activeReplica.Set.TryGet(uid, out var active))
                 hintService.HintSeller(active);

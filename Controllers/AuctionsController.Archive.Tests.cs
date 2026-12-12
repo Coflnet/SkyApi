@@ -1,0 +1,85 @@
+using System;
+using System.Net;
+using System.Threading;
+using System.Threading.Tasks;
+using Coflnet.Sky.Api.Services;
+using Coflnet.Sky.Auctions.Client.Api;
+using Coflnet.Sky.Auctions.Client.Client;
+using Coflnet.Sky.Core;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
+using NUnit.Framework;
+using ArchiveAuction = Coflnet.Sky.Auctions.Client.Model.SaveAuction;
+
+namespace Coflnet.Sky.Api.Controller;
+
+#pragma warning disable CS1591
+public class AuctionsControllerArchiveTests
+{
+    private const string AuctionUuid = "0123456789abcdef0123456789abcdef";
+
+    [Test]
+    public async Task InvalidAuctionUuidIsRejectedBeforeLookup()
+    {
+        var controller = CreateController(null, null);
+
+        var result = await controller.getAuctionDetails("not-an-auction-uuid");
+
+        Assert.That(result.Result, Is.TypeOf<BadRequestObjectResult>());
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task MissingArchiveEntryReturnsNotFound(bool throws)
+    {
+        using var context = CreateContext();
+        var api = new Mock<IAuctionApi>(MockBehavior.Strict);
+        var request = api.Setup(a => a.ApiAuctionUuidGetWithHttpInfoAsync(AuctionUuid, It.IsAny<int>(), It.IsAny<CancellationToken>()));
+        if (throws)
+            request.ThrowsAsync(new ApiException(404, "Unknown auction"));
+        else
+            request.ReturnsAsync(new ApiResponse<ArchiveAuction>(HttpStatusCode.NotFound, null, ""));
+
+        var result = await CreateController(context, api.Object).getAuctionDetails(AuctionUuid);
+
+        Assert.That(result.Result, Is.TypeOf<NotFoundObjectResult>());
+    }
+
+    [Test]
+    public async Task ArchivedAuctionStillReturnsDetails()
+    {
+        using var context = CreateContext();
+        using var descriptions = new ModDescriptionService(null, null, null, null, null, null,
+            NullLogger<ModDescriptionService>.Instance, null, null, null, null, null, null, null, null, null, null);
+        var api = new Mock<IAuctionApi>(MockBehavior.Strict);
+        var json = $$"""{"uuid":"{{AuctionUuid}}","tag":"STICK","itemName":"Stick","enchantments":[]}""";
+        api.Setup(a => a.ApiAuctionUuidGetWithHttpInfoAsync(AuctionUuid, It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ApiResponse<ArchiveAuction>(HttpStatusCode.OK, null, json));
+
+        var result = await CreateController(context, api.Object, descriptions).getAuctionDetails(Guid.Parse(AuctionUuid).ToString("D"));
+
+        Assert.That(result.Value?.Uuid, Is.EqualTo(AuctionUuid));
+        Assert.That(result.Value?.ItemName, Is.EqualTo("Stick"));
+    }
+
+    [Test]
+    public void ArchiveServerErrorPropagates()
+    {
+        using var context = CreateContext();
+        var api = new Mock<IAuctionApi>(MockBehavior.Strict);
+        var failure = new ApiException(500, "Archive unavailable");
+        api.Setup(a => a.ApiAuctionUuidGetWithHttpInfoAsync(AuctionUuid, It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(failure);
+
+        Assert.That(Assert.ThrowsAsync<ApiException>(() => CreateController(context, api.Object).getAuctionDetails(AuctionUuid)), Is.SameAs(failure));
+    }
+
+    private static HypixelContext CreateContext() => new(new DbContextOptionsBuilder<HypixelContext>()
+        .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
+
+    private static AuctionsController CreateController(HypixelContext context, IAuctionApi api, ModDescriptionService descriptions = null)
+        => new(new AuctionService(), context, NullLogger<AuctionsController>.Instance, null, null, null, null, null, null,
+            null, descriptions, api, null, null, null, null, null, null, null, null, TimeProvider.System);
+}
