@@ -14,6 +14,12 @@ public static class McpGroups
     public const string Market = "market";
     /// <summary>Reads data of the user's own account.</summary>
     public const string Account = "account";
+    /// <summary>Creates and removes price and auction notifiers.</summary>
+    public const string Notifications = "notifications";
+    /// <summary>Creates, removes and focuses craft, forge and bazaar goals.</summary>
+    public const string Goals = "goals";
+    /// <summary>Changes the flip filter, with undo.</summary>
+    public const string Filter = "filter";
 
     /// <summary>Groups that can not be turned off.</summary>
     public static readonly IReadOnlySet<string> AlwaysOn = new HashSet<string> { Market };
@@ -24,6 +30,12 @@ public static class McpGroups
         new McpGroupInfo(Market, "Market data", "Prices, auctions, bazaar, crafts, flips and other public data. Always on.", true),
         new McpGroupInfo(Account, "Your account (read only)",
             "Your inventory, bazaar orders, own flips, notifications, goals and your flip filter, including why flips were blocked.", false),
+        new McpGroupInfo(Notifications, "Change notifications",
+            "Create and delete price and auction notifiers, sent to the channels you already set up.", false),
+        new McpGroupInfo(Goals, "Change goals",
+            "Create, delete and focus craft, forge and bazaar goals shown by the mod.", false),
+        new McpGroupInfo(Filter, "Change the flip filter",
+            "Change min profit and other filter settings and add or remove blacklist and whitelist entries. Every change can be undone.", false),
     };
 
     /// <summary>The known groups among the given ones, without the always-on ones.</summary>

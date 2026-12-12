@@ -40,7 +40,7 @@ public class McpCatalogTests
         Assert.That(catalog.All.Where(f => f.Name.StartsWith("me.")).Select(f => f.Group), Is.All.EqualTo(McpGroups.Account));
         Assert.That(account, Does.Contain("filters.get").And.Contain("filters.blocked").And.Contain("filters.explain"));
         Assert.That(catalog.Get("filters.options")!.Group, Is.EqualTo(McpGroups.Market));
-        Assert.That(catalog.All.Select(f => f.Group), Is.All.AnyOf(McpGroups.Market, McpGroups.Account));
+        Assert.That(catalog.All.Select(f => f.Group), Is.All.AnyOf(McpGroups.Market, McpGroups.Account, McpGroups.Notifications, McpGroups.Goals, McpGroups.Filter));
     }
 
     [Test]

@@ -20,7 +20,7 @@ public partial class McpCatalog
     private readonly Dictionary<string, McpFunction> functions;
 
     /// <summary>Creates the catalog.</summary>
-    public McpCatalog() : this(Market().Concat(Account()).Concat(Filters()))
+    public McpCatalog() : this(Market().Concat(Account()).Concat(Filters()).Concat(Writes()).Concat(FilterWrites()))
     {
     }
 
@@ -395,13 +395,18 @@ public partial class McpCatalog
                 return await call.Controller<FlipController>().GetStats(uuid, a.OptionalDate(0)?.UtcDateTime ?? default, a.OptionalDate(1)?.UtcDateTime ?? default);
             }, "over 7 days: premium", "profit", "loss", "flips", "my");
         yield return F("me.notifications", "me.notifications()",
-            "The user's price and auction notifications and where they are sent.",
-            "{ subscriptions: [...], targets: [...] }",
+            "The user's notifiers (listeners: what is watched), the channels they are sent to (targets) and which notifier goes to which channel (subscriptions).",
+            "{ listeners: [{ id, topicId, price, type, filter }], targets: [{ id, name, type, ... }], subscriptions: [...] }",
             async (call, a) =>
             {
                 var notifications = call.Controller<NotificationController>();
-                return new { subscriptions = await notifications.GetSubscriptions(), targets = await notifications.GetNotifications() };
-            }, null, "alert", "notify", "subscription");
+                return new
+                {
+                    listeners = await notifications.ListListeners(),
+                    targets = await notifications.GetNotifications(),
+                    subscriptions = await notifications.GetSubscriptions()
+                };
+            }, null, "alert", "notify", "subscription", "notifier");
         yield return F("me.goals", "me.goals()",
             "The user's craft and forge goals shown by the mod, with progress.",
             "{ focusId, goals: [{ id, title, rootItemTag, done, total }] }",
