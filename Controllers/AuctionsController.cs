@@ -175,6 +175,8 @@ namespace Coflnet.Sky.Api.Controller
             var prices = modDescriptionService.GetEnchantBreakdown(result, modDescriptionService.DeserializedCache.BazaarItems)
                 .GroupBy(e => e.e.Type).Select(g => g.First()).ToDictionary(e => e.e.Type, e => e.Item2);
             var colored = EnchantColorMapper.Instance.AddColors(result);
+            if (colored.Bids is { Count: > 0 })
+                colored.HighestBidAmount = Math.Max(colored.HighestBidAmount, colored.Bids.Max(b => b.Amount));
             foreach (var item in colored.Enchantments)
             {
                 item.Value = prices.GetValueOrDefault(item.Type, 0);
