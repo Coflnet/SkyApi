@@ -121,10 +121,25 @@ public class MinionMarketService
         foreach (var entry in await sniped)
             if (!prices.ContainsKey(entry.Key))
                 prices[entry.Key] = new MinionItemPrice(entry.Value, entry.Value);
+        var catalog = await itemList;
+        foreach (var (tag, item) in catalog)
+        {
+            if (item.NpcSellPrice <= 0)
+                continue;
+            if (prices.TryGetValue(tag, out var price))
+                prices[tag] = price with { NpcSell = item.NpcSellPrice };
+            else if (IsCompactionCandidate(tag))
+                prices[tag] = new MinionItemPrice(0, 0, item.NpcSellPrice);
+        }
         var productTags = minions().SelectMany(m => m.Products).Where(p => p.Tag != null).Select(p => p.Tag);
-        var steps = await compaction.GetAsync(productTags, prices.Keys.Where(t => t.StartsWith("ENCHANTED_")));
-        return new MinionMarket(prices, ExperienceOf(await itemList), steps);
+        var steps = await compaction.GetAsync(productTags, prices.Keys.Where(IsCompactionCandidate));
+        return new MinionMarket(prices, ExperienceOf(catalog), steps);
     }
+
+    // Only include known Super Compactor outputs. A single-ingredient craft alone is insufficient.
+    internal static bool IsCompactionCandidate(string tag) => tag.StartsWith("ENCHANTED_", StringComparison.Ordinal)
+        || tag is "CONDENSED_WATER_LILY" or "COMPACTED_MOONFLOWER" or "COMPACTED_SUNFLOWER"
+            or "CONCENTRATED_STONE" or "VERY_CRUDE_GABAGOOL";
 
     private static Dictionary<string, double> ExperienceOf(Dictionary<string, Item> itemList)
     {

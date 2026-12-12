@@ -55,10 +55,10 @@ public class MinionMarketServiceTests
         service = Create(null);
     }
 
-    private MinionMarketService Create(TimeSpan? waitTimeout)
+    private MinionMarketService Create(TimeSpan? waitTimeout, Dictionary<string, Item>? catalog = null)
     {
         var items = new Mock<IHypixelItemStore>();
-        items.Setup(i => i.GetItemsAsync()).ReturnsAsync(new Dictionary<string, Coflnet.Sky.Core.Services.Item>());
+        items.Setup(i => i.GetItemsAsync()).ReturnsAsync(catalog ?? new Dictionary<string, Item>());
         var compaction = new MinionCompactionService(new Mock<ICraftsApi>().Object, NullLogger<MinionCompactionService>.Instance);
         return new MinionMarketService(() => [], bazaar.Object, sniper.Object, items.Object, compaction, time, waitTimeout);
     }
@@ -74,6 +74,26 @@ public class MinionMarketServiceTests
         var compaction = new MinionCompactionService(new Mock<ICraftsApi>().Object, NullLogger<MinionCompactionService>.Instance);
         return new MinionMarketService(() => [], bazaar.Object, sniper.Object, items.Object, compaction, TimeProvider.System, null);
     }
+
+    [Test]
+    public async Task CompactionIncludesNpcOnlyOutputsWithoutInventingMarketOffers()
+    {
+        var item = System.Text.Json.JsonSerializer.Deserialize<Item>("""{"npc_sell_price":1}""")!;
+        var source = Create(null, new() { ["VERY_CRUDE_GABAGOOL"] = item, ["OTHER"] = item });
+        var prices = (await source.Get()).Market.Prices;
+        prices["VERY_CRUDE_GABAGOOL"].Should().Be(new MinionItemPrice(0, 0, 1));
+        prices.Should().NotContainKey("OTHER");
+    }
+
+    [TestCase("ENCHANTED_WATER_LILY", true)]
+    [TestCase("CONDENSED_WATER_LILY", true)]
+    [TestCase("COMPACTED_MOONFLOWER", true)]
+    [TestCase("COMPACTED_SUNFLOWER", true)]
+    [TestCase("CONCENTRATED_STONE", true)]
+    [TestCase("VERY_CRUDE_GABAGOOL", true)]
+    [TestCase("FUEL_GABAGOOL", false)]
+    public void CompactionCandidatesIncludeKnownOutputs(string tag, bool expected)
+        => MinionMarketService.IsCompactionCandidate(tag).Should().Be(expected);
 
     [Test]
     public async Task ASnapshot_IsReadOnceAndShared_EvenWhenTheFirstReadIsStillRunning()
