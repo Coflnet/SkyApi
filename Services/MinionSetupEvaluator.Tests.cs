@@ -120,6 +120,32 @@ public class MinionSetupEvaluatorTests
     }
 
     [Test]
+    public void TierUpgradeChargesOnlyTheNextRecipeAndRequiresItsFullPrice()
+    {
+        var coal = Minion("Coal Minion", "Mining", "COAL", 1) with
+        {
+            Storage = [64, 192],
+            Upgrade = [[Cost("COAL", 80)], [Cost("ENCHANTED_COAL", 8)]]
+        };
+        var setup = Setup("COAL_GENERATOR_1");
+        var evaluator = new MinionSetupEvaluator([coal], Market(("COAL", 5, 4), ("ENCHANTED_COAL", 50, 40)));
+        var option = Evaluate(evaluator, setup).Options.Single(o => o.Kind == "tier");
+        option.Tag.Should().Be("COAL_GENERATOR_2");
+        option.ItemCost.Should().Be(400);
+        option.DeltaCoinsPerHour.Should().BeApproximately(128 * 5 / 12d, 0.01);
+        Evaluate(evaluator, Setup("COAL_GENERATOR_2")).Options.Should().NotContain(o => o.Kind == "tier");
+        Evaluate(new MinionSetupEvaluator([coal], Market(("COAL", 5, 4))), setup).Options.Should().NotContain(o => o.Kind == "tier");
+    }
+
+    [TestCase(64, 64 * 28 / 10800d)]
+    [TestCase(1600, 3 + (1600 * 28 - 3 * 10800) / 3600d)]
+    public void FillTimeAccountsForCatalystBurningFirst(int storage, double hours)
+    {
+        var result = Evaluate(CoalEvaluator(storage, ("CATALYST", 2, 1)), Setup("COAL_GENERATOR_2", "CATALYST"));
+        result.HoursToFill.Should().BeApproximately(hours, 0.01);
+    }
+
+    [Test]
     public void FuelWithoutAPrice_IsNeverSuggested()
     {
         var result = Evaluate(WheatEvaluator(), Setup("WHEAT_GENERATOR_2"));

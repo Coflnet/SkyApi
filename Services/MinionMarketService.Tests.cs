@@ -132,6 +132,11 @@ public class MinionMarketServiceTests
         await service.Get();
 
         stale.ReadAt.Should().Be(first.ReadAt);
+        var controller = new Controller.MinionController(new MinionService(), service)
+        {
+            ControllerContext = new() { HttpContext = new Microsoft.AspNetCore.Http.DefaultHttpContext() }
+        };
+        (await controller.GetBest()).Value!.GeneratedAt.Should().Be(first.ReadAt);
         bazaarCalls.Should().Be(2, "one good read and one failed one; the failure is cached");
     }
 

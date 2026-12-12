@@ -36,6 +36,8 @@ public class InventoryData
     /// Optional index into the slot list of <see cref="FullInventoryNbt"/> of the item the player holds, sent by newer mods
     /// </summary>
     public int? HeldSlot;
+    /// <summary>The profile tab line captured with a Bazaar orders or storage view, when available.</summary>
+    public string? ProfileTab { get; set; }
 }
 
 /// <summary>

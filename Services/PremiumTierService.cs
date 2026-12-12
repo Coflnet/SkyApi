@@ -1,6 +1,8 @@
 using System;
+using System.Linq;
 using System.Threading.Tasks;
 using Coflnet.Payments.Client.Api;
+using Coflnet.Sky.Commands.Shared;
 using Coflnet.Sky.Core;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Primitives;
@@ -14,6 +16,7 @@ public class PremiumTierService
 {
     private GoogletokenService tokenService;
     private UserApi userApi;
+    private readonly SettingsService settings;
 
     /// <summary>
     /// Initializes a new instance of the <see cref="PremiumTierService"/> class.
@@ -21,9 +24,16 @@ public class PremiumTierService
     /// <param name="tokenService">The Google token service for user authentication.</param>
     /// <param name="userApi">The user API for querying ownership.</param>
     public PremiumTierService(GoogletokenService tokenService, UserApi userApi)
+        : this(tokenService, userApi, null)
+    {
+    }
+
+    /// <summary>Initializes the service with legacy license assignment lookup.</summary>
+    public PremiumTierService(GoogletokenService tokenService, UserApi userApi, SettingsService settings)
     {
         this.tokenService = tokenService;
         this.userApi = userApi;
+        this.settings = settings;
     }
     /// <summary>
     /// The name of the header being checked for the token
@@ -51,6 +61,45 @@ public class PremiumTierService
     {
         var name = "starter_premium";
         return await OwnsProduct(controllerInstance, name);
+    }
+
+    /// <summary>Checks Premium+ access, including Super Premium, slots and legacy licenses for this verified account.</summary>
+    public virtual async Task<bool> HasAdvisorAccess(GoogleUser user, string minecraftUuid)
+    {
+        var userId = user.Id.ToString();
+        var products = new List<string> { "premium_plus", "pre_api" };
+        var access = await userApi.UserUserIdOwnsUntilPostAsync(userId, minecraftUuid, products);
+        var now = DateTime.UtcNow;
+        if (access.GetValueOrDefault("premium_plus") > now || access.GetValueOrDefault("pre_api") > now)
+            return true;
+        if (settings == null || string.IsNullOrEmpty(minecraftUuid))
+            return false;
+
+        var legacy = await settings.GetCurrentValue<LegacyLicenseSettings>(userId, "licenses", () => new());
+        foreach (var license in legacy?.Licenses ?? [])
+        {
+            if (license?.UseOnAccount != minecraftUuid || license.VirtualId <= 0)
+                continue;
+
+            var virtualUserId = $"{userId}#{license.VirtualId}";
+            var entries = await userApi.UserUserIdOwnsEntriesPostAsync(virtualUserId, requestBody: products);
+            now = DateTime.UtcNow;
+            if (entries.Any(entry => entry.OwnerId == virtualUserId && entry.SlotId == null
+                && products.Contains(entry.ProductSlug) && entry.ExpiresAt > now))
+                return true;
+        }
+        return false;
+    }
+
+    private sealed class LegacyLicenseSettings
+    {
+        public List<LegacyLicense> Licenses { get; set; }
+    }
+
+    private sealed class LegacyLicense
+    {
+        public int VirtualId { get; set; }
+        public string UseOnAccount { get; set; }
     }
 
     /// <summary>Returns the authenticated user and their highest active chat quota tier.</summary>

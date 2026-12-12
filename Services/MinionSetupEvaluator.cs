@@ -81,7 +81,7 @@ public class MinionSetupEvaluator
         if (Run(minion, tier, setup, away) is not { } current)
             return Unknown(input.Id, tier);
         return new MinionSetupResult(input.Id, true, minion.Name, tier, Math.Round(current.CoinsPerHour, 2), Math.Round(current.HoursToFill, 2), current.StorageLimited,
-            UnknownItems(setup), current.FuelUnpriced, Options(minion, tier, setup, current, away), Replacements(minion, tier, setup, current, away));
+            UnknownItems(setup), current.FuelUnpriced, Options(type, minion, tier, setup, current, away), Replacements(minion, tier, setup, current, away));
     }
 
     private static string? NullIfEmpty(string? value) => string.IsNullOrEmpty(value) ? null : value;
@@ -106,11 +106,20 @@ public class MinionSetupEvaluator
 
     // changes
 
-    private List<MinionSetupOption> Options(MinionService.Minion minion, int tier, Setup setup, Outcome current, double away)
+    private List<MinionSetupOption> Options(string type, MinionService.Minion minion, int tier, Setup setup, Outcome current, double away)
     {
         var options = new List<MinionSetupOption>();
         if (setup.Fuel == null || MinionSetupData.Fuel(setup.Fuel) != null)
             options.AddRange(FuelOptions(minion, tier, setup, current, away));
+        // The placed minion already pays for every step through its current tier.
+        if (tier < minion.Upgrade.Count && tier < minion.TierDelay.Count && tier < minion.Storage.Count
+            && !IsSlayer(minion) && type != "FISHING")
+        {
+            var step = minion with { Upgrade = [minion.Upgrade[tier]] };
+            var (cost, missing, unpriced) = calculator.SetupCost(step, 1, MinionBuyMode.InstaBuy);
+            if (cost > 0 && missing.Count == 0 && unpriced.Count == 0 && Run(minion, tier + 1, setup, away) is { } next)
+                options.Add(Option("tier", $"{type}_GENERATOR_{tier + 1}", $"tier {tier + 1}", null, cost, next, current, false));
+        }
         options.AddRange(UpgradeOptions(minion, tier, setup, current, away));
         options.AddRange(ShippingOptions(minion, tier, setup, current, away));
         return options.Where(o => o.DeltaCoinsPerHour > 0).OrderByDescending(o => o.DeltaCoinsPerHour).Take(MaxOptions).ToList();
@@ -189,7 +198,7 @@ public class MinionSetupEvaluator
 
     private IReadOnlyList<MinionReplacement> Replacements(MinionService.Minion minion, int tier, Setup setup, Outcome current, double away)
     {
-        var candidates = minions.Values.Where(m => m.Name != minion.Name && !IsSlayer(m) && tier <= m.TierDelay.Count && tier <= m.Storage.Count);
+        var candidates = minions.Values.Where(m => m.Name != minion.Name && m.Name != "Fishing Minion" && !IsSlayer(m) && tier <= m.TierDelay.Count && tier <= m.Storage.Count);
         return candidates.Select(other => Replacement(other, tier, setup, current, away)).OfType<MinionReplacement>()
             .OrderByDescending(r => r.DeltaCoinsPerHour).Take(MaxReplacements).ToList();
     }
@@ -231,7 +240,18 @@ public class MinionSetupEvaluator
         var kind = upgrades.Select(u => u.Compaction).DefaultIfEmpty(MinionCompactionKind.None).Max();
         var shaped = Compact(WithExtraProducts(minion, upgrades), kind);
         var outlook = calculator.Evaluate(shaped, tier, query);
-        return outlook == null ? null : new Outcome(outlook.CoinsPerDay / 24, outlook.SecondsToFill / 3600, outlook.StorageLimited, fuelPrice == null);
+        if (outlook == null)
+            return null;
+        var fillHours = outlook.SecondsToFill / 3600;
+        // The average rate gives the total over a visit, but fuel burns at the start of it.
+        if (fuel?.DurationHours is { } duration)
+        {
+            var baseSpeed = 1 + upgrades.Sum(u => u.SpeedBoost);
+            var activeRate = (baseSpeed + fuel.SpeedFor(minion.Type)) * fuel.OutputMultiplier;
+            var work = fillHours * (1 + query.SpeedBoost) * query.OutputMultiplier;
+            fillHours = work <= duration * activeRate ? work / activeRate : duration + (work - duration * activeRate) / baseSpeed;
+        }
+        return new Outcome(outlook.CoinsPerDay / 24, fillHours, outlook.StorageLimited, fuelPrice == null);
     }
 
     /// <summary>One item per visit, and an item that burns longer than the away time is not replaced at the next visit: <c>max(duration, away)</c>.</summary>

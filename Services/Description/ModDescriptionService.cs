@@ -369,18 +369,26 @@ public partial class ModDescriptionService : IDisposable
     /// <param name="position"></param>
     /// <param name="heldSlot">index into <paramref name="items"/> of the held item, null when unknown</param>
     /// <param name="receivedAt">when the upload arrived, keeps updates ordered; defaults to now</param>
-    public void ProduceInventory(string chestName, string playerId, string userId, List<Item> items, BlockPos position = null, int? heldSlot = null, DateTime? receivedAt = null)
+    /// <param name="profileTab">Optional profile line captured with a Bazaar orders or storage view.</param>
+    public void ProduceInventory(string chestName, string playerId, string userId, List<Item> items, BlockPos position = null, int? heldSlot = null, DateTime? receivedAt = null, string? profileTab = null)
     {
-        stateService.Produce(playerId, BuildInventoryUpdate(chestName, userId, items, position, heldSlot, receivedAt));
+        stateService.Produce(playerId, BuildInventoryUpdate(chestName, userId, items, position, heldSlot, receivedAt, profileTab));
         logger.LogInformation("produced state update " + playerId + " " + chestName);
     }
 
-    private static UpdateMessage BuildInventoryUpdate(string chestName, string? userId, List<Item> items, BlockPos position, int? heldSlot, DateTime? receivedAt)
+    private static bool CarriesProfileTab(string? title)
+        => title is "Your Bazaar Orders" or "Co-op Bazaar Orders" or "Chest" or "Large Chest" or "Chest Storage" or "Medium Shelves"
+            || (title != null && (title.StartsWith("Ender Chest", StringComparison.Ordinal) || title.Contains("Backpack (Slot")
+                || title.Contains("Chest+") || title.Contains("Huntaxe") || title.StartsWith("Hunting Toolkit", StringComparison.Ordinal)));
+
+    private static UpdateMessage BuildInventoryUpdate(string chestName, string? userId, List<Item> items, BlockPos position, int? heldSlot, DateTime? receivedAt, string? profileTab)
     {
         var uploadTime = receivedAt ?? DateTime.UtcNow;
         return new()
         {
             Kind = UpdateMessage.UpdateKind.INVENTORY,
+            Tab = CarriesProfileTab(chestName) && profileTab is { Length: <= 96 }
+                && profileTab.StartsWith("Profile: ", StringComparison.Ordinal) ? [profileTab] : null,
             Chest = new ChestView
             {
                 Name = chestName,

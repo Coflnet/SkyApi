@@ -97,6 +97,24 @@ public class ModDescriptionServiceTests
         produced.Chest.Items.Should().HaveCount(2);
     }
 
+    [TestCase("Your Bazaar Orders", true)]
+    [TestCase("Co-op Bazaar Orders", true)]
+    [TestCase("Ender Chest (2/9)", true)]
+    [TestCase("Large Backpack (Slot #3)", true)]
+    [TestCase("Chest", true)]
+    [TestCase("Hunting Toolkit", true)]
+    [TestCase("Inventory", false)]
+    public void OnlyOrdersAndStorageCarryTheProfileLine(string title, bool expected)
+    {
+        UpdateMessage produced = null;
+        stateUpdates.Setup(s => s.Produce("player", It.IsAny<UpdateMessage>())).Callback<string, UpdateMessage>((_, m) => produced = m);
+        service.ProduceInventory(new InventoryData
+        {
+            ChestName = title, FullInventoryNbt = TwoSlotInventoryNbt(), ProfileTab = "Profile: Kiwi"
+        }, "player", "user");
+        Assert.That(produced.Tab, Is.EqualTo(expected ? new[] { "Profile: Kiwi" } : null));
+    }
+
     [Test]
     public void HeldSlot_SurvivesTheStateUpdateSerialization()
     {

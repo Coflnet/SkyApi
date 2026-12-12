@@ -83,20 +83,21 @@ public class MinionController : ControllerBase
         };
 
         MinionMarket snapshot;
+        DateTime readAt;
         try
         {
-            (snapshot, _, _) = await market.Get(HttpContext.RequestAborted);
+            (snapshot, _, readAt) = await market.Get(HttpContext.RequestAborted);
         }
         catch (MinionMarketUnavailableException)
         {
             return PricesUnavailable();
         }
         var calculator = new MinionCalculator(snapshot.Prices, snapshot.Experience, snapshot.Compaction);
-        var ranked = calculator.Rank(minions.MinionData.Values, query)
+        var ranked = calculator.Rank(minions.MinionData.Values.Where(m => m.Name != "Fishing Minion"), query)
             .Take(Math.Clamp(limit, 1, 100))
             .Select(Describe)
             .ToList();
-        return new MinionRankingResponse(ranked, DateTime.UtcNow);
+        return new MinionRankingResponse(ranked, readAt);
     }
 
     private ObjectResult PricesUnavailable() => StatusCode(StatusCodes.Status503ServiceUnavailable, "minion prices are unavailable");

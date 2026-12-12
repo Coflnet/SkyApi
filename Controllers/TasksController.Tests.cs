@@ -1,12 +1,15 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using System.Threading.Tasks;
 using AwesomeAssertions;
 using Coflnet.Sky.Api.Controller;
 using Coflnet.Sky.Api.Models.Tasks;
 using Coflnet.Sky.Api.Services.Tasks;
 using Coflnet.Sky.Core;
+using Coflnet.Sky.Api.Services.Tasks.Setups;
+using Coflnet.Sky.Api.Services.Tasks.Setups.Acquisition;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Moq;
@@ -22,6 +25,41 @@ public class TasksControllerTests
     {
         ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
     };
+
+    [Test]
+    public async Task GearResaleUsesPublicItemIdsAndPricesEachSupportedVariantOnce()
+    {
+        var acquisition = new Mock<IGearAcquisitionService>(MockBehavior.Strict);
+        acquisition.Setup(a => a.GetAsync(It.Is<GearPetSpec>(p => p.Type == "SCATHA" && p.Level == 100 && p.Tier == "MYTHIC"), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new AcquisitionResult(new DirectPurchase("id", 12, "click"), null, null, null, null, default));
+        var details = new ItemDetails(null);
+        details.TagLookup["PET_SCATHA"] = 1;
+        details.TagLookup["FAILED"] = 2;
+        var resale = new Mock<IItemResaleService>(MockBehavior.Strict);
+        Dictionary<string, string> filters = new() { ["Rarity"] = "MYTHIC", ["PetLevel"] = "100" };
+        var price = new ItemResaleQuote("PET_SCATHA", 10, 9, 8, null, null, null, 1, StabilityLabel.Stable);
+        resale.Setup(r => r.GetQuoteAsync("PET_SCATHA", filters, TimeSpan.FromSeconds(1), It.IsAny<CancellationToken>())).ReturnsAsync(price);
+        resale.Setup(r => r.GetQuoteAsync("FAILED", null, TimeSpan.FromSeconds(1), It.IsAny<CancellationToken>())).ReturnsAsync(price with { Degraded = true });
+        var pet = new GearResaleItem("PET_SCATHA", filters);
+        var controller = Create(null);
+        var result = await controller.GearResale([pet, new("PET_SCATHA", new() { ["PetLevel"] = "1" }), new("UNKNOWN", null), new("FAILED", null), pet],
+            details, resale.Object, acquisition.Object, default);
+        var missing = new GearResaleQuote(null, null);
+        var quoted = new GearResaleQuote(12, 8);
+        Assert.That(((OkObjectResult)result.Result).Value, Is.EqualTo(new[] { quoted, missing, missing, new GearResaleQuote(10, null), quoted }));
+        resale.Verify(r => r.GetQuoteAsync("PET_SCATHA", filters, TimeSpan.FromSeconds(1), It.IsAny<CancellationToken>()), Times.Once);
+        resale.Setup(r => r.GetQuoteAsync("PET_SCATHA", filters, TimeSpan.FromSeconds(1), It.IsAny<CancellationToken>()))
+            .Returns(new TaskCompletionSource<ItemResaleQuote>().Task);
+        var partial = await controller.GearResale([pet, new("FAILED", null)], details, resale.Object, acquisition.Object, default);
+        Assert.That(((OkObjectResult)partial.Result).Value, Is.EqualTo(new[] { new GearResaleQuote(12, null), new GearResaleQuote(10, null) }));
+        acquisition.Setup(a => a.GetAsync(It.Is<GearPetSpec>(p => p.Type == "BAL" && p.Level == 100 && p.Tier == null), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new AcquisitionResult(new DirectPurchase("id", 7, "click"), null, null, null, null, default));
+        details.TagLookup["PET_BAL"] = 3;
+        var mixed = await controller.GearResale([new("PET_BAL", new() { ["PetLevel"] = "100" })], details, resale.Object, acquisition.Object, default);
+        Assert.That(((OkObjectResult)mixed.Result).Value, Is.EqualTo(new[] { new GearResaleQuote(7, null) }));
+        var oversized = await controller.GearResale(Enumerable.Repeat(pet, 65).ToList(), details, resale.Object, acquisition.Object, default);
+        Assert.That(oversized.Result, Is.InstanceOf<BadRequestResult>());
+    }
 
     [Test]
     public async Task GetAll_Unavailable_Returns503()
