@@ -18,7 +18,7 @@ public record MinionMarket(
 /// Modelling decisions (all UNVERIFIED against the game, see <see cref="MinionSetupData"/>):
 /// the player collects every <c>awayHours</c> and refuels then, so a fuel burning shorter than that only boosts the share
 /// <c>duration / awayHours</c> of the time and costs one item per <c>max(duration, awayHours)</c>; a worn compactor always compacts,
-/// so the minion is valued as selling the compacted form only (a block is worth its parts, the Super Compactor sells the enchanted
+/// so the minion sells compacted batches and the remainder (a block is worth its parts, the Super Compactor sells complete enchanted
 /// forms at their market price like the ranking endpoint). A worn fuel the data does not know is never swapped (no fuel options),
 /// a worn Inferno fuel makes the figure unreliable like a Soulflow engine.
 /// </summary>
@@ -47,7 +47,7 @@ public class MinionSetupEvaluator
 
     /// <summary>
     /// The prices extended by the block forms, each worth the sum of its parts. A block of an item without a price gets none: the
-    /// compacted product then carries nine times the npc price of the raw item (see <see cref="Compact"/>).
+    /// compacted product then carries nine times the npc price of the raw item.
     /// </summary>
     private Dictionary<string, MinionItemPrice> WithBlockPrices(IReadOnlyDictionary<string, MinionItemPrice> prices)
     {
@@ -238,8 +238,13 @@ public class MinionSetupEvaluator
             AllowCompaction = false,
         };
         var kind = upgrades.Select(u => u.Compaction).DefaultIfEmpty(MinionCompactionKind.None).Max();
-        var shaped = Compact(WithExtraProducts(minion, upgrades), kind);
-        var outlook = calculator.Evaluate(shaped, tier, query);
+        var steps = kind switch
+        {
+            MinionCompactionKind.Enchanted => market.Compaction,
+            MinionCompactionKind.Blocks => blockSteps,
+            _ => null
+        };
+        var outlook = calculator.EvaluateSetup(WithExtraProducts(minion, upgrades), tier, query, steps);
         if (outlook == null)
             return null;
         var fillHours = outlook.SecondsToFill / 3600;
@@ -262,28 +267,16 @@ public class MinionSetupEvaluator
         return price.Value * 24 / Math.Max(hours, away);
     }
 
-    /// <summary>
-    /// The minion as a worn compactor sees it: every product with a compacted form is replaced by that form (storage counts the
-    /// stored items, so <c>1/amount</c> per harvest), worth <c>amount</c> times the npc price of the raw item when the form has no price.
-    /// </summary>
-    private MinionService.Minion Compact(MinionService.Minion minion, MinionCompactionKind kind)
-    {
-        if (kind == MinionCompactionKind.None)
-            return minion;
-        var steps = kind == MinionCompactionKind.Enchanted ? market.Compaction : blockSteps;
-        var products = minion.Products.Select(p => p.Tag != null && steps.TryGetValue(p.Tag, out var step) ? Folded(p, step) : p).ToList();
-        return minion with { Products = products };
-    }
-
-    private static MinionService.Product Folded(MinionService.Product product, MinionCompaction step)
-        => new(product.ItemName, product.PerTime / step.Amount, product.NpcPrice * step.Amount, product.Exp, product.ExpType) { Tag = step.Tag };
-
     private MinionService.Minion WithExtraProducts(MinionService.Minion minion, IReadOnlyList<MinionUpgradeEffect> upgrades)
     {
         var extras = upgrades.Where(u => u.ExtraProductTag != null)
             .Select(u => new MinionService.Product(u.Name, u.ExtraPerHarvest, npcPrices.GetValueOrDefault(u.ExtraProductTag!), null, null) { Tag = u.ExtraProductTag })
             .ToList();
-        return extras.Count == 0 ? minion : minion with { Products = minion.Products.Concat(extras).ToList() };
+        return extras.Count == 0 ? minion : minion with
+        {
+            Products = minion.Products.Concat(extras).GroupBy(p => p.Tag)
+                .Select(g => g.First() with { PerTime = g.Sum(p => p.PerTime) }).ToList()
+        };
     }
 
     private static bool Applies(MinionUpgradeEffect upgrade, MinionService.Minion minion)
