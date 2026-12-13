@@ -142,6 +142,29 @@ namespace Coflnet.Sky.Api.Controller
         }
 
         /// <summary>
+        /// Accepts a full guid (normalized to "N") or the short uid form of <see cref="AuctionService.GetUuid"/> (16 or 17 hex chars, kept as is).
+        /// The archive only understands full guids, so <paramref name="isFullGuid"/> tells whether it may be asked.
+        /// Everything else is rejected so <see cref="AuctionService.GetId"/> can't throw on garbage.
+        /// </summary>
+        private static bool TryNormalizeAuctionId(string auctionUuid, out string normalized, out bool isFullGuid)
+        {
+            normalized = null;
+            isFullGuid = false;
+            if (auctionUuid == null)
+                return false;
+            if (Guid.TryParse(auctionUuid, out var uuid))
+            {
+                normalized = uuid.ToString("N");
+                isFullGuid = true;
+                return true;
+            }
+            if (auctionUuid.Length is not (16 or 17) || !auctionUuid.All(Uri.IsHexDigit))
+                return false;
+            normalized = auctionUuid;
+            return true;
+        }
+
+        /// <summary>
         /// Retrieve details of a specific auction
         /// </summary>
         /// <param name="auctionUuid">The uuid of the auction you want the details for</param>
@@ -155,15 +178,14 @@ namespace Coflnet.Sky.Api.Controller
         [ProducesResponseType(typeof(ErrorResponse), StatusCodes.Status404NotFound)]
         public async Task<ActionResult<EnchantColorMapper.ColorSaveAuction>> getAuctionDetails(string auctionUuid)
         {
-            if (!Guid.TryParse(auctionUuid, out var uuid))
+            if (!TryNormalizeAuctionId(auctionUuid, out var normalizedUuid, out var isFullGuid))
                 return BadRequest(new ErrorResponse { Slug = "invalid_auction_uuid", Message = "The auction UUID is invalid" });
-            var normalizedUuid = uuid.ToString("N");
             var uid = auctionService.GetId(normalizedUuid);
             var result = await context.Auctions.Where(a => a.UId == uid)
                         .Include(a => a.Enchantments)
                         .Include(a => a.NbtData)
                         .Include(a => a.Bids).FirstOrDefaultAsync();
-            if (result == null)
+            if (result == null && isFullGuid)
             {
                 try
                 {
