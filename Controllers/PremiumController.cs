@@ -416,10 +416,7 @@ namespace Coflnet.Sky.Api.Controller
                         state?.Length ?? 0);
                     return Redirect("https://sky.coflnet.com/linkvertise/fail?reason=invalid-callback");
                 }
-                var result = await WaitForAdResult(database, GetAdResultKey(provider, state));
-                return Redirect(result
-                    ? "https://sky.coflnet.com/linkvertise/success"
-                    : "https://sky.coflnet.com/linkvertise/fail?reason=unconfirmed");
+                return await RedirectAfterLootlabsPostback(database, state);
             }
             if (string.IsNullOrEmpty(hash))
             {
@@ -470,24 +467,36 @@ namespace Coflnet.Sky.Api.Controller
                 var response = await httpClient.PostAsync(url, new StringContent(""));
                 var responseString = await response.Content.ReadAsStringAsync();
                 completed = response.IsSuccessStatusCode && IsSuccessfulLinkvertiseResponse(responseString);
-                logger.LogInformation("Linkvertise callback has valid result {result}", completed);
+                logger.LogInformation(
+                    "Linkvertise callback has valid result {result} (status {status}, response {response})",
+                    completed,
+                    (int)response.StatusCode,
+                    TruncateForLog(responseString));
             }
+            var credited = false;
             var granted = await TryCompleteAdSession(
                 completed,
                 database,
                 provider,
                 state,
                 hash,
-                userId => GrantAdReward(userId, hash));
-            if (granted)
-                return Redirect("https://sky.coflnet.com/linkvertise/success");
-            logger.LogWarning(
-                "Ad callback did not claim a session for provider {provider}; providerConfirmed={providerConfirmed}",
-                provider,
-                completed);
-            return Redirect(completed
-                ? "https://sky.coflnet.com/linkvertise/fail?reason=expired"
-                : "https://sky.coflnet.com/linkvertise/fail?reason=unconfirmed");
+                async userId => credited = await GrantAdReward(userId, hash));
+            if (!granted)
+                logger.LogWarning(
+                    "Ad callback did not claim a session for provider {provider}; providerConfirmed={providerConfirmed}",
+                    provider,
+                    completed);
+            return Redirect(GetAdCallbackRedirectUrl(completed, granted, credited));
+        }
+
+        internal static string GetAdCallbackRedirectUrl(bool providerConfirmed, bool sessionClaimed, bool credited)
+        {
+            const string failBase = "https://sky.coflnet.com/linkvertise/fail?reason=";
+            if (sessionClaimed)
+                return credited
+                    ? "https://sky.coflnet.com/linkvertise/success"
+                    : failBase + "cooldown";
+            return failBase + (providerConfirmed ? "expired" : "unconfirmed");
         }
 
         /// <summary>
@@ -520,7 +529,7 @@ namespace Coflnet.Sky.Api.Controller
 
             var database = redis.GetDatabase();
             var resultKey = GetAdResultKey("lootlabs", state);
-            if (await database.StringGetAsync(resultKey) == "success")
+            if (IsFinalAdResult(await database.StringGetAsync(resultKey)))
                 return Ok();
 
             var granted = await TryCompleteLootlabsPostback(
@@ -531,12 +540,15 @@ namespace Coflnet.Sky.Api.Controller
                 uniqueId,
                 async (userId, hash) =>
                 {
-                    await GrantAdReward(userId, hash);
-                    await database.StringSetAsync(resultKey, "success", TimeSpan.FromHours(4));
+                    var credited = await GrantAdReward(userId, hash);
+                    await database.StringSetAsync(
+                        resultKey,
+                        credited ? AdResultSuccess : AdResultCooldown,
+                        TimeSpan.FromHours(4));
                 });
             if (!granted)
             {
-                if (await database.StringGetAsync(resultKey) == "success")
+                if (IsFinalAdResult(await database.StringGetAsync(resultKey)))
                     return Ok();
                 logger.LogWarning("Lootlabs postback did not claim a pending session");
                 return BadRequest();
@@ -614,6 +626,14 @@ namespace Coflnet.Sky.Api.Controller
             }
         }
 
+        internal static string TruncateForLog(string value, int maxLength = 200)
+        {
+            if (string.IsNullOrEmpty(value))
+                return "";
+            var singleLine = value.ReplaceLineEndings(" ");
+            return singleLine.Length <= maxLength ? singleLine : singleLine[..maxLength] + "...";
+        }
+
         internal static string CreateLinkvertiseRedirect(string callback, string nonce)
         {
             const int encryptedPrefixLength = 67;
@@ -636,21 +656,98 @@ namespace Coflnet.Sky.Api.Controller
                 || reference?.StartsWith("ap-", StringComparison.Ordinal) == true)
             && timestamp > now.AddMinutes(-50);
 
+        /// <summary>
+        /// Looks at the newest transactions (a reward writes a top-up and a purchase).
+        /// The second client parameter is the offset, not the limit: passing 2 there skipped
+        /// exactly the last reward and let one user be rewarded twice within minutes.
+        /// </summary>
+        internal static async Task<bool> HasRecentAdReward(
+            ITransactionApi transactionApi,
+            string userId,
+            DateTime now)
+        {
+            var transactions = await transactionApi.TransactionUUserIdGetAsync(userId, offset: 0, limit: 10);
+            return transactions.Any(t => IsRecentAdReward(t.ProductId, t.Reference, t.TimeStamp, now));
+        }
+
         internal static RedisKey GetAdStateKey(string provider, string state) =>
             $"ad-link:state:{provider}:{state}";
 
         internal static RedisKey GetAdResultKey(string provider, string state) =>
             $"ad-link:result:{provider}:{state}";
 
-        private static async Task<bool> WaitForAdResult(IDatabase database, RedisKey resultKey)
+        /// <summary>
+        /// How long the browser return waits for the LootLabs postback. The postback can arrive a few
+        /// seconds after the browser and only marks the result once the reward is granted, which takes
+        /// several Payments calls (2-8s in production), so a short window showed legit users the fail page.
+        /// </summary>
+        internal static readonly TimeSpan AdResultWaitTime = TimeSpan.FromSeconds(25);
+        internal static readonly TimeSpan AdResultPollInterval = TimeSpan.FromMilliseconds(500);
+
+        private async Task<IActionResult> RedirectAfterLootlabsPostback(IDatabase database, string state)
         {
-            for (var attempt = 0; attempt < 10; attempt++)
+            var aborted = HttpContext.RequestAborted;
+            var result = await WaitForAdResult(
+                database,
+                GetAdResultKey("lootlabs", state),
+                interval => Task.Delay(interval, aborted),
+                aborted);
+            logger.LogInformation("Lootlabs browser return result {result}", result);
+            if (result == AdResultSuccess)
+                return Redirect("https://sky.coflnet.com/linkvertise/success");
+            if (result == AdResultCooldown)
+                return Redirect("https://sky.coflnet.com/linkvertise/fail?reason=cooldown");
+            // still open = the postback never claimed the session; otherwise unknown state or a slow grant
+            var sessionStillOpen = await database.KeyExistsAsync(GetAdStateKey("lootlabs", state));
+            logger.LogWarning(
+                "Lootlabs browser return not confirmed within {seconds}s; sessionStillOpen={sessionStillOpen}",
+                AdResultWaitTime.TotalSeconds,
+                sessionStillOpen);
+            return Redirect("https://sky.coflnet.com/linkvertise/fail?reason=unconfirmed");
+        }
+
+        internal const string AdResultSuccess = "success";
+        internal const string AdResultCooldown = "cooldown";
+
+        internal static bool IsFinalAdResult(RedisValue value) =>
+            value == AdResultSuccess || value == AdResultCooldown;
+
+        /// <summary>
+        /// Polls for the postback result; returns "success", "cooldown" or null when nothing arrived
+        /// in time or the client disconnected.
+        /// </summary>
+        internal static async Task<string> WaitForAdResult(
+            IDatabase database,
+            RedisKey resultKey,
+            Func<TimeSpan, Task> delay,
+            CancellationToken cancellationToken = default)
+        {
+            var attempts = (int)(AdResultWaitTime / AdResultPollInterval);
+            for (var attempt = 0; attempt < attempts; attempt++)
             {
-                if (await database.StringGetAsync(resultKey) == "success")
-                    return true;
-                await Task.Delay(500);
+                var result = await database.StringGetAsync(resultKey);
+                if (IsFinalAdResult(result))
+                    return result.ToString();
+                if (!await TryDelay(delay, cancellationToken))
+                    return null;
             }
-            return false;
+            var last = await database.StringGetAsync(resultKey);
+            return IsFinalAdResult(last) ? last.ToString() : null;
+        }
+
+        private static async Task<bool> TryDelay(Func<TimeSpan, Task> delay, CancellationToken cancellationToken)
+        {
+            if (cancellationToken.IsCancellationRequested)
+                return false;
+            try
+            {
+                await delay(AdResultPollInterval);
+                return true;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return false;
+            }
         }
 
         internal static async Task<bool> TryCompleteAdSession(
@@ -739,15 +836,14 @@ namespace Coflnet.Sky.Api.Controller
             return request;
         }
 
-        private async Task GrantAdReward(string userId, string hash)
+        /// <summary>Returns false when nothing was credited because of the ad reward cooldown.</summary>
+        private async Task<bool> GrantAdReward(string userId, string hash)
         {
-            var transactions = await transactionApi.TransactionUUserIdGetAsync(userId, 2);
-            if (transactions.Any(t => IsRecentAdReward(
-                    t.ProductId,
-                    t.Reference,
-                    t.TimeStamp,
-                    DateTime.UtcNow)))
-                return;
+            if (await HasRecentAdReward(transactionApi, userId, DateTime.UtcNow))
+            {
+                logger.LogInformation("Skipping ad reward for {userId}, one was granted recently", userId);
+                return false;
+            }
 
             logger.LogInformation("Granting ad reward to session user {userId}", userId);
             await topUpApi.TopUpCustomPostAsync(userId, new CustomTopUp()
@@ -761,6 +857,7 @@ namespace Coflnet.Sky.Api.Controller
                 "starter_premium-hour",
                 "ap-" + hash,
                 1);
+            return true;
         }
 
         /// <summary>
