@@ -31,6 +31,24 @@ namespace SkyApi.Services.Description;
 public class ModDescriptionServiceTests
 {
 
+    [Test]
+    public void KatTooltipUsesTheQuotedLevelAndAllIngredients()
+    {
+        var pet = new SaveAuction { Tag = "PET_SNAIL", ItemName = "§7[Lvl 23] §5Snail", Tier = Tier.EPIC };
+        var data = new DataContainer
+        {
+            katUpgradeCost = new() { [(pet.Tag, pet.Tier)] = new() { Cost = 250_000, Material = "ENCHANTED_RED_SAND",
+                Amount = 128, Material2 = "BURNING_EYE", Amount2 = 64 } },
+            bazaarPrices = ImmutableDictionary<string, ItemPrice>.Empty.Add("ENCHANTED_RED_SAND", new() { BuyPrice = 100 })
+        };
+        var line = new System.Text.StringBuilder();
+        ModDescriptionService.AddKatUpgradeCost(pet, line, data);
+        line.Length.Should().Be(0);
+        data.bazaarPrices = data.bazaarPrices.Add("BURNING_EYE", new() { BuyPrice = 500 });
+        ModDescriptionService.AddKatUpgradeCost(pet, line, data);
+        line.ToString().Should().EndWith(ModDescriptionService.FormatPriceShort(232_750 + 12_800 + 32_000));
+    }
+
     [TestCase("{}", false)]
     [TestCase("{\"forceGoalRefresh\":true}", true)]
     [TestCase("{\"forceGoalRefresh\":false}", false)]
@@ -95,6 +113,24 @@ public class ModDescriptionServiceTests
 
         produced.Chest.HeldSlot.Should().Be(heldSlot);
         produced.Chest.Items.Should().HaveCount(2);
+    }
+
+    [TestCase("Your Bazaar Orders", true)]
+    [TestCase("Co-op Bazaar Orders", true)]
+    [TestCase("Ender Chest (2/9)", true)]
+    [TestCase("Large Backpack (Slot #3)", true)]
+    [TestCase("Chest", true)]
+    [TestCase("Hunting Toolkit", true)]
+    [TestCase("Inventory", false)]
+    public void OnlyOrdersAndStorageCarryTheProfileLine(string title, bool expected)
+    {
+        UpdateMessage produced = null;
+        stateUpdates.Setup(s => s.Produce("player", It.IsAny<UpdateMessage>())).Callback<string, UpdateMessage>((_, m) => produced = m);
+        service.ProduceInventory(new InventoryData
+        {
+            ChestName = title, FullInventoryNbt = TwoSlotInventoryNbt(), ProfileTab = "Profile: Kiwi"
+        }, "player", "user");
+        Assert.That(produced.Tab, Is.EqualTo(expected ? new[] { "Profile: Kiwi" } : null));
     }
 
     [Test]

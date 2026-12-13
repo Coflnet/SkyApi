@@ -15,6 +15,7 @@ namespace Coflnet.Sky.Api.Services.Tasks.Setups;
 public interface IItemResaleService
 {
     Task<ItemResaleQuote> GetQuoteAsync(string tag, IReadOnlyDictionary<string, string> priceFilters = null, CancellationToken cancellationToken = default);
+    Task<ItemResaleQuote> GetQuoteAsync(string tag, IReadOnlyDictionary<string, string> priceFilters, TimeSpan maxWait, CancellationToken cancellationToken);
 }
 
 /// <summary>Seam over the price database so the service can be tested without it</summary>
@@ -95,11 +96,14 @@ public class ItemResaleService : IItemResaleService
         this.quoteDeadline = quoteDeadline ?? DefaultQuoteDeadline;
     }
 
-    public async Task<ItemResaleQuote> GetQuoteAsync(string tag, IReadOnlyDictionary<string, string> priceFilters = null, CancellationToken cancellationToken = default)
+    public Task<ItemResaleQuote> GetQuoteAsync(string tag, IReadOnlyDictionary<string, string> priceFilters = null, CancellationToken cancellationToken = default)
+        => GetQuoteAsync(tag, priceFilters, quoteDeadline, cancellationToken);
+
+    public async Task<ItemResaleQuote> GetQuoteAsync(string tag, IReadOnlyDictionary<string, string> priceFilters, TimeSpan maxWait, CancellationToken cancellationToken)
     {
         var filters = priceFilters?.ToDictionary(p => p.Key, p => p.Value) ?? new Dictionary<string, string>();
         var key = Key(tag, filters);
-        using var timeout = new CancellationTokenSource(quoteDeadline, time);
+        using var timeout = new CancellationTokenSource(maxWait, time);
         using var linked = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken, timeout.Token);
         try
         {

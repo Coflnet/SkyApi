@@ -96,6 +96,10 @@ namespace Coflnet.Sky.Api.Helper
 
                 return AuthenticateResult.Success(ticket);
             }
+            catch (CoflnetException ex) when (ex.Slug == "invalid_token")
+            {
+                return AuthenticateResult.Fail("Invalid token");
+            }
             catch (Exception ex)
             {
                 Logger.LogError(ex, "Error validating token");

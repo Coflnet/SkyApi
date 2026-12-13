@@ -150,24 +150,40 @@ namespace Coflnet.Sky.Api.Controller
         [HttpGet]
         //[ResponseCache(Duration = 120, Location = ResponseCacheLocation.Any, NoStore = false)]
         [CacheControl(120)]
-        public async Task<EnchantColorMapper.ColorSaveAuction> getAuctionDetails(string auctionUuid)
+        [ProducesResponseType(typeof(EnchantColorMapper.ColorSaveAuction), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ErrorResponse), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ErrorResponse), StatusCodes.Status404NotFound)]
+        public async Task<ActionResult<EnchantColorMapper.ColorSaveAuction>> getAuctionDetails(string auctionUuid)
         {
-            var uid = auctionService.GetId(auctionUuid);
+            if (!Guid.TryParse(auctionUuid, out var uuid))
+                return BadRequest(new ErrorResponse { Slug = "invalid_auction_uuid", Message = "The auction UUID is invalid" });
+            var normalizedUuid = uuid.ToString("N");
+            var uid = auctionService.GetId(normalizedUuid);
             var result = await context.Auctions.Where(a => a.UId == uid)
                         .Include(a => a.Enchantments)
                         .Include(a => a.NbtData)
                         .Include(a => a.Bids).FirstOrDefaultAsync();
             if (result == null)
             {
-                // check archive
-                var archived = await auctionApi.ApiAuctionUuidGetWithHttpInfoAsync(auctionUuid);
-                if (archived.StatusCode == System.Net.HttpStatusCode.OK)
+                try
                 {
-                    result = JsonConvert.DeserializeObject<ApiSaveAuction>(archived.RawContent);
-                    logger.LogInformation($"Got auction {auctionUuid} from archive");
+                    var archived = await auctionApi.ApiAuctionUuidGetWithHttpInfoAsync(normalizedUuid);
+                    if (archived.StatusCode == System.Net.HttpStatusCode.OK)
+                    {
+                        result = JsonConvert.DeserializeObject<ApiSaveAuction>(archived.RawContent);
+                        logger.LogInformation("Got auction {AuctionUuid} from archive", auctionUuid);
+                    }
+                    else if (archived.StatusCode != System.Net.HttpStatusCode.NotFound)
+                        throw new Coflnet.Sky.Auctions.Client.Client.ApiException((int)archived.StatusCode, "Unexpected status from the auction archive");
+                }
+                catch (Coflnet.Sky.Auctions.Client.Client.ApiException e) when (e.ErrorCode == StatusCodes.Status404NotFound)
+                {
+                    // The generated client throws for a missing archive entry.
                 }
             }
-            if (result != null && string.IsNullOrEmpty(result.ItemName))
+            if (result == null)
+                return NotFound(new ErrorResponse { Slug = "auction_not_found", Message = $"The auction {auctionUuid} could not be found" });
+            if (string.IsNullOrEmpty(result.ItemName))
                 result.ItemName = ItemDetails.TagToName(result.Tag);
             if (activeReplica != null && hintService != null && activeReplica.Set.TryGet(uid, out var active))
                 hintService.HintSeller(active);
@@ -601,14 +617,89 @@ namespace Coflnet.Sky.Api.Controller
         /// <exception cref="CoflnetException"></exception>
         [Route("auctions/tag/{itemTag}/archive/export")]
         [HttpPost]
-        public async Task<Auctions.Client.Model.ExportRequest> RequestExport(string itemTag, [FromBody] ExportRequestCreate request)
+        public async Task<ArchiveExportSummary> RequestExport(string itemTag, [FromBody] ExportRequestCreate request)
         {
             await AssertArchiveAccess(request.Filters);
             var mapped = mapper.Map<Auctions.Client.Model.ExportRequest>(request);
             mapped.ItemTag = itemTag;
+            mapped.Columns = request.FullAuctions ? new List<string> { ArchiveExportSummary.FullColumnsPreset } : null;
             var user = await premiumTierService.GetUserOrDefault(this);
             mapped.ByEmail = user.Email;
-            return await exportApi.ExportPostAsync(mapped);
+            return ArchiveExportSummary.From(await FromExportService(() => exportApi.ExportPostAsync(mapped)));
+        }
+
+        /// <summary>
+        /// The archive exports of the signed-in user, newest first: waiting and running ones, and finished ones for 7 days, with a download
+        /// link while the file is available. Needs a login, no premium (an export stays downloadable after premium ran out).
+        /// </summary>
+        /// <returns></returns>
+        /// <exception cref="CoflnetException">not_logged_in</exception>
+        [Route("auctions/archive/exports")]
+        [HttpGet]
+        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+        public async Task<List<ArchiveExportSummary>> GetArchiveExports()
+        {
+            var user = await RequireUser("see your exports");
+            var jobs = await FromExportService(() => exportApi.ExportJobsEmailGetAsync(user.Email));
+            return ArchiveExportSummary.Visible(jobs, time.GetUtcNow().UtcDateTime);
+        }
+
+        /// <summary>
+        /// Stops a waiting or running archive export of the signed-in user.
+        /// </summary>
+        /// <param name="jobId">Id of the export</param>
+        /// <returns></returns>
+        /// <exception cref="CoflnetException">not_logged_in, or not_found / not_abortable from the export service</exception>
+        [Route("auctions/archive/exports/{jobId:guid}/abort")]
+        [HttpPost]
+        public async Task AbortArchiveExport(Guid jobId)
+        {
+            var user = await RequireUser("stop an export");
+            await FromExportService(async () =>
+            {
+                await exportApi.ExportJobsEmailJobIdAbortPostAsync(user.Email, jobId);
+                return true;
+            });
+        }
+
+        /// <summary>
+        /// Rejections of the export service (too_many_exports, invalid_filter, not_found ...) become a <see cref="CoflnetException"/>,
+        /// so the user gets a 400 with the service's slug and message instead of an internal error.
+        /// </summary>
+        internal static async Task<T> FromExportService<T>(Func<Task<T>> call)
+        {
+            try
+            {
+                return await call();
+            }
+            catch (Auctions.Client.Client.ApiException e) when (e.ErrorCode is >= 400 and < 500 && ReadServiceError(e.ErrorContent) is { } error)
+            {
+                throw new CoflnetException(error.slug, error.message);
+            }
+        }
+
+        internal static (string slug, string message)? ReadServiceError(object content)
+        {
+            try
+            {
+                var body = Newtonsoft.Json.Linq.JObject.Parse(content?.ToString() ?? "");
+                var slug = body.GetValue("slug", StringComparison.OrdinalIgnoreCase)?.ToString();
+                if (string.IsNullOrWhiteSpace(slug))
+                    return null;
+                return (slug, body.GetValue("message", StringComparison.OrdinalIgnoreCase)?.ToString() ?? slug);
+            }
+            catch (JsonException)
+            {
+                return null;
+            }
+        }
+
+        private async Task<GoogleUser> RequireUser(string action)
+        {
+            var user = await premiumTierService.GetUserOrDefault(this);
+            if (string.IsNullOrEmpty(user?.Email))
+                throw new CoflnetException("not_logged_in", $"Please log in to {action}");
+            return user;
         }
 
         /// <summary>

@@ -27,6 +27,28 @@ namespace Coflnet.Sky.Api.Services.Description.Tests;
 /// <summary>Contains trade information display tests.</summary>
 public class TradeInfoDisplayTests
 {
+    /// <summary>Reads both formatted and plain coin amounts and handles a missing amount.</summary>
+    [TestCase(" coins", 0)]
+    [TestCase("1 coins", 1)]
+    [TestCase("§61.5k coins", 1500)]
+    [TestCase("§6§l1.5k coins", 1500)]
+    public void Apply_ReadsCoinAmounts(string name, int amount)
+    {
+        using var modService = CreateModService();
+        var data = new DataContainer
+        {
+            inventory = new InventoryDataWithSettings { Settings = new DescriptionSetting() },
+            Items = [new Item { ItemName = name }],
+            PriceEst = [null],
+            mods = Enumerable.Range(0, 40).Select(_ => new List<DescModification>()).ToList(),
+            modService = modService
+        };
+
+        new TradeInfoDisplay().Apply(data);
+
+        data.mods[39].Should().Contain(line => line.Value == $"Send value: {modService.FormatNumber(amount)}");
+    }
+
     /// <summary>Applies lowball mode builds readable breakdown with ai estimate and settings commands.</summary>
     [Test]
     public void Apply_LowballMode_BuildsReadableBreakdownWithAiEstimateAndSettingsCommands()

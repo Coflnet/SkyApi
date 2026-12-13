@@ -9,4 +9,6 @@ public class ExportRequestCreate
     public Dictionary<string, string> Filters { get; set; }
     /// <summary>Gets or sets the discord webhook url.</summary>
     public string DiscordWebhookUrl { get; set; }
+    /// <summary>Export full auctions (every bid, enchantments, flattened nbt and the item bytes) instead of the summary columns, like the bazaar's full order book. Counts double toward the 4 exports a user may have queued.</summary>
+    public bool FullAuctions { get; set; }
 }

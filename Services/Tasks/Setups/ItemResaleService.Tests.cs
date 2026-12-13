@@ -319,6 +319,21 @@ public class ItemResaleServiceTests
     }
 
     [Test]
+    public async Task ShortQuoteBudgetKeepsTheBuyPriceWhileSharedHistoryLoads()
+    {
+        var gates = GateHistory();
+        var budget = TimeSpan.FromSeconds(1);
+        var pending = service.GetQuoteAsync("ITEM", null, budget, default);
+        await Eventually(() => Count(gates) == 1);
+        clock.Advance(budget);
+        var partial = await pending;
+        partial.Buy.Should().Be(1_000_000);
+        partial.Degraded.Should().BeTrue();
+        gates.Single().SetResult(History());
+        (await service.GetQuoteAsync("ITEM")).Degraded.Should().BeFalse();
+    }
+
+    [Test]
     public async Task DeadlineHistory_FailureIsNotRetriedButQuoteStillDegrades()
     {
         source.Setup(s => s.GetHistoryAsync("ITEM", It.IsAny<DateTime>(), It.IsAny<DateTime>(), It.IsAny<Dictionary<string, string>>()))

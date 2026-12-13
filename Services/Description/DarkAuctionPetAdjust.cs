@@ -14,11 +14,14 @@ public class DarkAuctionPetAdjust : ICustomModifier
     /// <inheritdoc/>
     public void Modify(ModDescriptionService.PreRequestContainer preRequest)
     {
-        if (!preRequest.inventory.ChestName.Contains("- Round"))
+        const int petSlot = 4;
+        if (preRequest.inventory?.ChestName?.Contains("- Round") != true || preRequest.auctionRepresent is not { Count: > petSlot } auctions)
             return;
-        if (!preRequest.auctionRepresent[4].auction.FlatenedNBT.TryGetValue("exp", out var prevExp))
+        var pet = auctions[petSlot].auction;
+        var attributes = pet?.FlatenedNBT;
+        if (attributes == null || !attributes.TryGetValue("exp", out var prevExp))
             return;
-        preRequest.auctionRepresent[4].auction.FlatenedNBT["exp"] = "0";
-        Console.WriteLine($"Dark auction pet exp reset from {prevExp} to 0 on {preRequest.inventory.ChestName} {preRequest.auctionRepresent[4].auction.ItemName}");
+        attributes["exp"] = "0";
+        Console.WriteLine($"Dark auction pet exp reset from {prevExp} to 0 on {preRequest.inventory.ChestName} {pet.ItemName}");
     }
 }

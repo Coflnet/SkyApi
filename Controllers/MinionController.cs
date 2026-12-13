@@ -2,11 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
-using Coflnet.Sky.Bazaar.Client.Api;
 using Coflnet.Sky.Commands.Shared;
 using Coflnet.Sky.Api.Services;
-using Coflnet.Sky.Core.Services;
-using Coflnet.Sky.Sniper.Client.Api;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 
 namespace Coflnet.Sky.Api.Controller;
@@ -29,20 +27,13 @@ public class MinionController : ControllerBase
     private const double EnchantedHopperShare = 0.7;
 
     private readonly MinionService minions;
-    private readonly IBazaarApi bazaar;
-    private readonly ISniperApi sniper;
-    private readonly HypixelItemService items;
-    private readonly MinionCompactionService compactionService;
+    private readonly MinionMarketService market;
 
     /// <summary>Creates a new instance of <see cref="MinionController"/></summary>
-    public MinionController(MinionService minions, IBazaarApi bazaar, ISniperApi sniper,
-        HypixelItemService items, MinionCompactionService compactionService)
+    public MinionController(MinionService minions, MinionMarketService market)
     {
         this.minions = minions;
-        this.bazaar = bazaar;
-        this.sniper = sniper;
-        this.items = items;
-        this.compactionService = compactionService;
+        this.market = market;
     }
 
     /// <summary>
@@ -62,7 +53,7 @@ public class MinionController : ControllerBase
     [HttpGet]
     [ResponseCache(Duration = 300, Location = ResponseCacheLocation.Any, NoStore = false,
         VaryByQueryKeys = new[] { "offlineHours", "budget", "sell", "buy", "objective", "speedBoost", "hopper", "compaction", "derpy", "limit" })]
-    public async Task<MinionRankingResponse> GetBest(
+    public async Task<ActionResult<MinionRankingResponse>> GetBest(
         double offlineHours = 24,
         double? budget = null,
         string sell = "offer",
@@ -91,19 +82,25 @@ public class MinionController : ControllerBase
             ExperienceMultiplier = derpy ? DerpyExperienceMultiplier : 1
         };
 
-        var (prices, experience) = await LoadMarket();
-        var productTags = minions.MinionData.Values
-            .SelectMany(minion => minion.Products)
-            .Where(product => product.Tag != null)
-            .Select(product => product.Tag);
-        var steps = await compactionService.GetAsync(productTags, prices.Keys.Where(t => t.StartsWith("ENCHANTED_")));
-        var calculator = new MinionCalculator(prices, experience, steps);
-        var ranked = calculator.Rank(minions.MinionData.Values, query)
+        MinionMarket snapshot;
+        DateTime readAt;
+        try
+        {
+            (snapshot, _, readAt) = await market.Get(HttpContext.RequestAborted);
+        }
+        catch (MinionMarketUnavailableException)
+        {
+            return PricesUnavailable();
+        }
+        var calculator = new MinionCalculator(snapshot.Prices, snapshot.Experience, snapshot.Compaction);
+        var ranked = calculator.Rank(minions.MinionData.Values.Where(m => m.Name != "Fishing Minion"), query)
             .Take(Math.Clamp(limit, 1, 100))
             .Select(Describe)
             .ToList();
-        return new MinionRankingResponse(ranked, DateTime.UtcNow);
+        return new MinionRankingResponse(ranked, readAt);
     }
+
+    private ObjectResult PricesUnavailable() => StatusCode(StatusCodes.Status503ServiceUnavailable, "minion prices are unavailable");
 
     private static MinionRanking Describe(MinionOutlook outlook) => new(
         outlook.Name,
@@ -120,28 +117,32 @@ public class MinionController : ControllerBase
         outlook.UnpricedIngredients,
         outlook.ProductTags);
 
-    private async Task<(Dictionary<string, MinionItemPrice> Prices, Dictionary<string, double> Experience)> LoadMarket()
+    /// <summary>
+    /// Evaluates placed minions: the coins per hour of each setup and the single changes that would raise it (another fuel,
+    /// an upgrade, a hopper, or a different minion at the same tier), each with the item cost and the gain.
+    /// A pure calculation on current prices, the same for every caller. At most 64 setups per request.
+    /// </summary>
+    /// <param name="request">The setups and how long the player stays away between collections</param>
+    [Route("evaluate")]
+    [HttpPost]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    [ProducesResponseType(typeof(MinionSetupEvaluationResponse), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(string), StatusCodes.Status400BadRequest)]
+    [ProducesResponseType(typeof(string), StatusCodes.Status503ServiceUnavailable)]
+    public async Task<ActionResult<MinionSetupEvaluationResponse>> Evaluate([FromBody] MinionSetupRequest request)
     {
-        var snipedTask = sniper.ApiSniperPricesCleanGetAsync();
-        var itemsTask = items.GetItemsAsync();
-        var prices = new Dictionary<string, MinionItemPrice>();
-        foreach (var entry in await bazaar.GetAllPricesAsync())
-            prices[entry.ProductId] = new MinionItemPrice(entry.BuyPrice, entry.SellPrice);
-        // Auction items have one price rather than two sides, so both sides are that price.
-        foreach (var entry in await snipedTask)
-            if (!prices.ContainsKey(entry.Key))
-                prices[entry.Key] = new MinionItemPrice(entry.Value, entry.Value);
-
-        var experience = new Dictionary<string, double>();
-        foreach (var (tag, item) in await itemsTask)
+        var problem = MinionSetupValidator.Validate(request);
+        if (problem != null)
+            return BadRequest(problem);
+        try
         {
-            var perItem = item.Experience?.Values
-                .Where(byAction => byAction.ContainsKey("MINION_STORAGE"))
-                .Sum(byAction => byAction["MINION_STORAGE"]) ?? 0;
-            if (perItem > 0)
-                experience[tag] = perItem;
+            var (_, evaluator, readAt) = await market.Get(HttpContext.RequestAborted);
+            return evaluator.Evaluate(request, readAt);
         }
-        return (prices, experience);
+        catch (MinionMarketUnavailableException)
+        {
+            return PricesUnavailable();
+        }
     }
 
     private static MinionSellMode ParseSell(string value) => value?.ToLowerInvariant() switch

@@ -1,5 +1,6 @@
 using System.Linq;
 using System.Threading.Tasks;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Configuration;
 using Newtonsoft.Json;
@@ -85,9 +86,18 @@ public class CraftingController : ControllerBase
     [Route("acquisition/{itemTag}")]
     [HttpGet]
     [ResponseCache(Duration = 5, Location = ResponseCacheLocation.Any, NoStore = false, VaryByQueryKeys = new[] { "quantity", "forceCraft" })]
+    [ProducesResponseType(typeof(CraftAcquisitionPlan), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(ErrorResponse), StatusCodes.Status404NotFound)]
     public async Task<IActionResult> GetAcquisition(string itemTag, long quantity = 1, bool forceCraft = true)
     {
-        return Ok(await craftsApi.GetAcquisitionAsync(itemTag, quantity, forceCraft));
+        try
+        {
+            return Ok(await craftsApi.GetAcquisitionAsync(itemTag, quantity, forceCraft));
+        }
+        catch (Coflnet.Sky.Crafts.Client.Client.ApiException e) when (e.ErrorCode == StatusCodes.Status404NotFound)
+        {
+            return NotFound(new ErrorResponse { Slug = "acquisition_not_found", Message = $"No acquisition plan was found for {itemTag}" });
+        }
     }
 
     /// <summary>
