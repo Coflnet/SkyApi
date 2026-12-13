@@ -88,15 +88,27 @@ namespace Coflnet.Sky.Api.Controller
         }
 
         /// <summary>
-        /// The last time an update was loaded (cached for 30min)
+        /// The next time the hypixel auction api updates
         /// You should only look at the second part
         /// </summary>
         /// <returns></returns>
         [Route("update/when")]
         [HttpGet]
-        public async Task<DateTime> GetFlipTime()
+        [ProducesResponseType(typeof(DateTime), StatusCodes.Status200OK)]
+        [ProducesResponseType(StatusCodes.Status503ServiceUnavailable)]
+        public async Task<ActionResult<DateTime>> GetFlipTime([FromServices] FlipUpdateTimeService updateTime)
         {
-            return await new NextUpdateRetriever().Get();
+            var next = await updateTime.GetNextUpdate(TimeSpan.FromSeconds(5), HttpContext.RequestAborted);
+            if (next is not DateTime nextUpdate)
+                return NoUpdateTimeYet();
+            return nextUpdate;
+        }
+
+        private StatusCodeResult NoUpdateTimeYet()
+        {
+            // the class wide response cache would keep this answer for two minutes
+            Response.Headers.CacheControl = "no-store";
+            return StatusCode(StatusCodes.Status503ServiceUnavailable);
         }
 
         /// <summary>
