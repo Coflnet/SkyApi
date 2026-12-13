@@ -45,6 +45,7 @@ public class AuctionsControllerArchiveTests
         var result = await CreateController(context, api.Object).getAuctionDetails(AuctionUuid);
 
         Assert.That(result.Result, Is.TypeOf<NotFoundObjectResult>());
+        api.Verify(a => a.ApiAuctionUuidGetWithHttpInfoAsync(AuctionUuid, It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     [Test]
@@ -62,6 +63,48 @@ public class AuctionsControllerArchiveTests
 
         Assert.That(result.Value?.Uuid, Is.EqualTo(AuctionUuid));
         Assert.That(result.Value?.ItemName, Is.EqualTo("Stick"));
+        api.Verify(a => a.ApiAuctionUuidGetWithHttpInfoAsync(AuctionUuid, It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [TestCase(0x1a2b3c4d5e6f7890L, 17)]
+    [TestCase(0x1a2b3c4d5e6f789L, 16)]
+    public async Task ShortUidFromGetUuidFindsStoredAuction(long internId, int expectedLength)
+    {
+        var shortUid = new AuctionService().GetUuid(internId);
+        Assert.That(shortUid, Has.Length.EqualTo(expectedLength));
+        using var context = CreateContext();
+        context.Auctions.Add(new SaveAuction { UId = internId, Uuid = AuctionUuid, Tag = "STICK", ItemName = "Stick" });
+        await context.SaveChangesAsync();
+        using var descriptions = new ModDescriptionService(null, null, null, null, null, null,
+            NullLogger<ModDescriptionService>.Instance, null, null, null, null, null, null, null, null, null, null);
+
+        var result = await CreateController(context, new Mock<IAuctionApi>(MockBehavior.Strict).Object, descriptions).getAuctionDetails(shortUid);
+
+        Assert.That(result.Value?.Uuid, Is.EqualTo(AuctionUuid));
+    }
+
+    [Test]
+    public async Task MissingShortUidReturnsNotFoundWithoutAskingArchive()
+    {
+        var shortUid = new AuctionService().GetUuid(0x1a2b3c4d5e6f7890L);
+        using var context = CreateContext();
+        var api = new Mock<IAuctionApi>(MockBehavior.Strict);
+
+        var result = await CreateController(context, api.Object).getAuctionDetails(shortUid);
+
+        Assert.That(result.Result, Is.TypeOf<NotFoundObjectResult>());
+        api.VerifyNoOtherCalls();
+    }
+
+    [TestCase("1a2b3c4d5e6fz7890")]
+    [TestCase("1a2b3c4d5e6f78")]
+    [TestCase("1a2b3c4d5e6f7890123")]
+    [TestCase("")]
+    public async Task MalformedShortUidIsRejected(string value)
+    {
+        var result = await CreateController(null, null).getAuctionDetails(value);
+
+        Assert.That(result.Result, Is.TypeOf<BadRequestObjectResult>());
     }
 
     [Test]
@@ -74,6 +117,7 @@ public class AuctionsControllerArchiveTests
             .ThrowsAsync(failure);
 
         Assert.That(Assert.ThrowsAsync<ApiException>(() => CreateController(context, api.Object).getAuctionDetails(AuctionUuid)), Is.SameAs(failure));
+        api.Verify(a => a.ApiAuctionUuidGetWithHttpInfoAsync(AuctionUuid, It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
     private static HypixelContext CreateContext() => new(new DbContextOptionsBuilder<HypixelContext>()
