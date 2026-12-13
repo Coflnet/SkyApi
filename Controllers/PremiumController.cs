@@ -226,40 +226,6 @@ namespace Coflnet.Sky.Api.Controller
             }
         }
 
-        /// <summary>
-        /// What happened to a PayPal order the user approved. Tells for example that the payment was rejected
-        /// because of the country of the PayPal account. 404 if the order does not belong to the user.
-        /// </summary>
-        /// <param name="orderId">The order id returned by the paypal top-up start</param>
-        [Route("topup/paypal/{orderId}/status")]
-        [HttpGet]
-        [Microsoft.AspNetCore.Authorization.Authorize]
-        public async Task<ActionResult<PayPalOrderStatus>> GetTopUpPaypalStatus(string orderId)
-        {
-            var user = await GetUserOrDefault();
-            if (user == default)
-                return Unauthorized("no googletoken header");
-            return await PaypalOrderStatusOf(user.Id.ToString(), orderId);
-        }
-
-        internal async Task<ActionResult<PayPalOrderStatus>> PaypalOrderStatusOf(string userId, string orderId)
-        {
-            try
-            {
-                return Ok(await topUpApi.TopUpPaypalOrderIdStatusGetAsync(orderId, userId));
-            }
-            catch (Coflnet.Payments.Client.Client.ApiException e) when (e.ErrorCode == 404)
-            {
-                return NotFound();
-            }
-            catch (System.Exception ex)
-            {
-                ForwardPaymentErrors(ex);
-                throw;
-            }
-        }
-
-
         /// <summary>Starts a Google Play top-up.</summary>
         [Route("topup/playstore")]
         [HttpPost]
