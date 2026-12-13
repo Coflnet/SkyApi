@@ -40,10 +40,6 @@ public partial class ModDescriptionService : IDisposable
     [GeneratedRegex(@"Lvl (\d+)")]
     private static partial Regex PetLevel { get; }
 
-    /// <summary>Matches any non-digit character.</summary>
-    [GeneratedRegex("[^0-9]")]
-    private static partial Regex NonDigit { get; }
-
     /// <summary>Strips color codes and the SELL/BUY/Essence markers from a bazaar essence chest name.</summary>
     [GeneratedRegex("§[0-9a-fklmnor]|SELL |BUY | Essence")]
     private static partial Regex EssenceNameCleanup { get; }
@@ -1862,24 +1858,23 @@ public partial class ModDescriptionService : IDisposable
         builder.Append(ListPriceRecommend.GetRecommendText(est, this));
     }
 
-    private void AddKatUpgradeCost(SaveAuction auction, StringBuilder builder, DataContainer data)
+    internal static void AddKatUpgradeCost(SaveAuction auction, StringBuilder builder, DataContainer data)
     {
-        if (!data.katUpgradeCost.TryGetValue((auction.Tag, auction.Tier), out var cost))
+        if (!data.katUpgradeCost.TryGetValue((auction.Tag, auction.Tier), out var cost)
+            || !int.TryParse(PetLevel.Match(auction.ItemName ?? "").Groups[1].Value, out var level) || level is < 1 or > 100)
             return;
-        double materialCost = 0;
-        if (!string.IsNullOrEmpty(cost.Material))
+        var totalCost = cost.Cost * (1 - level * 0.003);
+        foreach (var (tag, amount) in new[] { (cost.Material, cost.Amount), (cost.Material2, cost.Amount2),
+            (cost.Material3, cost.Amount3), (cost.Material4, cost.Amount4) })
         {
-            if (!data.bazaarPrices.TryGetValue(cost.Material, out var bazaarPrice))
-            {
-                logger.LogError($"No bazaar price for {cost.Material} on {auction.Tag} {auction.Tier}");
-
-            }
-            else
-                materialCost = cost.Amount * BazaarPriceSelector.Select(bazaarPrice, data.UseBuyOrderPrices);
+            if (string.IsNullOrEmpty(tag))
+                continue;
+            data.bazaarPrices.TryGetValue(tag, out var price);
+            var unit = BazaarPriceSelector.Select(price, data.UseBuyOrderPrices);
+            if (unit <= 0 || amount <= 0)
+                return; // Avoid quoting a partial price.
+            totalCost += amount * unit;
         }
-        var level = (float)int.Parse(NonDigit.Replace(auction.ItemName.Substring(2, 7), ""));
-        var upgradeCost = cost.Cost * (1 - (level - 1) * 0.003);
-        var totalCost = materialCost + upgradeCost;
         builder.Append($"{McColorCodes.GRAY}Kat Upgrade Cost: {McColorCodes.YELLOW}{FormatPriceShort(totalCost)}");
     }
 
