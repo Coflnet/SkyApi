@@ -4,6 +4,7 @@ using System.Threading.Tasks;
 using Coflnet.Payments.Client.Api;
 using Coflnet.Payments.Client.Model;
 using Coflnet.Sky.Api.Models;
+using Coflnet.Sky.Core;
 using Moq;
 using NUnit.Framework;
 
@@ -91,7 +92,8 @@ public class SubscriptionDeclarationMapperTests
     [Test]
     public void StaleDeclarationVersionIsRejected()
     {
-        Assert.Throws<InvalidOperationException>(() => Map(Requested(version: "v6")));
+        var ex = Assert.Throws<CoflnetException>(() => Map(Requested(version: "v6")));
+        Assert.That(ex.Slug, Is.EqualTo("invalid_service_performance_declaration"));
     }
 
     [Test]

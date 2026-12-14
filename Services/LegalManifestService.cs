@@ -47,17 +47,7 @@ public sealed class LegalManifestService : BackgroundService
     private TimeSpan refreshInterval = DefaultRefreshInterval;
 
     // A read can cross the effective time even while a download or retry is in progress.
-    internal TermsAcceptancePolicy Policy
-    {
-        get
-        {
-            lock (publicationLock)
-            {
-                ActivateIfDue();
-                return policy;
-            }
-        }
-    }
+    internal TermsAcceptancePolicy Policy => UpdatePolicy();
 
     internal Task<AgreementAcceptanceRecord> GetAcceptance(int userId, LegalAgreementSnapshot agreement) =>
         agreement == null ? Task.FromResult<AgreementAcceptanceRecord>(null)
@@ -165,11 +155,8 @@ public sealed class LegalManifestService : BackgroundService
 
     private async Task RefreshOnceAsync(CancellationToken cancellationToken)
     {
-        lock (publicationLock)
-            ActivateIfDue();
-        var loaded = await Load(manifestUri, cancellationToken);
-        lock (publicationLock)
-            Publish(loaded);
+        UpdatePolicy();
+        UpdatePolicy(await Load(manifestUri, cancellationToken));
     }
 
     private TimeSpan DelayUntilRefresh(TimeSpan interval)
@@ -181,27 +168,51 @@ public sealed class LegalManifestService : BackgroundService
         return remaining <= TimeSpan.Zero ? TimeSpan.Zero : Min(remaining, interval);
     }
 
-    private void ActivateIfDue()
+    private TermsAcceptancePolicy UpdatePolicy(LegalManifestSnapshot loaded = null)
     {
-        if (policy.Pending is { } pending && pending.Agreement.EffectiveFromUtc <= utcNow().UtcDateTime)
-            Activate(pending);
-    }
-
-    private void Publish(LegalManifestSnapshot loaded)
-    {
-        ActivateIfDue();
-        var now = utcNow();
-        LoadedTimestamp.Set(now.ToUnixTimeSeconds());
-        if (loaded.Agreement.EffectiveFromUtc <= now.UtcDateTime)
+        TermsAcceptancePolicy previous, current;
+        lock (publicationLock)
         {
-            Activate(loaded);
-            return;
+            if (loaded == null && policy.Pending == null)
+                return policy;
+            previous = policy;
+            var now = utcNow();
+            if (policy.Pending is { } pending && pending.Agreement.EffectiveFromUtc <= now.UtcDateTime)
+                Activate(pending);
+            if (loaded != null)
+                Publish(loaded, now);
+            current = policy;
         }
 
-        policy = new(policy.Active, loaded);
-        logger.LogInformation(
-            "The legal agreement becomes effective at {EffectiveFromUtc}; enforcement is deferred.",
-            loaded.Agreement.EffectiveFromUtc);
+        if (previous.Active != current.Active)
+            logger.LogInformation(
+                "Legal manifest changed: withdrawal version {OldWithdrawalVersion} -> {NewWithdrawalVersion}, "
+                + "agreement hash {OldAgreementHash} -> {NewAgreementHash}.",
+                previous.Active?.Withdrawal.Version,
+                current.Active.Withdrawal.Version,
+                previous.Active?.Agreement.Hash,
+                current.Active.Agreement.Hash);
+        if (current.Pending != null && previous.Pending != current.Pending)
+            logger.LogInformation(
+                "The legal agreement becomes effective at {EffectiveFromUtc}; enforcement is deferred.",
+                current.Pending.Agreement.EffectiveFromUtc);
+        return current;
+    }
+
+    private void Publish(LegalManifestSnapshot loaded, DateTimeOffset now)
+    {
+        // Schema v1 has no manifest revision. Only a strictly newer publication of the
+        // verified agreement or withdrawal can roll back to an earlier effective agreement.
+        // A late download must also respect a verified publication still awaiting activation.
+        var latest = policy.Pending ?? policy.Active;
+        if (latest != null && loaded.PublicationOrder.CompareTo(latest.PublicationOrder) < 0)
+            return;
+
+        LoadedTimestamp.Set(now.ToUnixTimeSeconds());
+        if (loaded.Agreement.EffectiveFromUtc <= now.UtcDateTime)
+            Activate(loaded);
+        else
+            policy = new(policy.Active, loaded);
     }
 
     private void Activate(LegalManifestSnapshot snapshot)
@@ -215,13 +226,6 @@ public sealed class LegalManifestService : BackgroundService
         }
 
         policy = new(snapshot);
-        logger.LogInformation(
-            "Legal manifest changed: withdrawal version {OldWithdrawalVersion} -> {NewWithdrawalVersion}, "
-            + "agreement hash {OldAgreementHash} -> {NewAgreementHash}.",
-            previous?.Withdrawal.Version,
-            snapshot.Withdrawal.Version,
-            previous?.Agreement.Hash,
-            snapshot.Agreement.Hash);
         if (previous != null)
             WithdrawalVersionInfo.RemoveLabelled(previous.Withdrawal.Version);
         WithdrawalVersionInfo.WithLabels(snapshot.Withdrawal.Version).Set(1);
@@ -231,6 +235,7 @@ public sealed class LegalManifestService : BackgroundService
         string.Join(
             "|",
             snapshot.Agreement.Hash,
+            snapshot.PublishedAtUtc.Ticks,
             snapshot.Agreement.EffectiveFromUtc.Ticks,
             snapshot.Withdrawal.Version,
             string.Join(",", snapshot.Withdrawal.Sha256.OrderBy(item => item.Key).Select(item => $"{item.Key}={item.Value}")),
@@ -319,6 +324,7 @@ public sealed class LegalManifestService : BackgroundService
                     StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("A Premium declaration hash is invalid.");
 
+        var withdrawalPublishedAt = DateTimeOffset.Parse(withdrawal.PublishedAtUtc).UtcDateTime;
         return new(
             agreement,
             new LegalDocumentSnapshot(
@@ -327,7 +333,10 @@ public sealed class LegalManifestService : BackgroundService
             new LegalDeclarationSnapshot(
                 premium.Version,
                 premium.Locales.ToDictionary(item => item.Key, item => item.Value.Text),
-                premium.Locales.ToDictionary(item => item.Key, item => item.Value.Sha256)));
+                premium.Locales.ToDictionary(item => item.Key, item => item.Value.Sha256)))
+        {
+            PublishedAtUtc = withdrawalPublishedAt > publishedAt ? withdrawalPublishedAt : publishedAt
+        };
     }
 
     private static async Task<LoadedAgreement> LoadAgreement(
@@ -572,7 +581,12 @@ public sealed class LegalManifestService : BackgroundService
 public sealed record LegalManifestSnapshot(
     LegalAgreementSnapshot Agreement,
     LegalDocumentSnapshot Withdrawal,
-    LegalDeclarationSnapshot PremiumEarlyStart);
+    LegalDeclarationSnapshot PremiumEarlyStart)
+{
+    internal DateTime PublishedAtUtc { get; init; }
+    internal (DateTime Published, DateTime Effective) PublicationOrder =>
+        (PublishedAtUtc, Agreement.EffectiveFromUtc);
+}
 
 /// <summary>Represents a legal agreement snapshot.</summary>
 /// <param name="Id">The agreement ID.</param>

@@ -30,7 +30,6 @@ public class LegalAgreementRaceTests
     private const string RequestId = "08a595f8-0fe4-48f1-8a37-e596cae89287";
     private static readonly DateTimeOffset Now = DateTimeOffset.Parse("2026-09-10T00:00:00Z");
     private LoopDriver driver;
-    private ManifestHandler handler;
     private LegalManifestService service;
     private LegalManifestSnapshot original;
     private GoogletokenService tokens;
@@ -39,7 +38,7 @@ public class LegalAgreementRaceTests
     public async Task SetUp()
     {
         driver = new LoopDriver();
-        handler = new ManifestHandler(new Fixture("v1", Now.AddDays(-2)));
+        var handler = new ManifestHandler(new Fixture("v1", Now.AddDays(-2)));
         service = CreateService(handler, () => Now, driver.Delay, lookupAcceptance: RotateDuringAcceptanceLookup);
         await service.StartAsync(CancellationToken.None);
         await driver.Settled();
@@ -50,7 +49,7 @@ public class LegalAgreementRaceTests
         tokenService.Setup(t => t.GetUserWithToken("buyer", It.IsAny<bool>()))
             .ReturnsAsync(new GoogleUser { Id = UserId });
         tokens = tokenService.Object;
-        handler.Fixture = new Fixture("v2", Now.AddDays(-1));
+        handler.Fixture = new Fixture("v2", Now.AddDays(-1), declarationVersion: "premium-v2");
     }
 
     [TearDown]
@@ -88,7 +87,21 @@ public class LegalAgreementRaceTests
 
         Assert.That(result, Is.TypeOf<OkResult>());
         var request = (ServicePurchaseRequest)PostedBody(payments);
-        AssertStamp(request.AgreementId, request.AgreementHash, request.WithdrawalVersion, request.WithdrawalSha256);
+        AssertStamp(request.AgreementId, request.AgreementHash, request.WithdrawalVersion, request.WithdrawalSha256,
+            (request.DeclarationVersion, request.DeclarationText, request.DeclarationSha256));
+    }
+
+    [Test]
+    public void SubscribeRejectsStaleDeclarationWithTheReloadSlug()
+    {
+        var declaration = Declaration();
+        declaration.declarationVersion = "stale";
+
+        var error = Assert.ThrowsAsync<CoflnetException>(() =>
+            Premium().PurchaseServiceSubscription("premium", provider: "stripe", declaration: declaration));
+
+        Assert.That(error.Slug, Is.EqualTo("invalid_service_performance_declaration"));
+        Assert.That(error.Message, Is.EqualTo("The Premium declaration changed. Review it and try again."));
     }
 
     [Test]
@@ -136,8 +149,6 @@ public class LegalAgreementRaceTests
     [Test]
     public async Task TermsStatusDescribesTheAgreementCheckedBeforeRefresh()
     {
-        handler.Fixture = new Fixture("v2", Now.AddDays(-1), declarationVersion: "premium-v2");
-
         var response = await User().GetTermsStatus();
 
         var status = AssertAcceptedTerms(response);
@@ -147,7 +158,6 @@ public class LegalAgreementRaceTests
     [Test]
     public async Task AcceptTermsRecordsAndDescribesTheAgreementCheckedBeforeRefresh()
     {
-        handler.Fixture = new Fixture("v2", Now.AddDays(-1), declarationVersion: "premium-v2");
         var indexer = new Mock<IndexerUserApi>();
 
         var response = await User().AcceptTerms(new AcceptTermsRequest(original.Agreement.Hash), indexer.Object);
@@ -197,11 +207,17 @@ public class LegalAgreementRaceTests
     };
 
     private void AssertDeclaration(SubscriptionDeclaration declaration) =>
-        AssertStamp(declaration.AgreementId, declaration.AgreementHash, declaration.WithdrawalVersion, declaration.WithdrawalSha256);
+        AssertStamp(declaration.AgreementId, declaration.AgreementHash,
+            declaration.WithdrawalVersion, declaration.WithdrawalSha256,
+            (declaration.DeclarationVersion, declaration.DeclarationText, declaration.DeclarationSha256));
 
-    private void AssertStamp(string id, string hash, string withdrawalVersion, string withdrawalHash)
+    private void AssertStamp(string id, string hash, string withdrawalVersion, string withdrawalHash,
+        (string Version, string Text, string Sha256) declaration)
     {
         Assert.That(service.Current.Agreement.Version, Is.EqualTo("v2"));
+        Assert.That(service.Current.PremiumEarlyStart.Version, Is.EqualTo("premium-v2"));
+        var expected = original.PremiumEarlyStart;
+        Assert.That(declaration, Is.EqualTo((expected.Version, expected.Locales["en"], expected.Sha256["en"])));
         Assert.That((id, hash, withdrawalVersion, withdrawalHash), Is.EqualTo((original.Agreement.Id,
             original.Agreement.Hash, original.Withdrawal.Version, original.Withdrawal.Sha256["en"])));
     }

@@ -1052,7 +1052,7 @@ namespace Coflnet.Sky.Api.Controller;
                 var link = await SubscriptionCheckoutRouter.Subscribe(topUpApi, normalizedProvider, user.Id.ToString(), subscriptionSlug, options);
                 return Ok(link);
             }
-            catch (Exception e)
+            catch (Exception e) when (e is not CoflnetException { Slug: SubscriptionDeclarationMapper.InvalidDeclarationSlug })
             {
                 // Payments explains country mismatches and unavailable providers in the error body.
                 var message = PaymentErrorMessage(e);
@@ -1298,7 +1298,6 @@ namespace Coflnet.Sky.Api.Controller;
             }
             catch (InvalidOperationException e)
             {
-                // the manifest changed while the page was open, same answer as the checkout
                 throw new CoflnetException("payment_error", e.Message);
             }
             return await RequestExtension(subscriptionApi, user.Id.ToString(), externalId, request, logger);
@@ -1416,7 +1415,6 @@ namespace Coflnet.Sky.Api.Controller;
             }
             catch (InvalidOperationException e)
             {
-                // the manifest changed while the page was open, same answer as the checkout
                 throw new CoflnetException("payment_error", e.Message);
             }
             return await RequestTermSwitch(subscriptionApi, user.Id.ToString(), externalId, request, logger);

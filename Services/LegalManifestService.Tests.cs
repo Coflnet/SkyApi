@@ -324,9 +324,72 @@ public class LegalManifestServiceTests
         });
     }
 
-    /// <summary>Publication must expose the same verified agreement and declaration to both readers.</summary>
+    /// <summary>A download of the old agreement can finish after a reader activates the staged one.</summary>
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task LateRefreshCannotUndoVerifiedActivation(bool samePublicationTime)
+    {
+        var now = DateTimeOffset.Parse("2026-09-30T08:00:00Z");
+        var effective = now.AddMinutes(1);
+        var original = new Fixture("v1", now.AddDays(-1), withdrawalDate: samePublicationTime ? effective : null);
+        var handler = new ManifestHandler(original);
+        using var driver = new LoopDriver();
+        using var service = CreateService(handler, () => now, driver.Delay);
+        await service.StartAsync(CancellationToken.None);
+        await driver.Settled();
+        handler.Fixture = new Fixture("v2", effective, declarationVersion: "premium-v2");
+        await driver.Tick();
+        var staged = service.Policy.Pending;
+        Assert.That(staged?.Agreement.Version, Is.EqualTo("v2"));
+
+        var entered = NewSignal();
+        var resume = NewSignal();
+        handler.Fixture = original;
+        handler.BeforeManifestResponse = () =>
+        {
+            entered.SetResult();
+            return resume.Task;
+        };
+        var refresh = driver.Tick();
+        await entered.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        now = effective;
+        var activated = service.Current;
+        resume.SetResult();
+        await refresh;
+
+        Assert.That(activated, Is.SameAs(staged));
+        Assert.That(service.Current, Is.SameAs(staged));
+    }
+
+    /// <summary>A newer publication may deliberately select the original agreement again.</summary>
     [Test]
-    public async Task PolicyAndManifestChangeTogether()
+    public async Task NewerManifestCanRestoreAnEarlierAgreement()
+    {
+        var now = DateTimeOffset.Parse("2026-09-30T08:00:00Z");
+        var originalDate = now.AddDays(-2);
+        var handler = new ManifestHandler(new Fixture("v1", originalDate));
+        using var driver = new LoopDriver();
+        using var service = CreateService(handler, () => now, driver.Delay);
+        await service.StartAsync(CancellationToken.None);
+        await driver.Settled();
+        var originalHash = service.Agreement.Hash;
+        var second = new Fixture("v2", now.AddDays(-1));
+        handler.Fixture = second;
+        await driver.Tick();
+        Assert.That(service.Agreement.Hash, Is.Not.EqualTo(originalHash));
+
+        handler.Fixture = new Fixture("v1", originalDate, withdrawalDate: now);
+        await driver.Tick();
+        Assert.That(service.Agreement.Hash, Is.EqualTo(originalHash));
+
+        handler.Fixture = second;
+        await driver.Tick();
+        Assert.That(service.Agreement.Hash, Is.EqualTo(originalHash));
+    }
+
+    /// <summary>A reader can see the complete transition even while the logger is stalled.</summary>
+    [Test]
+    public async Task PolicyAndManifestChangeTogetherWhileLoggingIsBlocked()
     {
         var now = DateTimeOffset.Parse("2026-09-30T08:00:00Z");
         using var driver = new LoopDriver();
@@ -336,28 +399,40 @@ public class LegalManifestServiceTests
         await service.StartAsync(CancellationToken.None);
         await driver.Settled();
 
+        var logging = NewSignal();
+        using var resume = new ManualResetEventSlim();
         logger.OnPublish = () =>
         {
-            var status = service.Policy.GetStatus(false);
-            return (service.Agreement.Hash, status.Hash, status.PremiumPurchaseDeclaration.Version);
+            logging.SetResult();
+            resume.Wait(TimeSpan.FromSeconds(5));
         };
         handler.Fixture = new Fixture("v2", now.AddDays(-1), declarationVersion: "premium-v2");
-        await driver.Tick();
-
-        Assert.That(logger.Observed, Is.EqualTo((service.Agreement.Hash, service.Agreement.Hash, "premium-v2")));
+        var refresh = driver.Tick();
+        await logging.Task.WaitAsync(TimeSpan.FromSeconds(2));
+        try
+        {
+            var reader = Task.Run(() => (service.Agreement, service.Policy.GetStatus(false)));
+            var (agreement, status) = await reader.WaitAsync(TimeSpan.FromSeconds(2));
+            Assert.That((agreement.Version, status.Hash, status.PremiumPurchaseDeclaration.Version),
+                Is.EqualTo(("v2", agreement.Hash, "premium-v2")));
+        }
+        finally
+        {
+            resume.Set();
+            await refresh;
+        }
     }
 
     private sealed class PublicationLogger : ILogger<LegalManifestService>
     {
-        public Func<(string, string, string)> OnPublish { get; set; }
-        public (string, string, string) Observed { get; private set; }
+        public Action OnPublish { get; set; }
         public IDisposable BeginScope<TState>(TState state) => null;
         public bool IsEnabled(LogLevel logLevel) => true;
         public void Log<TState>(LogLevel level, EventId id, TState state, Exception error,
             Func<TState, Exception, string> formatter)
         {
-            if (level == LogLevel.Information && OnPublish != null)
-                Observed = OnPublish();
+            if (level == LogLevel.Information)
+                OnPublish?.Invoke();
         }
     }
 
@@ -522,7 +597,8 @@ public class LegalManifestServiceTests
         private readonly Dictionary<string, byte[]> routes = [];
         public byte[] Manifest { get; }
 
-        public Fixture(string version, DateTimeOffset effective, bool tamperRoot = false, string declarationVersion = "premium-v1")
+        public Fixture(string version, DateTimeOffset effective, bool tamperRoot = false,
+            string declarationVersion = "premium-v1", DateTimeOffset? withdrawalDate = null)
         {
             var documents = new[]
             {
@@ -547,11 +623,11 @@ public class LegalManifestServiceTests
             if (tamperRoot)
                 routes[$"/legal/agreements/{root.Hash}.json"] = Encoding.UTF8.GetBytes("{}");
 
-            var withdrawal = new DocumentFixture("withdrawal", "Withdrawal", version, effective);
+            var withdrawal = new DocumentFixture("withdrawal", "Withdrawal", version, withdrawalDate ?? effective);
             routes["/withdrawal-en"] = withdrawal.English;
             routes["/withdrawal-de"] = withdrawal.German;
-            const string premiumEn = "I want Premium to start now.";
-            const string premiumDe = "Premium soll jetzt beginnen.";
+            var premiumEn = $"I want Premium to start now. ({declarationVersion})";
+            var premiumDe = $"Premium soll jetzt beginnen. ({declarationVersion})";
             Manifest = JsonSerializer.SerializeToUtf8Bytes(new
             {
                 schemaVersion = 1,
@@ -660,8 +736,9 @@ public class LegalManifestServiceTests
         private int manifestRequests;
         public Fixture Fixture { get; set; } = fixture;
         public bool FailAll { get; set; }
+        public Func<Task> BeforeManifestResponse { get; set; }
 
-        protected override Task<HttpResponseMessage> SendAsync(
+        protected override async Task<HttpResponseMessage> SendAsync(
             HttpRequestMessage request,
             CancellationToken cancellationToken)
         {
@@ -672,11 +749,13 @@ public class LegalManifestServiceTests
                 && Interlocked.Increment(ref manifestRequests) <= failures)
                 throw new HttpRequestException("temporarily unavailable");
             var content = path == "/legal/manifest.json" ? Fixture.Manifest : Fixture.Get(path);
-            return Task.FromResult(new HttpResponseMessage(
+            if (path == "/legal/manifest.json" && BeforeManifestResponse != null)
+                await BeforeManifestResponse().WaitAsync(cancellationToken);
+            return new HttpResponseMessage(
                 content == null ? HttpStatusCode.NotFound : HttpStatusCode.OK)
             {
                 Content = content == null ? null : new ByteArrayContent(content)
-            });
+            };
         }
     }
 }
