@@ -12,14 +12,13 @@ namespace Coflnet.Sky.Api.Services;
 
 public class ItemSkinHandlerTests
 {
-    private static NbtCompound WithDisplayName(string rawName, params NbtTag[] extraRootTags)
+    private static NbtCompound WithDisplayName(string rawName, string id)
     {
         var display = new NbtCompound("display") { new NbtString("Name", rawName) };
-        var tagCompound = new NbtCompound("tag") { display };
-        var root = new NbtCompound(string.Empty) { tagCompound };
-        foreach (var extra in extraRootTags)
-            root.Add(extra);
-        return root;
+        var tag = new NbtCompound("tag") { display };
+        if (id != null)
+            tag.Add(new NbtCompound("ExtraAttributes") { new NbtString("id", id) });
+        return new NbtCompound("") { tag };
     }
 
     // Regression: the mod sends item NBT (incl. bazaar order screens) to StoreIfNeeded, which used
@@ -32,7 +31,7 @@ public class ItemSkinHandlerTests
         var handler = new ItemSkinHandler(itemsApi.Object);
         handler.ApplyNoIconList(["FACTION_RABBIT_MOCKTAIL"]);
 
-        var compound = WithDisplayName("§aFaction Rabbit Mocktail", new NbtString("id", "minecraft:stone"));
+        var compound = WithTexture("§aFaction Rabbit Mocktail", "FACTION_RABBIT_MOCKTAIL");
         handler.StoreIfNeeded("FACTION_RABBIT_MOCKTAIL", compound);
 
         var call = await AwaitCall(called);
@@ -54,8 +53,8 @@ public class ItemSkinHandlerTests
         var handler = new ItemSkinHandler(itemsApi.Object);
         handler.ApplyNoIconList(["FACTION_RABBIT_CHASM"]);
 
-        // deliberately no "id" tag at all, and no SkullOwner/profile texture data
-        var compound = WithDisplayName("§aFaction Rabbit Chasm");
+        // deliberately no root "id" tag, and no SkullOwner/profile texture data
+        var compound = WithDisplayName("§aFaction Rabbit Chasm", "FACTION_RABBIT_CHASM");
         handler.StoreIfNeeded("FACTION_RABBIT_CHASM", compound);
 
         var call = await AwaitCall(called);
@@ -74,14 +73,21 @@ public class ItemSkinHandlerTests
         var handler = new ItemSkinHandler(itemsApi.Object);
         handler.ApplyNoIconList(["STICK"]);
         var name = new NbtCompound("minecraft:custom_name") { new NbtString("text", "Test Stick") };
-        var item = new NbtCompound("") { new NbtCompound("components") { name } };
+        var item = new NbtCompound("") { new NbtCompound("components") { name, CustomData("STICK") } };
 
         await handler.TryStore("STICK", item);
 
         Assert.That((await AwaitCall(called)).name, Is.EqualTo(NBT.GetName(item)));
     }
 
-    private static NbtCompound WithTexture(string rawName) => WithDisplayName(rawName, new NbtString("id", "minecraft:stone"));
+    private static NbtCompound CustomData(string id) => new("minecraft:custom_data") { new NbtString("id", id) };
+
+    private static NbtCompound WithTexture(string rawName, string id = null)
+    {
+        var item = WithDisplayName(rawName, id);
+        item.Add(new NbtString("id", "minecraft:stone"));
+        return item;
+    }
 
     private static NbtCompound WithLore(NbtCompound item, params string[] lines)
     {
@@ -102,7 +108,7 @@ public class ItemSkinHandlerTests
         var (itemsApi, called) = SetupCapturingApi();
         var handler = new ItemSkinHandler(itemsApi.Object);
         handler.ApplyNoIconList([tag]);
-        var compound = WithLore(WithDisplayName("EXCLUSIVE ITEM"), "Fire Sale", "", name, detail);
+        var compound = WithLore(WithDisplayName("EXCLUSIVE ITEM", tag), "Fire Sale", "", name, detail);
 
         Assert.That(handler.TryStore(tag, compound), Is.Not.Null);
         Assert.That((await AwaitCall(called)).name, Is.EqualTo(name));
@@ -125,6 +131,7 @@ public class ItemSkinHandlerTests
         handler.ApplyNoIconList([tag]);
         var components = new NbtCompound("components")
         {
+            CustomData(tag),
             new NbtString("minecraft:custom_name", display),
             new NbtList("minecraft:lore", new[] { new NbtString("Fire Sale"), new NbtString(""), new NbtString(line) })
         };
@@ -141,7 +148,7 @@ public class ItemSkinHandlerTests
         var (itemsApi, called) = SetupCapturingApi();
         var handler = new ItemSkinHandler(itemsApi.Object);
         handler.ApplyNoIconList([tag]);
-        var compound = WithLore(WithDisplayName("EXCLUSIVE ITEM"), heading, blank,
+        var compound = WithLore(WithDisplayName("EXCLUSIVE ITEM", tag), heading, blank,
             """{"text":"","extra":[{"text":"Strawberry Hedgehog Skin"}]}""");
 
         Assert.That(handler.TryStore(tag, compound), Is.Not.Null);
@@ -158,8 +165,8 @@ public class ItemSkinHandlerTests
         for (var i = 0; i < 10; i++)
             nested = """{"text":"","extra":[""" + nested + "]}";
 
-        Assert.That(handler.TryStore(tag, WithDisplayName(nested)), Is.Null);
-        Assert.That(handler.TryStore(tag, WithDisplayName("""{"text":"Skin"}""" + new string(' ', 4096))), Is.Null);
+        Assert.That(handler.TryStore(tag, WithDisplayName(nested, tag)), Is.Null);
+        Assert.That(handler.TryStore(tag, WithDisplayName("""{"text":"Skin"}""" + new string(' ', 4096), tag)), Is.Null);
     }
 
     [TestCase("Fire Sale", "Loading...", null)]
@@ -197,7 +204,7 @@ public class ItemSkinHandlerTests
         var (itemsApi, called) = SetupCapturingApi();
         var handler = new ItemSkinHandler(itemsApi.Object);
         handler.ApplyNoIconList([tag]);
-        var compound = WithTexture(displayName);
+        var compound = WithTexture(displayName, tag);
         if (firstLine != null)
             WithLore(compound, "§r  ", firstLine, "§7Sale starts soon", "§7Penguin");
 
@@ -219,10 +226,10 @@ public class ItemSkinHandlerTests
         var handler = new ItemSkinHandler(itemsApi.Object);
         handler.ApplyNoIconList([tag]);
 
-        await (handler.TryStore(tag, WithDisplayName(emptyDisplay)) ?? Task.CompletedTask);
+        await (handler.TryStore(tag, WithDisplayName(emptyDisplay, tag)) ?? Task.CompletedTask);
         VerifyPushes(itemsApi, tag, 0);
 
-        var compound = WithLore(WithDisplayName("§cUPCOMING SALE"), "§6Fire Sale", "§r ", "§6Sled Penguin Skin");
+        var compound = WithLore(WithDisplayName("§cUPCOMING SALE", tag), "§6Fire Sale", "§r ", "§6Sled Penguin Skin");
         await (handler.TryStore(tag, compound) ?? Task.CompletedTask);
 
         VerifyPushes(itemsApi, tag, 1);
@@ -266,8 +273,8 @@ public class ItemSkinHandlerTests
         handler.ApplyNoIconList(["A", "B"]);
         handler.ApplyNoIconList(["B"]);
 
-        Assert.That(handler.TryStore("A", WithTexture("§aA")), Is.Null);
-        Assert.That(handler.TryStore("B", WithTexture("§aB")), Is.Not.Null);
+        Assert.That(handler.TryStore("A", WithTexture("§aA", "A")), Is.Null);
+        Assert.That(handler.TryStore("B", WithTexture("§aB", "B")), Is.Not.Null);
     }
 
     [Test]
@@ -311,12 +318,12 @@ public class ItemSkinHandlerTests
         var itemsApi = new Mock<IItemsApi>();
         var handler = new ItemSkinHandler(itemsApi.Object);
         handler.ApplyNoIconList(["X"]);
-        var nameOnly = WithDisplayName("§aX");
+        var nameOnly = WithDisplayName("§aX", "X");
 
         await handler.TryStore("X", nameOnly);
         Assert.That(handler.TryStore("X", nameOnly), Is.Null); // second name-only sighting does nothing
-        await handler.TryStore("X", WithTexture("§aX"));
-        Assert.That(handler.TryStore("X", WithTexture("§aX")), Is.Null); // second texture sighting does nothing
+        await handler.TryStore("X", WithTexture("§aX", "X"));
+        Assert.That(handler.TryStore("X", WithTexture("§aX", "X")), Is.Null); // second texture sighting does nothing
         Assert.That(handler.TryStore("X", nameOnly), Is.Null);
 
         VerifyPushes(itemsApi, "X", 2);
@@ -351,28 +358,33 @@ public class ItemSkinHandlerTests
     [TestCase("Lapis ", true, false)]
     [TestCase("Lapi ", false, true)]
     [TestCase("Lapi ", false, false)]
-    public async Task SplitShardNameDoesNotPostToMismatchedTag(string prefix, bool exact, bool withTexture)
+    [TestCase("64x Lapis ", null, true)]
+    [TestCase("64x Lapis ", null, false)]
+    [TestCase("Lapis ", true, true, 4096)]
+    [TestCase("64x Lapis ", null, true, 0, null)]
+    [TestCase("Lapis ", true, true, 4096, null)]
+    public async Task SplitShardNameDoesNotPostToMismatchedTag(string prefix, bool? exact, bool withTexture,
+        int padding = 0, string id = "ATTRIBUTE_SHARD")
     {
         const string parsedTag = "SHARD_SKELETOR";
         const string decodedTag = "SHARD_LAPIS_SKELETON";
         var itemsApi = new Mock<IItemsApi>();
         var handler = new ItemSkinHandler(itemsApi.Object);
         handler.ApplyNoIconList([parsedTag, decodedTag]);
+        var name = $$"""{"text":"{{prefix}}","extra":[{"text":"Skeleton Shard"}]}""" + new string(' ', padding);
+        var components = new NbtCompound("components") { new NbtString("minecraft:custom_name", name) };
+        if (id != null)
+            components.Add(CustomData(id));
         var compound = new NbtCompound("")
         {
-            new NbtString("id", withTexture ? "minecraft:stone" : "minecraft:player_head"),
-            new NbtCompound("components")
-            {
-                new NbtString("minecraft:custom_name", $$"""{"text":"{{prefix}}","extra":[{"text":"Skeleton Shard"}]}"""),
-                new NbtCompound("minecraft:custom_data") { new NbtString("id", "ATTRIBUTE_SHARD") }
-            }
+            new NbtString("id", withTexture ? "minecraft:stone" : "minecraft:player_head"), components
         };
 
         Assert.That(ModDescriptionService.TryGetShardTagFromName(NBT.GetName(compound), out var tag), Is.True);
         Assert.That(tag, Is.EqualTo(parsedTag));
-        Assert.That(ModDescriptionService.TryGetExactShardTagFromName(prefix + "Skeleton Shard", out _), Is.EqualTo(exact));
-        Assert.That(ModDescriptionService.TryGetShardTagFromName(prefix + "Skeleton Shard", out var resolvedTag), Is.True);
-        Assert.That(resolvedTag, Is.EqualTo(decodedTag));
+        Assert.That(ModDescriptionService.TryGetExactShardTagFromName(prefix + "Skeleton Shard", out _), Is.EqualTo(exact == true));
+        Assert.That(ModDescriptionService.TryGetShardTagFromName(prefix + "Skeleton Shard", out var resolvedTag), Is.EqualTo(exact.HasValue));
+        Assert.That(resolvedTag, Is.EqualTo(exact.HasValue ? decodedTag : null));
 
         await (handler.TryStore(tag, compound) ?? Task.CompletedTask);
 
@@ -381,12 +393,48 @@ public class ItemSkinHandlerTests
     }
 
     [Test]
+    public async Task NestedNativeShardNameCannotIdentifyItemFromPartialText()
+    {
+        const string tag = "SHARD_SKELETOR";
+        var itemsApi = new Mock<IItemsApi>();
+        var handler = new ItemSkinHandler(itemsApi.Object);
+        handler.ApplyNoIconList([tag]);
+        var prefix = new NbtCompound { new NbtList("extra", new[] { new NbtString("64x ") }) };
+        var suffix = new NbtCompound { new NbtString("text", "Skeletor Shard") };
+        var name = new NbtCompound("minecraft:custom_name") { new NbtList("extra", new[] { prefix, suffix }) };
+        var item = new NbtCompound("") { new NbtString("id", "minecraft:stone"), new NbtCompound("components") { name } };
+        Assert.That(NBT.GetName(item), Is.EqualTo("Skeletor Shard"));
+
+        await (handler.TryStore(tag, item) ?? Task.CompletedTask);
+
+        VerifyPushes(itemsApi, tag, 0);
+    }
+
+    [TestCase(null)]
+    [TestCase("OTHER_ITEM")]
+    public async Task NonShardTagWithoutMatchingNbtIdCannotPost(string id)
+    {
+        var itemsApi = new Mock<IItemsApi>();
+        var handler = new ItemSkinHandler(itemsApi.Object);
+        handler.ApplyNoIconList(["TEST_ITEM"]);
+        var compound = WithTexture("Test Item", id);
+
+        await (handler.TryStore("TEST_ITEM", compound) ?? Task.CompletedTask);
+
+        VerifyPushes(itemsApi, "TEST_ITEM", 0);
+    }
+
+    [Test]
     public async Task NullDisplayNameDoesNotThrowAndStillPushesRealShardTag()
     {
         var itemsApi = new Mock<IItemsApi>();
         var handler = new ItemSkinHandler(itemsApi.Object);
         handler.ApplyNoIconList(["SHARD_FLORA"]);
-        var noName = new NbtCompound(string.Empty) { new NbtString("id", "minecraft:stone") };
+        var noName = new NbtCompound(string.Empty)
+        {
+            new NbtString("id", "minecraft:stone"),
+            new NbtCompound("components") { CustomData("SHARD_FLORA") }
+        };
 
         Assert.That(handler.TryStore("ATTRIBUTE_SHARD", noName), Is.Null);
         await handler.TryStore("SHARD_FLORA", noName);

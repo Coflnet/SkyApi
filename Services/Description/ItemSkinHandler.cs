@@ -18,7 +18,7 @@ namespace Coflnet.Sky.Api.Services;
 public interface IItemSkinHandler
 {
     /// <summary>Stores an item skin when it has not been saved yet.</summary>
-    void StoreIfNeeded(string tag, NbtCompound combound);
+    void StoreIfNeeded(string tag, NbtCompound compound, string nbtTag = null);
 }
 /// <summary>Caches and stores item skins.</summary>
 public class ItemSkinHandler : BackgroundService, IItemSkinHandler
@@ -86,32 +86,27 @@ public class ItemSkinHandler : BackgroundService, IItemSkinHandler
 
 
     /// <inheritdoc/>
-    public void StoreIfNeeded(string tag, NbtCompound compound)
+    public void StoreIfNeeded(string tag, NbtCompound compound, string nbtTag = null)
     {
-        _ = TryStore(tag, compound);
+        _ = TryStore(tag, compound, nbtTag);
     }
 
     /// <summary>
     /// Claims the tag and starts the fire-and-forget push. Returns null when nothing was claimed, otherwise the push task.
     /// </summary>
-    internal Task TryStore(string tag, NbtCompound compound)
+    internal Task TryStore(string tag, NbtCompound compound, string nbtTag = null)
     {
         if (tag == null)
             return null;
-        // Minecraft-formatted (color coded) display name of the item, e.g. from a bazaar order
-        // screen ("§6§lSELL §9Enchanted Redstone"); SkyItems sanitizes/validates it before storing.
-        var displayName = ReadDisplayName(compound);
-        var nameIsExactShard = false;
-        if (tag == "ATTRIBUTE_SHARD")
-        {
-            // this is a new attribute shard, we need to set the tag
-            if (displayName == null || !ModDescriptionService.TryGetExactShardTagFromName(displayName, out tag))
-                return null;
-            nameIsExactShard = true;
-        }
+        var genericShard = tag == "ATTRIBUTE_SHARD";
+        var hasItemId = !genericShard && tag == (nbtTag ?? NBT.ItemID(compound));
+        var displayName = ReadDisplayName(compound, !hasItemId);
+        if (genericShard && (displayName == null || !ModDescriptionService.TryGetExactShardTagFromName(displayName, out tag)))
+            return null;
         if (!skinTags.TryGetValue(tag, out var state) || state == SkinState.TextureAttempted)
             return null;
-        displayName = ResolveSaleName(tag, displayName, compound);
+        if (hasItemId)
+            displayName = ResolveSaleName(tag, displayName, compound);
         var skullUrl = ResolveTextureUrl(compound);
         if (skullUrl == null)
         {
@@ -122,14 +117,8 @@ public class ItemSkinHandler : BackgroundService, IItemSkinHandler
         else if (!skinTags.TryUpdate(tag, SkinState.TextureAttempted, SkinState.Eligible)
             && !skinTags.TryUpdate(tag, SkinState.TextureAttempted, SkinState.NameAttempted))
             return null;
-        if (!nameIsExactShard && displayName != null && tag.StartsWith("SHARD_", StringComparison.Ordinal))
-        {
-            // The parser may have seen only part of the name. Reject conflicting exact matches and all fuzzy matches.
-            if (ModDescriptionService.TryGetExactShardTagFromName(displayName, out var exactTag)
-                ? exactTag != tag
-                : ModDescriptionService.TryGetShardTagFromName(displayName, out _))
-                return Task.CompletedTask;
-        }
+        if (!genericShard && !MatchesIdentity(tag, displayName, hasItemId))
+            return Task.CompletedTask;
         return Task.Run(async () =>
         {
             try
@@ -144,12 +133,27 @@ public class ItemSkinHandler : BackgroundService, IItemSkinHandler
         });
     }
 
-    // The shared JSON decoder drops root text and can return an error string. Read
-    // JSON before it reaches that decoder, keeping the native NBT path unchanged.
-    private static string ReadDisplayName(NbtCompound item)
+    private static bool MatchesIdentity(string tag, string displayName, bool hasItemId)
+    {
+        if (hasItemId && !tag.StartsWith("SHARD_", StringComparison.Ordinal))
+            return true;
+        if (displayName == null)
+            return hasItemId;
+        if (ModDescriptionService.TryGetExactShardTagFromName(displayName, out var exactTag))
+            return exactTag == tag;
+        // Only an authoritative ID can stand alone. Keep rejecting fuzzy shard names.
+        return hasItemId && !ModDescriptionService.TryGetShardTagFromName(displayName, out _);
+    }
+
+    // The shared JSON decoder drops root text and can return an error string.
+    private static string ReadDisplayName(NbtCompound item, bool requireComplete)
     {
         var name = item.Get<NbtCompound>("tag")?.Get<NbtCompound>("display")?.Get("Name")
             ?? item.Get<NbtCompound>("components")?.Get("minecraft:custom_name");
+        // The native decoder reads only one level of extras.
+        if (requireComplete && name is NbtCompound native && native.Get("extra") is NbtList extra
+            && extra.OfType<NbtCompound>().Any(child => child.Contains("extra")))
+            return null;
         return name is NbtString text ? DecodeText(text.Value) : NBT.GetName(item);
     }
 
