@@ -100,13 +100,24 @@ public class ItemSkinHandler : BackgroundService, IItemSkinHandler
             return null;
         var genericShard = tag == "ATTRIBUTE_SHARD";
         var hasItemId = !genericShard && tag == (nbtTag ?? NBT.ItemID(compound));
-        var displayName = ReadDisplayName(compound, !hasItemId);
-        if (genericShard && (displayName == null || !ModDescriptionService.TryGetExactShardTagFromName(displayName, out tag)))
+        var displayName = ReadDisplayName(compound);
+        if (!hasItemId && displayName == null)
+            return null;
+        if (genericShard && !ModDescriptionService.TryGetExactShardTagFromName(ShardName(displayName), out tag))
             return null;
         if (!skinTags.TryGetValue(tag, out var state) || state == SkinState.TextureAttempted)
             return null;
         if (hasItemId)
             displayName = ResolveSaleName(tag, displayName, compound);
+        string unresolvedName = null;
+        if (!genericShard && displayName != null && (!hasItemId || tag.StartsWith("SHARD_", StringComparison.Ordinal)))
+        {
+            var name = ShardName(displayName);
+            if (!ModDescriptionService.TryGetExactShardTagFromName(name, out var exactTag))
+                unresolvedName = name;
+            else if (exactTag != tag)
+                return null;
+        }
         var skullUrl = ResolveTextureUrl(compound);
         if (skullUrl == null)
         {
@@ -117,7 +128,8 @@ public class ItemSkinHandler : BackgroundService, IItemSkinHandler
         else if (!skinTags.TryUpdate(tag, SkinState.TextureAttempted, SkinState.Eligible)
             && !skinTags.TryUpdate(tag, SkinState.TextureAttempted, SkinState.NameAttempted))
             return null;
-        if (!genericShard && !MatchesIdentity(tag, displayName, hasItemId))
+        // Keep fuzzy lookups throttled. Only an authoritative ID can stand alone.
+        if (unresolvedName != null && (!hasItemId || ModDescriptionService.TryGetShardTagFromName(unresolvedName, out _)))
             return Task.CompletedTask;
         return Task.Run(async () =>
         {
@@ -133,43 +145,47 @@ public class ItemSkinHandler : BackgroundService, IItemSkinHandler
         });
     }
 
-    private static bool MatchesIdentity(string tag, string displayName, bool hasItemId)
-    {
-        if (hasItemId && !tag.StartsWith("SHARD_", StringComparison.Ordinal))
-            return true;
-        if (displayName == null)
-            return hasItemId;
-        if (ModDescriptionService.TryGetExactShardTagFromName(displayName, out var exactTag))
-            return exactTag == tag;
-        // Only an authoritative ID can stand alone. Keep rejecting fuzzy shard names.
-        return hasItemId && !ModDescriptionService.TryGetShardTagFromName(displayName, out _);
-    }
+    private static string ShardName(string displayName) =>
+        Regex.Replace(StripColors(displayName), @"^(?:BUY |SELL )?[0-9]+(?:,[0-9]{3})*[xX]\s+", "");
 
     // The shared JSON decoder drops root text and can return an error string.
-    private static string ReadDisplayName(NbtCompound item, bool requireComplete)
+    private static string ReadDisplayName(NbtCompound item)
     {
-        var name = item.Get<NbtCompound>("tag")?.Get<NbtCompound>("display")?.Get("Name")
-            ?? item.Get<NbtCompound>("components")?.Get("minecraft:custom_name");
-        // The native decoder reads only one level of extras.
-        if (requireComplete && name is NbtCompound native && native.Get("extra") is NbtList extra
-            && extra.OfType<NbtCompound>().Any(child => child.Contains("extra")))
-            return null;
-        return name is NbtString text ? DecodeText(text.Value) : NBT.GetName(item);
+        var legacy = item.Get<NbtCompound>("tag")?.Get<NbtCompound>("display")?.Get("Name");
+        var name = legacy ?? item.Get<NbtCompound>("components")?.Get("minecraft:custom_name");
+        if (name is NbtString text)
+            return DecodeText(text.Value);
+        return legacy == null && IsCompleteNativeText(name) ? NBT.GetName(item) : null;
+    }
+
+    // The shared native decoder reads literal text and just one level of extras.
+    private static bool IsCompleteNativeText(NbtTag part)
+    {
+        if (part is not NbtCompound component)
+            return false;
+        var extra = component.Get("extra");
+        if (component.Get("text") is not NbtString && (extra == null || component.Count != 1))
+            return false;
+        return extra == null || extra is NbtList children && children.All(child =>
+            child is NbtString || child is NbtCompound literal && literal.Get("text") is NbtString && !literal.Contains("extra"));
     }
 
     private static IEnumerable<string> ReadLore(NbtCompound item)
     {
         var legacy = item.Get<NbtCompound>("tag")?.Get<NbtCompound>("display")?.Get<NbtList>("Lore");
         var lore = legacy ?? item.Get<NbtCompound>("components")?.Get<NbtList>("minecraft:lore");
-        if (lore == null || lore.Count == 0 || lore[0] is not NbtString)
-            return NBT.GetLore(item);
-        return lore.Select(line => DecodeText(line.StringValue, legacy != null));
+        if (lore == null || lore.Count == 0)
+            return [];
+        if (lore[0] is NbtString)
+            return lore.Select(line => DecodeText(line.StringValue, legacy != null));
+        // Stop before an unreadable line can look like a heading, spacer or name.
+        return lore.TakeWhile(IsCompleteNativeText).Zip(NBT.GetLore(item), (_, text) => text);
     }
 
     private static string DecodeText(string value, bool legacyLore = false)
     {
         var trimmed = value.AsSpan().TrimStart();
-        if (trimmed.StartsWith("[") && trimmed[1..].TrimStart() is ['{' or '"', ..])
+        if (trimmed.StartsWith("[") && trimmed[1..].TrimStart() is ['{' or '"' or '[', ..])
             return null;
         if (!trimmed.StartsWith("{"))
             return value;
@@ -225,8 +241,10 @@ public class ItemSkinHandler : BackgroundService, IItemSkinHandler
             text.Append("§o");
     }
 
-    private static string PlainText(string text) =>
-        Regex.Replace(text ?? "", "§[0-9a-fklmnor]", "", RegexOptions.IgnoreCase).Trim();
+    private static string StripColors(string text) =>
+        Regex.Replace(text ?? "", "§[0-9a-fklmnor]", "", RegexOptions.IgnoreCase);
+
+    private static string PlainText(string text) => StripColors(text).Trim();
 
     private static bool IsHeadingOrBlank(string name) =>
         name.Length == 0 || name.Equals("Fire Sale", StringComparison.OrdinalIgnoreCase);
