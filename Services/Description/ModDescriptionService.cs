@@ -420,8 +420,12 @@ public partial class ModDescriptionService : IDisposable
                 var compound = (NbtCompound)items[index];
                 if (compound.Count != 0)
                 {
-                    item = InventoryItemFromNbt(compound, auctionRepresent[index].auction?.Tag, petInfo);
-                    itemSkinHandler.StoreIfNeeded(item.Tag, compound);
+                    // GetRemainingAttributes removes the ID from the compound.
+                    var nbtTag = NBT.ItemID(compound);
+                    var parsedTag = auctionRepresent[index].auction?.Tag;
+                    var tag = parsedTag?.StartsWith("SHARD_") == true ? parsedTag : nbtTag;
+                    item = InventoryItemFromNbt(compound, tag, petInfo);
+                    itemSkinHandler.StoreIfNeeded(tag, compound, nbtTag);
                 }
             }
             catch (Exception e) when (e is not OutOfMemoryException)
@@ -434,13 +438,13 @@ public partial class ModDescriptionService : IDisposable
         return result;
     }
 
-    private Item InventoryItemFromNbt(NbtCompound compound, string parsedTag, ParsedPetInfoAllowance petInfo)
+    private Item InventoryItemFromNbt(NbtCompound compound, string tag, ParsedPetInfoAllowance petInfo)
     {
         List<string> lore = null;
         var item = new Item()
         { // order of parsing is important
             Enchantments = NBT.GetEnchants(compound),
-            Tag = parsedTag?.StartsWith("SHARD_") == true ? parsedTag : NBT.ItemID(compound),
+            Tag = tag,
             ItemName = NBT.GetName(compound),
             Description = string.Join('\n', lore = NBT.GetLore(compound).ToList()),
             Color = NBT.GetColor(compound),

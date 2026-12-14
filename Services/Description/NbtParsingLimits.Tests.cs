@@ -3,6 +3,8 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
 using System.Linq;
+using System.Threading;
+using System.Threading.Tasks;
 using AwesomeAssertions;
 using Coflnet.Sky.Api.Services;
 using Coflnet.Sky.Api.Services.Description;
@@ -181,6 +183,27 @@ public class NbtParsingLimitsTests
         items.Should().OnlyContain(i => i.Tag == "STICK" && i.Count == 2);
         items.Select(i => i.ItemName).Should().Equal(NBT.GetName(simple), NBT.GetName(item));
         logger.Entries.Should().NotContain(e => e.Level == LogLevel.Error);
+    }
+
+    [Test]
+    public async Task AuthoritativeShardIdSurvivesAttributeReductionForTextureOnlyUpdate()
+    {
+        const string tag = "SHARD_SKELETOR";
+        var posted = new TaskCompletionSource();
+        var api = new Mock<IItemsApi>();
+        api.Setup(a => a.ItemItemTagTexturePostAsync(tag, It.IsNotNull<string>(), null, It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .Callback(() => posted.TrySetResult()).Returns(Task.CompletedTask);
+        var handler = new ItemSkinHandler(api.Object);
+        handler.ApplyNoIconList([tag]);
+        using var parser = new ModDescriptionService(null, null, null, null, null, null, logger, null,
+            null, null, handler, null, null, null, null, null, null);
+        var shard = Item(tag);
+        shard.Get<NbtCompound>("tag").Remove("display");
+
+        var item = parser.InventoryToItems(new() { FullInventoryNbt = Encode(shard) }).Single();
+
+        item.Tag.Should().Be(tag);
+        await posted.Task.WaitAsync(TimeSpan.FromSeconds(2));
     }
 
     [Test]
