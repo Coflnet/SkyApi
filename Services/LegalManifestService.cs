@@ -37,6 +37,10 @@ public sealed class LegalManifestService : BackgroundService
     private static readonly Counter RejectedDownloads = Metrics.CreateCounter(
         "sky_api_legal_manifest_rejected_downloads_total",
         "Legal manifest downloads superseded by a refresh or activation");
+    private static readonly Counter RejectedParts = Metrics.CreateCounter(
+        "sky_api_legal_manifest_rejected_parts_total",
+        "Legal manifest parts rejected for changed content under an existing version",
+        new CounterConfiguration { LabelNames = ["reason"] });
     private static readonly Uri CoflnetOrigin = new("https://coflnet.com/");
     private readonly IHttpClientFactory clients;
     private readonly IConfiguration configuration;
@@ -45,6 +49,10 @@ public sealed class LegalManifestService : BackgroundService
     private readonly Func<TimeSpan, CancellationToken, Task> delay;
     private readonly Func<int, string, string, Task<AgreementAcceptanceRecord>> lookupAcceptance;
     private readonly object publicationLock = new();
+    // A signup may have seen a staged version even after it has been withdrawn.
+    private readonly Dictionary<string, LegalDeclarationSnapshot> declarations = [];
+    private readonly Dictionary<string, LegalDocumentSnapshot> withdrawals = [];
+    private readonly Dictionary<(string Key, string Version), string> documentHashes = [];
     private long refreshGeneration;
     private long lastAppliedGeneration;
     private TermsAcceptancePolicy policy = new();
@@ -52,7 +60,7 @@ public sealed class LegalManifestService : BackgroundService
     private TimeSpan refreshInterval = DefaultRefreshInterval;
 
     // A read can cross the effective time even while a download or retry is in progress.
-    internal TermsAcceptancePolicy Policy => UpdatePolicy();
+    internal TermsAcceptancePolicy Policy => UpdatePolicy().Policy;
 
     internal Task<AgreementAcceptanceRecord> GetAcceptance(int userId, LegalAgreementSnapshot agreement) =>
         agreement == null ? Task.FromResult<AgreementAcceptanceRecord>(null)
@@ -131,12 +139,10 @@ public sealed class LegalManifestService : BackgroundService
     {
         while (!stoppingToken.IsCancellationRequested)
         {
-            var nextDelay = refreshInterval;
+            TimeSpan nextDelay;
             try
             {
-                await RefreshOnceAsync(stoppingToken);
-                if (Current == null)
-                    nextDelay = MaximumRefreshInterval;
+                nextDelay = await RefreshOnceAsync(stoppingToken);
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -158,11 +164,12 @@ public sealed class LegalManifestService : BackgroundService
         }
     }
 
-    internal async Task RefreshOnceAsync(CancellationToken cancellationToken)
+    internal async Task<TimeSpan> RefreshOnceAsync(CancellationToken cancellationToken)
     {
         UpdatePolicy();
         var generation = Interlocked.Increment(ref refreshGeneration);
-        UpdatePolicy(await Load(manifestUri, cancellationToken), generation);
+        var loaded = await Load(manifestUri, cancellationToken);
+        return UpdatePolicy(loaded, generation).Superseded ? TimeSpan.Zero : refreshInterval;
     }
 
     private TimeSpan DelayUntilRefresh(TimeSpan interval)
@@ -174,14 +181,16 @@ public sealed class LegalManifestService : BackgroundService
         return remaining <= TimeSpan.Zero ? TimeSpan.Zero : Min(remaining, interval);
     }
 
-    private TermsAcceptancePolicy UpdatePolicy(LegalManifestSnapshot loaded = null, long generation = 0)
+    private (TermsAcceptancePolicy Policy, bool Superseded) UpdatePolicy(
+        LegalManifestSnapshot loaded = null, long generation = 0)
     {
         TermsAcceptancePolicy previous, current;
-        bool rejected;
+        bool superseded;
+        List<VersionConflict> conflicts = null;
         lock (publicationLock)
         {
             if (loaded == null && policy.Pending == null)
-                return policy;
+                return (policy, false);
             previous = policy;
             var now = utcNow();
             if (policy.Pending is { } pending && pending.Agreement.EffectiveFromUtc <= now.UtcDateTime)
@@ -190,15 +199,24 @@ public sealed class LegalManifestService : BackgroundService
                 Activate(pending);
                 lastAppliedGeneration = Interlocked.Increment(ref refreshGeneration);
             }
-            rejected = loaded != null && !TryPublish(loaded, now, generation);
+            superseded = loaded != null && generation <= lastAppliedGeneration;
+            if (loaded != null && !superseded)
+                conflicts = Publish(loaded, now, generation);
             current = policy;
         }
 
-        if (rejected)
+        if (superseded)
         {
             RejectedDownloads.Inc();
             logger.LogWarning("Discarding superseded legal manifest download {Generation}.", generation);
         }
+        if (conflicts != null)
+            foreach (var (reason, key, version) in conflicts)
+            {
+                RejectedParts.WithLabels(reason).Inc();
+                logger.LogError("Rejected changed content for {Key} version {Version}. A new version is required.",
+                    key, version);
+            }
         if (previous.Active != current.Active)
             logger.LogInformation(
                 "Legal manifest changed: withdrawal version {OldWithdrawalVersion} -> {NewWithdrawalVersion}, "
@@ -211,27 +229,72 @@ public sealed class LegalManifestService : BackgroundService
             logger.LogInformation(
                 "The legal agreement becomes effective at {EffectiveFromUtc}; enforcement is deferred.",
                 current.Pending.Agreement.EffectiveFromUtc);
-        return current;
+        return (current, superseded);
     }
 
-    private bool TryPublish(LegalManifestSnapshot loaded, DateTimeOffset now, long generation)
+    private List<VersionConflict> Publish(
+        LegalManifestSnapshot loaded, DateTimeOffset now, long generation)
     {
-        if (generation <= lastAppliedGeneration)
-            return false;
-
         lastAppliedGeneration = generation;
+        List<VersionConflict> conflicts = [];
+        var future = loaded.Agreement.EffectiveFromUtc > now.UtcDateTime;
+        var agreement = VerifyAgreementVersions(loaded.Agreement, future, conflicts);
+        if (agreement == null)
+            return conflicts;
+
+        var declaration = loaded.PremiumEarlyStart;
+        if (!declarations.TryAdd(declaration.Version, declaration)
+            && !SameHashes(declarations[declaration.Version].Sha256, declaration.Sha256))
+        {
+            conflicts.Add(new("declaration_version_reused", "premiumEarlyStart", declaration.Version));
+            declaration = declarations[declaration.Version];
+        }
+
+        var withdrawal = loaded.Withdrawal;
+        if (!withdrawals.TryAdd(withdrawal.Version, withdrawal)
+            && !SameHashes(withdrawals[withdrawal.Version].Sha256, withdrawal.Sha256))
+        {
+            conflicts.Add(new("withdrawal_version_reused", "withdrawal", withdrawal.Version));
+            withdrawal = withdrawals[withdrawal.Version];
+        }
+
+        var snapshot = new LegalManifestSnapshot(agreement, withdrawal, declaration);
         LoadedTimestamp.Set(now.ToUnixTimeSeconds());
-        if (loaded.Agreement.EffectiveFromUtc <= now.UtcDateTime)
-            Activate(loaded);
+        if (future)
+            policy = new(policy.Active, snapshot);
         else
-            policy = new(policy.Active, loaded);
-        return true;
+            Activate(snapshot);
+        return conflicts;
     }
+
+    private LegalAgreementSnapshot VerifyAgreementVersions(
+        LegalAgreementSnapshot agreement, bool future, List<VersionConflict> conflicts)
+    {
+        // The root commits to every document. Never splice old documents into a new root.
+        var changed = agreement.Documents.FirstOrDefault(document =>
+            documentHashes.TryGetValue((document.Key, document.Version), out var hash)
+            && !string.Equals(hash, document.AcceptanceHash, StringComparison.OrdinalIgnoreCase));
+        if (changed != null)
+        {
+            conflicts.Add(new("agreement_document_version_reused", changed.Key, changed.Version));
+            // Falling back to an active root for a future release would publish its other parts early.
+            return (future ? policy.Pending : policy.Active)?.Agreement;
+        }
+
+        foreach (var document in agreement.Documents)
+            documentHashes.TryAdd((document.Key, document.Version), document.AcceptanceHash);
+        return agreement;
+    }
+
+    private static bool SameHashes(IReadOnlyDictionary<string, string> left, IReadOnlyDictionary<string, string> right) =>
+        left.All(item => string.Equals(item.Value, right[item.Key], StringComparison.OrdinalIgnoreCase));
 
     private void Activate(LegalManifestSnapshot snapshot)
     {
         var previous = policy.Active;
-        if (previous != null && Describe(previous) == Describe(snapshot))
+        if (previous?.Agreement.Hash == snapshot.Agreement.Hash
+            && previous.Withdrawal.Version == snapshot.Withdrawal.Version
+            && previous.PremiumEarlyStart.Version == snapshot.PremiumEarlyStart.Version)
         {
             if (policy.Pending != null)
                 policy = new(previous);
@@ -244,15 +307,7 @@ public sealed class LegalManifestService : BackgroundService
         WithdrawalVersionInfo.WithLabels(snapshot.Withdrawal.Version).Set(1);
     }
 
-    private static string Describe(LegalManifestSnapshot snapshot) =>
-        string.Join(
-            "|",
-            snapshot.Agreement.Hash,
-            snapshot.Agreement.EffectiveFromUtc.Ticks,
-            snapshot.Withdrawal.Version,
-            string.Join(",", snapshot.Withdrawal.Sha256.OrderBy(item => item.Key).Select(item => $"{item.Key}={item.Value}")),
-            snapshot.PremiumEarlyStart.Version,
-            string.Join(",", snapshot.PremiumEarlyStart.Sha256.OrderBy(item => item.Key).Select(item => $"{item.Key}={item.Value}")));
+    private readonly record struct VersionConflict(string Reason, string Key, string Version);
 
     private async Task<LegalManifestSnapshot> Load(Uri uri, CancellationToken cancellationToken)
     {
