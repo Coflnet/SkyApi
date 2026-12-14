@@ -75,12 +75,13 @@ public class ItemSkinHandlerTests
         return item;
     }
 
-    // PlayerState MenuSample, "(3/#) Previous Fire Sales", 2026-12-14.
+    // PlayerState MenuSample, "(3/#) Previous Fire Sales" and "(1/#)" (Barkshatter), 2026-12-14.
     [TestCase("PET_SKIN_HEDGEHOG_STRAWBERRY", "Strawberry Hedgehog Skin", "Consumed on use")]
     [TestCase("SHARK_SCALE_HOODIE_SEAL", "Seal Hoodie Skin", "Combinable in Anvil")]
     [TestCase("UNIQUE_RUNE_AXE_RAINBOW", "§6◆ Fading §cR§6a§ei§an§bb§9o§dw§6 Rune III", "Requires level 0")]
     [TestCase("JERRY_NEW_YEAR_26", "A Very Jerry New Year 2026", "")]
     [TestCase("UNIQUE_RUNE_CROWNED", "◆ Crowned Rune III", "")]
+    [TestCase("UNIQUE_RUNE_AXE_SHATTER", "◆ Barkshatter Rune III", "Requires level 0")]
     public async Task PreviousFireSalesForwardFormattedNameAfterHeading(string tag, string name, string detail)
     {
         var (itemsApi, called) = SetupCapturingApi();
@@ -88,11 +89,58 @@ public class ItemSkinHandlerTests
         handler.ApplyNoIconList([tag]);
         var compound = WithLore(WithDisplayName("EXCLUSIVE ITEM"), "Fire Sale", "", name, detail);
 
-        await handler.TryStore(tag, compound);
-
+        Assert.That(handler.TryStore(tag, compound), Is.Not.Null);
         Assert.That((await AwaitCall(called)).name, Is.EqualTo(name));
     }
 
+    // Same MenuSample layout with the display name or name line split into JSON components.
+    [TestCase("EXCLUSIVE ITEM", """{"text":"Strawberry ","extra":[{"text":"Hedgehog Skin"}]}""")]
+    [TestCase("""{"text":"EXCLUSIVE ","extra":[{"text":"ITEM"}]}""", "Strawberry Hedgehog Skin")]
+    [TestCase("""{"text":"EXCLUSIVE ","extra":["ITEM"]}""", "Strawberry Hedgehog Skin")]
+    [TestCase("""{"text":"Strawberry ","extra":[{"text":"Hedgehog","extra":[" Skin"]}]}""", "Consumed on use")]
+    [TestCase("§6Fire Sale", "Strawberry Hedgehog Skin")]
+    public async Task SaleComponentsForwardTheWholeName(string display, string line)
+    {
+        const string tag = "PET_SKIN_HEDGEHOG_STRAWBERRY";
+        var (itemsApi, called) = SetupCapturingApi();
+        var handler = new ItemSkinHandler(itemsApi.Object);
+        handler.ApplyNoIconList([tag]);
+        var components = new NbtCompound("components")
+        {
+            new NbtString("minecraft:custom_name", display),
+            new NbtList("minecraft:lore", new[] { new NbtString("Fire Sale"), new NbtString(""), new NbtString(line) })
+        };
+
+        Assert.That(handler.TryStore(tag, new NbtCompound("") { components }), Is.Not.Null);
+        Assert.That((await AwaitCall(called)).name, Is.EqualTo("Strawberry Hedgehog Skin"));
+    }
+
+    [Test]
+    public void ExcessiveJsonDoesNotClaimTheName()
+    {
+        const string tag = "PET_SKIN_HEDGEHOG_STRAWBERRY";
+        var handler = new ItemSkinHandler(new Mock<IItemsApi>().Object);
+        handler.ApplyNoIconList([tag]);
+        var nested = """{"text":"Strawberry Hedgehog Skin"}""";
+        for (var i = 0; i < 10; i++)
+            nested = """{"text":"","extra":[""" + nested + "]}";
+
+        Assert.That(handler.TryStore(tag, WithDisplayName(nested)), Is.Null);
+        Assert.That(handler.TryStore(tag, WithDisplayName("""{"text":"Skin"}""" + new string(' ', 4096))), Is.Null);
+    }
+
+    [TestCase("Fire Sale", "Loading...", null)]
+    [TestCase("§6Fire Sale", "Loading...", null)]
+    [TestCase("§c!unavailable", null, null)]
+    [TestCase("""{"text":""", null, null)]
+    [TestCase("""[{"text":"!unavailable"}]""", null, null)]
+    [TestCase("""{"text":"Sled","text":"Penguin Skin"}""", null, null)]
+    [TestCase("EXCLUSIVE ITEM", """{"extra":["Sled ",{"text":"Penguin Skin"}]}""", "Sled Penguin Skin")]
+    [TestCase("EXCLUSIVE ITEM", """{"text":"Sled Penguin","extra":[null]}""", null)]
+    [TestCase("EXCLUSIVE ITEM", """{"text":"Sled Penguin","extra":[{"text":""", null)]
+    [TestCase("EXCLUSIVE ITEM", """{"text":"Sled ","extra":[{"translate":"missing"},{"text":"Penguin Skin"}]}""", null)]
+    [TestCase("EXCLUSIVE ITEM", """{"text":"Sled ","extra":["Penguin Skin"]}""", "Sled Penguin Skin")]
+    [TestCase("EXCLUSIVE ITEM", """{"text":"Sled ","extra":[{"color":"gold","text":"Penguin Skin"}]}""", "Sled §6Penguin Skin")]
     [TestCase("§c§lUPCOMING SALE", "§6Sled Penguin Skin", "§6Sled Penguin Skin")]
     [TestCase("UPCOMING SALE", "§6Fire Sale", null)]
     [TestCase("UPCOMING SALE", null, null)]
@@ -121,6 +169,7 @@ public class ItemSkinHandlerTests
     }
 
     [TestCase("§cUPCOMING SALE")]
+    [TestCase("§6Fire Sale")]
     [TestCase("§r  ")]
     public async Task EmptySightingLeavesNameClaimForNextSaleSighting(string emptyDisplay)
     {

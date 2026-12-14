@@ -1,6 +1,8 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Linq;
+using System.Text;
+using System.Text.Json;
 using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
@@ -98,7 +100,7 @@ public class ItemSkinHandler : BackgroundService, IItemSkinHandler
             return null;
         // Minecraft-formatted (color coded) display name of the item, e.g. from a bazaar order
         // screen ("§6§lSELL §9Enchanted Redstone"); SkyItems sanitizes/validates it before storing.
-        var displayName = NBT.GetName(compound);
+        var displayName = ReadDisplayName(compound);
         var nameIsExactShard = false;
         if (tag == "ATTRIBUTE_SHARD")
         {
@@ -140,22 +142,100 @@ public class ItemSkinHandler : BackgroundService, IItemSkinHandler
         });
     }
 
+    // The shared JSON decoder drops root text and can return an error string. Read
+    // JSON before it reaches that decoder, keeping the native NBT path unchanged.
+    private static string ReadDisplayName(NbtCompound item)
+    {
+        var name = item.Get<NbtCompound>("tag")?.Get<NbtCompound>("display")?.Get<NbtString>("Name");
+        if (name == null)
+            item.Get<NbtCompound>("components")?.TryGet("minecraft:custom_name", out name);
+        return name == null ? NBT.GetName(item) : DecodeText(name.Value);
+    }
+
+    private static IEnumerable<string> ReadLore(NbtCompound item)
+    {
+        var legacy = item.Get<NbtCompound>("tag")?.Get<NbtCompound>("display")?.Get<NbtList>("Lore");
+        var lore = legacy ?? item.Get<NbtCompound>("components")?.Get<NbtList>("minecraft:lore");
+        if (lore == null || lore.Count == 0 || lore[0] is not NbtString)
+            return NBT.GetLore(item);
+        return lore.Select(line => DecodeText(line.StringValue, legacy != null));
+    }
+
+    private static string DecodeText(string value, bool legacyLore = false)
+    {
+        var trimmed = value.AsSpan().TrimStart();
+        if (trimmed.StartsWith("[") && trimmed[1..].TrimStart() is ['{' or '"', ..])
+            return null;
+        if (!trimmed.StartsWith("{"))
+            return value;
+        if (value.Length > 4096)
+            return null;
+        try
+        {
+            using var json = JsonDocument.Parse(value, new JsonDocumentOptions { MaxDepth = 16, AllowDuplicateProperties = false });
+            // Keep rejecting bare JSON text in legacy lore, where plain strings are expected.
+            if (legacyLore && !json.RootElement.TryGetProperty("extra", out _))
+                return null;
+            var text = new StringBuilder();
+            return AppendText(json.RootElement, text) ? text.ToString() : null;
+        }
+        catch (Exception e) when (e is System.Text.Json.JsonException or InvalidOperationException)
+        {
+            return null;
+        }
+    }
+
+    private static bool AppendText(JsonElement part, StringBuilder text)
+    {
+        if (part.ValueKind == JsonValueKind.String)
+        {
+            text.Append(part.GetString());
+            return true;
+        }
+        if (part.ValueKind != JsonValueKind.Object)
+            return false;
+        var hasExtra = part.TryGetProperty("extra", out var extra);
+        if (part.TryGetProperty("text", out var content))
+        {
+            if (content.ValueKind != JsonValueKind.String)
+                return false;
+            AppendFormatting(part, text);
+            text.Append(content.GetString());
+        }
+        else if (!hasExtra || part.GetPropertyCount() != 1)
+            return false; // Only an extra-only wrapper can omit text.
+        return !hasExtra || extra.ValueKind == JsonValueKind.Array && extra.EnumerateArray().All(child => AppendText(child, text));
+    }
+
+    private static void AppendFormatting(JsonElement part, StringBuilder text)
+    {
+        if (part.TryGetProperty("color", out var color) && color.ValueKind == JsonValueKind.String)
+            text.Append(TextLine.GetColorCode(color.GetString()));
+        if (part.TryGetProperty("bold", out var bold) && bold.ValueKind == JsonValueKind.True)
+            text.Append("§l");
+        if (part.TryGetProperty("italic", out var italic) && italic.ValueKind == JsonValueKind.True)
+            text.Append("§o");
+    }
+
     private static string ResolveSaleName(string tag, string displayName, NbtCompound compound)
     {
         static string PlainText(string text) => Regex.Replace(text ?? "", "§[0-9a-fklmnor]", "", RegexOptions.IgnoreCase).Trim();
-        static bool IsPlaceholder(string name) => name is "UPCOMING SALE" or "EXCLUSIVE ITEM";
+        static bool IsPlaceholder(string name) => name is "UPCOMING SALE" or "EXCLUSIVE ITEM"
+            || name.Equals("Fire Sale", StringComparison.OrdinalIgnoreCase);
 
         var plain = PlainText(displayName);
         if (!IsPlaceholder(plain))
-            return plain.Length == 0 ? null : displayName;
+            return plain.Length == 0 || plain.StartsWith('!') ? null : displayName;
 
         // Only the first visible line after the optional heading can be the name.
-        foreach (var line in NBT.GetLore(compound))
+        foreach (var line in ReadLore(compound))
         {
+            if (line == null)
+                return null;
             var name = PlainText(line);
             if (name.Length == 0 || name.Equals("Fire Sale", StringComparison.OrdinalIgnoreCase))
                 continue;
-            return !IsPlaceholder(name) && MatchesTag(name, tag) ? line : null;
+            return !name.StartsWith('!') && !IsPlaceholder(name) && MatchesTag(name, tag) ? line : null;
         }
         return null;
     }
@@ -165,7 +245,8 @@ public class ItemSkinHandler : BackgroundService, IItemSkinHandler
         var words = Regex.Split(name, @"\W+");
         return tag.Split('_', StringSplitOptions.RemoveEmptyEntries).Any(word =>
             word is not ("PET" or "SKIN" or "UNIQUE" or "RUNE" or "ITEM" or "COSMETIC")
-            && words.Contains(word, StringComparer.OrdinalIgnoreCase));
+            && words.Any(candidate => candidate.Equals(word, StringComparison.OrdinalIgnoreCase)
+                || word.Length >= 4 && word.All(char.IsLetter) && candidate.Contains(word, StringComparison.OrdinalIgnoreCase)));
     }
 
     private static string ResolveTextureUrl(NbtCompound compound)
