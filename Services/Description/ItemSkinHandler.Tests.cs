@@ -82,6 +82,65 @@ public class ItemSkinHandlerTests
 
     private static NbtCompound CustomData(string id) => new("minecraft:custom_data") { new NbtString("id", id) };
 
+    [Test]
+    public void UnsupportedLegacyDisplayCannotClaimName()
+    {
+        var handler = new ItemSkinHandler(new Mock<IItemsApi>().Object);
+        handler.ApplyNoIconList(["STICK"]);
+        var name = new NbtCompound("Name") { new NbtString("text", "Test Stick") };
+        var item = new NbtCompound("") { new NbtCompound("tag") { new NbtCompound("display") { name } } };
+
+        Assert.That(handler.TryStore("STICK", item, "STICK"), Is.Null);
+    }
+
+    private static NbtCompound NestedText(string prefix, string suffix)
+    {
+        var child = new NbtCompound { new NbtString("text", prefix), new NbtList("extra", new[] { new NbtString(suffix) }) };
+        return new NbtCompound { new NbtList("extra", new[] { child }) };
+    }
+
+    // Synthetic splits of the Previous Fire Sales names below.
+    [TestCase("PET_SKIN_HEDGEHOG_STRAWBERRY", "Fire Sale", "Strawberry Hedgehog", " Skin")]
+    [TestCase("UNIQUE_RUNE_AXE_SHATTER", "EXCLUSIVE ITEM", "Barkshatter", " Rune III", "Barkshatter Rune III")]
+    [TestCase("PET_SKIN_HEDGEHOG_STRAWBERRY", "UPCOMING SALE", "Fire Sale", " details")]
+    public async Task IncompleteNativeLoreLeavesNameAvailable(string tag, string display, string prefix, string suffix,
+        string nextName = "Strawberry Hedgehog Skin")
+    {
+        var (api, called) = SetupCapturingApi();
+        var handler = new ItemSkinHandler(api.Object);
+        handler.ApplyNoIconList([tag]);
+        var complete = new NbtCompound { new NbtString("text", nextName) };
+        var lore = new NbtList("minecraft:lore", new[] { NestedText(prefix, suffix), complete });
+        var components = new NbtCompound("components") { CustomData(tag), new NbtString("minecraft:custom_name", display), lore };
+        var item = new NbtCompound("") { components };
+
+        Assert.That(handler.TryStore(tag, item), Is.Null);
+        lore.RemoveAt(0);
+        await handler.TryStore(tag, item);
+        Assert.That((await AwaitCall(called)).name, Is.EqualTo(nextName));
+    }
+
+    [TestCase("Strawberry Hedgehog", " Skin")]
+    [TestCase("Fire Sale", " details")]
+    public async Task IncompleteNativeDisplayWithItemIdOnlySendsTexture(string prefix, string suffix)
+    {
+        const string tag = "PET_SKIN_HEDGEHOG_STRAWBERRY";
+        var (api, called) = SetupCapturingApi();
+        var handler = new ItemSkinHandler(api.Object);
+        handler.ApplyNoIconList([tag]);
+        var name = NestedText(prefix, suffix);
+        name.Name = "minecraft:custom_name";
+        var lore = new NbtList("minecraft:lore", new[] { new NbtString("Strawberry Hedgehog Skin") });
+        var components = new NbtCompound("components") { CustomData(tag), name, lore };
+        var item = new NbtCompound("") { new NbtString("id", "minecraft:stone"), components };
+
+        await handler.TryStore(tag, item);
+
+        var call = await AwaitCall(called);
+        Assert.That(call.texture, Is.Not.Null);
+        Assert.That(call.name, Is.Null);
+    }
+
     private static NbtCompound WithTexture(string rawName, string id = null)
     {
         var item = WithDisplayName(rawName, id);
@@ -174,6 +233,8 @@ public class ItemSkinHandlerTests
     [TestCase("§c!unavailable", null, null)]
     [TestCase("""{"text":""", null, null)]
     [TestCase("""[{"text":"!unavailable"}]""", null, null)]
+    [TestCase("""[[{"text":"Sled Penguin Skin"}]]""", null, null)]
+    [TestCase("EXCLUSIVE ITEM", """[[{"text":"Sled Penguin Skin"}]]""", null)]
     [TestCase("""{"text":"Sled","text":"Penguin Skin"}""", null, null)]
     // SkyItems #35 preserves these prefixes on receipt. Both display and lore must send them intact.
     [TestCase("""{"text":"Pretty ","extra":[{"text":"Rabbit Skin"}]}""", null, "Pretty Rabbit Skin", "PET_SKIN_RABBIT")]
@@ -354,6 +415,46 @@ public class ItemSkinHandlerTests
         VerifyPushes(itemsApi, "SHARD_ANT", 1);
     }
 
+    [TestCase("SHARD_SKELETOR", "64x ", "Skeletor Shard", true)]
+    [TestCase("SHARD_SKELETOR", "64x ", "Skeletor Shard", false)]
+    [TestCase("ATTRIBUTE_SHARD", "§A64§7x ", "§fSkele§Btor Shard", true)]
+    [TestCase("ATTRIBUTE_SHARD", "§A64§7x ", "§fSkele§Btor Shard", false)]
+    [TestCase("SHARD_SKELETOR", "§6BUY §a1,280x ", "§fSkeletor Shard", true)]
+    [TestCase("SHARD_SKELETOR", "", "Skele§Ator Shard", false)]
+    public async Task StackCountDoesNotChangeExactShardIdentity(string tag, string prefix, string name, bool withTexture)
+    {
+        const string expectedTag = "SHARD_SKELETOR";
+        var api = new Mock<IItemsApi>();
+        var handler = new ItemSkinHandler(api.Object);
+        handler.ApplyNoIconList([expectedTag]);
+        var json = $$"""{"text":"{{prefix}}","extra":[{"text":"{{name}}"}]}""";
+        var components = new NbtCompound("components") { CustomData("ATTRIBUTE_SHARD"), new NbtString("minecraft:custom_name", json) };
+        var item = new NbtCompound("") { components };
+        if (withTexture)
+            item.Add(new NbtString("id", "minecraft:stone"));
+
+        await (handler.TryStore(tag, item) ?? Task.CompletedTask);
+
+        var texture = withTexture ? "https://sky.coflnet.com/static/icon/STONE" : null;
+        api.Verify(a => a.ItemItemTagTexturePostAsync(expectedTag, texture, prefix + name,
+            It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [TestCase("64xSkeletor Shard")]
+    [TestCase("64x Skeletors Shard")]
+    [TestCase("64x Lapis Skeleton Shard")]
+    [TestCase(" Skeletor Shard")]
+    public async Task OnlyStackDecorationCanBeIgnored(string displayName)
+    {
+        const string tag = "SHARD_SKELETOR";
+        var api = new Mock<IItemsApi>();
+        var handler = new ItemSkinHandler(api.Object);
+        handler.ApplyNoIconList([tag]);
+
+        await (handler.TryStore(tag, WithTexture(displayName, "ATTRIBUTE_SHARD")) ?? Task.CompletedTask);
+        VerifyPushes(api, tag, 0);
+    }
+
     [TestCase("Lapis ", true, true)]
     [TestCase("Lapis ", true, false)]
     [TestCase("Lapi ", false, true)]
@@ -386,28 +487,35 @@ public class ItemSkinHandlerTests
         Assert.That(ModDescriptionService.TryGetShardTagFromName(prefix + "Skeleton Shard", out var resolvedTag), Is.EqualTo(exact.HasValue));
         Assert.That(resolvedTag, Is.EqualTo(exact.HasValue ? decodedTag : null));
 
-        await (handler.TryStore(tag, compound) ?? Task.CompletedTask);
+        var claim = handler.TryStore(tag, compound);
+        await (claim ?? Task.CompletedTask);
 
         VerifyPushes(itemsApi, parsedTag, 0);
         VerifyPushes(itemsApi, decodedTag, 0);
+        if (exact != false)
+            Assert.That(claim, Is.Null, "An unreadable or conflicting exact name must leave the tag available");
     }
 
-    [Test]
-    public async Task NestedNativeShardNameCannotIdentifyItemFromPartialText()
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task IncompleteNativeShardNameCannotIdentifyItemFromPartialText(bool nested)
     {
         const string tag = "SHARD_SKELETOR";
         var itemsApi = new Mock<IItemsApi>();
         var handler = new ItemSkinHandler(itemsApi.Object);
         handler.ApplyNoIconList([tag]);
-        var prefix = new NbtCompound { new NbtList("extra", new[] { new NbtString("64x ") }) };
+        var prefix = nested ? new NbtCompound { new NbtList("extra", new[] { new NbtString("64x ") }) }
+            : new NbtCompound { new NbtString("translate", "unknown") };
         var suffix = new NbtCompound { new NbtString("text", "Skeletor Shard") };
         var name = new NbtCompound("minecraft:custom_name") { new NbtList("extra", new[] { prefix, suffix }) };
         var item = new NbtCompound("") { new NbtString("id", "minecraft:stone"), new NbtCompound("components") { name } };
         Assert.That(NBT.GetName(item), Is.EqualTo("Skeletor Shard"));
 
-        await (handler.TryStore(tag, item) ?? Task.CompletedTask);
+        Assert.That(handler.TryStore(tag, item), Is.Null);
 
         VerifyPushes(itemsApi, tag, 0);
+        await handler.TryStore(tag, WithTexture("Skeletor Shard"));
+        VerifyPushes(itemsApi, tag, 1);
     }
 
     [TestCase(null)]
