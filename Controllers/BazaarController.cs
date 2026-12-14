@@ -20,15 +20,18 @@ namespace Coflnet.Sky.Api.Controller
     {
         private BazaarApi bazaarClient;
         private ILogger<BazaarController> logger;
+        private TimeProvider timeProvider;
         /// <summary>
         /// Creates a new instance of <see cref="BazaarApi"/>
         /// </summary>
         /// <param name="bazaarClient"></param>
         /// <param name="logger"></param>
-        public BazaarController(BazaarApi bazaarClient, ILogger<BazaarController> logger)
+        /// <param name="timeProvider"></param>
+        public BazaarController(BazaarApi bazaarClient, ILogger<BazaarController> logger, TimeProvider timeProvider)
         {
             this.bazaarClient = bazaarClient;
             this.logger = logger;
+            this.timeProvider = timeProvider;
         }
 
         /// <summary>
@@ -117,14 +120,18 @@ namespace Coflnet.Sky.Api.Controller
         /// <param name="itemTag">The search term to search for</param>
         /// <param name="timestamp">Whattime to retrieve the information at (defaults to now)</param>
         /// <returns>A quickstatus object representing the order book at that time</returns>
+        /// <remarks>Past snapshots are cached for 6 minutes, the current one (no timestamp or one within 30 seconds of now) for a second.</remarks>
         [Route("{itemTag}/snapshot")]
         [HttpGet]
         [ResponseCache(Duration = 360, Location = ResponseCacheLocation.Any, NoStore = false, VaryByQueryKeys = new string[] { "timestamp" })]
         public async Task<Sky.Bazaar.Client.Model.StorageQuickStatus> GetSnapshot(string itemTag, DateTime timestamp = default)
         {
-            if (timestamp == default)
-                timestamp = DateTime.UtcNow;
-            return await bazaarClient.GetClosestToAsync(itemTag, timestamp.AddSeconds(10).RoundDown(TimeSpan.FromSeconds(20)));
+            var now = timeProvider.GetUtcNow().UtcDateTime;
+            if (!BazaarSnapshotTime.IsLive(timestamp, now))
+                return await bazaarClient.GetClosestToAsync(itemTag, BazaarSnapshotTime.HistoricQueryTime(timestamp));
+            // overrides the attribute's 360 seconds, which kept the current order book in Cloudflare for minutes
+            Response.Headers.CacheControl = BazaarSnapshotTime.LiveCacheControl;
+            return await bazaarClient.GetClosestToAsync(itemTag, BazaarSnapshotTime.LiveQueryTime(now));
         }
 
         /// <summary>

@@ -3,6 +3,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Coflnet.Sky.Commands.Shared;
 using Coflnet.Sky.Crafts.Client.Api;
+using Coflnet.Sky.Crafts.Client.Client;
 using Coflnet.Sky.Crafts.Client.Model;
 using Coflnet.Sky.Items.Client.Api;
 using Coflnet.Sky.Items.Client.Model;
@@ -140,6 +141,27 @@ public class CraftingControllerTests
 
         result.Should().BeOfType<Microsoft.AspNetCore.Mvc.OkObjectResult>();
         craftsApi.Verify(c => c.GetAcquisitionAsync("TERMINATOR", 2, true, It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
+    }
+
+    [Test]
+    public async Task Acquisition_MissingPlanReturnsNotFound()
+    {
+        craftsApi.Setup(c => c.GetAcquisitionAsync("UNKNOWN", 1, true, It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(new ApiException(404, "No plan"));
+
+        var result = await controller.GetAcquisition("UNKNOWN");
+
+        result.Should().BeOfType<Microsoft.AspNetCore.Mvc.NotFoundObjectResult>();
+    }
+
+    [Test]
+    public void Acquisition_UpstreamServerErrorPropagates()
+    {
+        var failure = new ApiException(500, "Crafts unavailable");
+        craftsApi.Setup(c => c.GetAcquisitionAsync("TERMINATOR", 1, true, It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ThrowsAsync(failure);
+
+        Assert.That(Assert.ThrowsAsync<ApiException>(() => controller.GetAcquisition("TERMINATOR")), Is.SameAs(failure));
     }
 }
 #pragma warning restore CS1591 // Missing XML comment for publicly visible type or member
