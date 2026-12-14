@@ -103,14 +103,15 @@ public class PremiumSubscriptionTermSwitchTests
     }
 
     [Test]
-    public void Request_WithAChangedDeclarationVersionThrowsTheCheckoutMessage()
+    public void Request_WithAChangedDeclarationVersionThrowsTheCheckoutError()
     {
         var args = Args();
         args.Declaration.declarationVersion = "v6";
 
-        var ex = Assert.Throws<InvalidOperationException>(() =>
+        var ex = Assert.Throws<CoflnetException>(() =>
             PremiumController.BuildTermSwitchRequest("sub_1", args, "en", EarlyStart, Agreement, Withdrawal));
 
+        Assert.That(ex.Slug, Is.EqualTo("invalid_service_performance_declaration"));
         Assert.That(ex.Message, Is.EqualTo("The Premium declaration changed. Review it and try again."));
     }
 

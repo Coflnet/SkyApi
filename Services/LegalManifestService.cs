@@ -7,9 +7,11 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Coflnet.Sky.Core;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging;
+using Prometheus;
 
 namespace Coflnet.Sky.Api.Services;
 
@@ -19,21 +21,52 @@ public sealed class LegalManifestService : BackgroundService
     private const string AgreementId = "skycofl";
     private const string AgreementKind = "coflnet-legal-agreement-node";
     private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(30);
-    private static readonly TimeSpan MaximumDelay = TimeSpan.FromHours(1);
+    private static readonly TimeSpan DefaultRefreshInterval = TimeSpan.FromSeconds(300);
+    private static readonly TimeSpan MinimumRefreshInterval = TimeSpan.FromSeconds(30);
+    private static readonly TimeSpan MaximumRefreshInterval = TimeSpan.FromSeconds(3600);
+    private static readonly Gauge LoadedTimestamp = Metrics.CreateGauge(
+        "sky_api_legal_manifest_loaded_timestamp_seconds",
+        "Unix time of the last successful legal manifest verification, including staged agreements");
+    private static readonly Gauge WithdrawalVersionInfo = Metrics.CreateGauge(
+        "sky_api_legal_manifest_withdrawal_version_info",
+        "The withdrawal version currently stamped on purchases (value is always 1)",
+        new GaugeConfiguration { LabelNames = new[] { "version" } });
+    private static readonly Counter RefreshFailures = Metrics.CreateCounter(
+        "sky_api_legal_manifest_refresh_failures_total",
+        "Failed legal manifest load attempts");
+    private static readonly Counter RejectedDownloads = Metrics.CreateCounter(
+        "sky_api_legal_manifest_rejected_downloads_total",
+        "Legal manifest downloads superseded by a refresh or activation");
     private static readonly Uri CoflnetOrigin = new("https://coflnet.com/");
     private readonly IHttpClientFactory clients;
     private readonly IConfiguration configuration;
     private readonly ILogger<LegalManifestService> logger;
     private readonly Func<DateTimeOffset> utcNow;
     private readonly Func<TimeSpan, CancellationToken, Task> delay;
+    private readonly Func<int, string, string, Task<AgreementAcceptanceRecord>> lookupAcceptance;
+    private readonly object publicationLock = new();
+    private long refreshGeneration;
+    private long lastAppliedGeneration;
+    private TermsAcceptancePolicy policy = new();
     private Uri manifestUri;
+    private TimeSpan refreshInterval = DefaultRefreshInterval;
 
-    /// <summary>Gets or sets the agreement.</summary>
-    public LegalAgreementSnapshot Agreement { get; private set; }
-    /// <summary>Gets or sets the withdrawal.</summary>
-    public LegalDocumentSnapshot Withdrawal { get; private set; }
-    /// <summary>Gets or sets the premium early start.</summary>
-    public LegalDeclarationSnapshot PremiumEarlyStart { get; private set; }
+    // A read can cross the effective time even while a download or retry is in progress.
+    internal TermsAcceptancePolicy Policy => UpdatePolicy();
+
+    internal Task<AgreementAcceptanceRecord> GetAcceptance(int userId, LegalAgreementSnapshot agreement) =>
+        agreement == null ? Task.FromResult<AgreementAcceptanceRecord>(null)
+            : lookupAcceptance(userId, agreement.Id, agreement.Hash);
+
+    /// <summary>Gets the current immutable snapshot, or null before the first effective load.</summary>
+    /// <remarks>Callers that need several values must read this once and use that single reference.</remarks>
+    public LegalManifestSnapshot Current => Policy.Active;
+    /// <summary>Gets the agreement of the current snapshot.</summary>
+    public LegalAgreementSnapshot Agreement => Current?.Agreement;
+    /// <summary>Gets the withdrawal of the current snapshot.</summary>
+    public LegalDocumentSnapshot Withdrawal => Current?.Withdrawal;
+    /// <summary>Gets the premium early start declaration of the current snapshot.</summary>
+    public LegalDeclarationSnapshot PremiumEarlyStart => Current?.PremiumEarlyStart;
 
     /// <summary>Initializes a new instance of the <see cref="LegalManifestService"/> class.</summary>
     public LegalManifestService(
@@ -54,13 +87,15 @@ public sealed class LegalManifestService : BackgroundService
         IConfiguration configuration,
         ILogger<LegalManifestService> logger,
         Func<DateTimeOffset> utcNow,
-        Func<TimeSpan, CancellationToken, Task> delay)
+        Func<TimeSpan, CancellationToken, Task> delay,
+        Func<int, string, string, Task<AgreementAcceptanceRecord>> lookupAcceptance = null)
     {
         this.clients = clients;
         this.configuration = configuration;
         this.logger = logger;
         this.utcNow = utcNow;
         this.delay = delay;
+        this.lookupAcceptance = lookupAcceptance ?? UserService.Instance.GetAgreementAcceptance;
     }
 
     /// <inheritdoc/>
@@ -71,7 +106,24 @@ public sealed class LegalManifestService : BackgroundService
             ?? "https://coflnet.com/legal/manifest.json");
         if (!IsCoflnetHttpsOrigin(manifestUri))
             throw new InvalidOperationException("LEGAL_MANIFEST_URL must use the Coflnet HTTPS origin.");
+        refreshInterval = ResolveRefreshInterval(configuration);
         return base.StartAsync(cancellationToken);
+    }
+
+    /// <summary>Reads LEGAL_MANIFEST_REFRESH_SECONDS (default 300) clamped to 30..3600 seconds.</summary>
+    internal static TimeSpan ResolveRefreshInterval(IConfiguration configuration)
+    {
+        if (!double.TryParse(
+                configuration["LEGAL_MANIFEST_REFRESH_SECONDS"],
+                System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture,
+                out var seconds)
+            || double.IsNaN(seconds))
+            return DefaultRefreshInterval;
+        return TimeSpan.FromSeconds(Math.Clamp(
+            seconds,
+            MinimumRefreshInterval.TotalSeconds,
+            MaximumRefreshInterval.TotalSeconds));
     }
 
     /// <inheritdoc/>
@@ -79,27 +131,12 @@ public sealed class LegalManifestService : BackgroundService
     {
         while (!stoppingToken.IsCancellationRequested)
         {
+            var nextDelay = refreshInterval;
             try
             {
-                var loaded = await Load(manifestUri, stoppingToken);
-                var untilEffective = loaded.Agreement.EffectiveFromUtc - utcNow().UtcDateTime;
-                if (untilEffective > TimeSpan.Zero)
-                {
-                    TermsAcceptancePolicy.Stage(
-                        loaded.Agreement,
-                        loaded.PremiumEarlyStart);
-                    logger.LogInformation(
-                        "The legal agreement becomes effective at {EffectiveFromUtc}; enforcement is deferred.",
-                        loaded.Agreement.EffectiveFromUtc);
-                    await delay(Min(untilEffective, MaximumDelay), stoppingToken);
-                    continue;
-                }
-
-                Agreement = loaded.Agreement;
-                Withdrawal = loaded.Withdrawal;
-                PremiumEarlyStart = loaded.PremiumEarlyStart;
-                TermsAcceptancePolicy.Initialize(Agreement, PremiumEarlyStart);
-                return;
+                await RefreshOnceAsync(stoppingToken);
+                if (Current == null)
+                    nextDelay = MaximumRefreshInterval;
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
             {
@@ -107,13 +144,117 @@ public sealed class LegalManifestService : BackgroundService
             }
             catch (Exception exception)
             {
-                logger.LogWarning(exception, "Loading the legal manifest failed; retrying in {RetryDelay}.", RetryDelay);
-                await delay(RetryDelay, stoppingToken);
+                RefreshFailures.Inc();
+                if (Current == null)
+                    logger.LogWarning(exception, "Loading the legal manifest failed; retrying in {RetryDelay}.", RetryDelay);
+                else
+                    logger.LogWarning(
+                        exception,
+                        "Refreshing the legal manifest failed; keeping the previous snapshot and retrying in {RetryDelay}.",
+                        RetryDelay);
+                nextDelay = RetryDelay;
             }
+            await delay(DelayUntilRefresh(nextDelay), stoppingToken);
         }
     }
 
-    private async Task<LoadedManifest> Load(Uri uri, CancellationToken cancellationToken)
+    internal async Task RefreshOnceAsync(CancellationToken cancellationToken)
+    {
+        UpdatePolicy();
+        var generation = Interlocked.Increment(ref refreshGeneration);
+        UpdatePolicy(await Load(manifestUri, cancellationToken), generation);
+    }
+
+    private TimeSpan DelayUntilRefresh(TimeSpan interval)
+    {
+        var pending = Policy.Pending;
+        if (pending == null)
+            return interval;
+        var remaining = pending.Agreement.EffectiveFromUtc - utcNow().UtcDateTime;
+        return remaining <= TimeSpan.Zero ? TimeSpan.Zero : Min(remaining, interval);
+    }
+
+    private TermsAcceptancePolicy UpdatePolicy(LegalManifestSnapshot loaded = null, long generation = 0)
+    {
+        TermsAcceptancePolicy previous, current;
+        bool rejected;
+        lock (publicationLock)
+        {
+            if (loaded == null && policy.Pending == null)
+                return policy;
+            previous = policy;
+            var now = utcNow();
+            if (policy.Pending is { } pending && pending.Agreement.EffectiveFromUtc <= now.UtcDateTime)
+            {
+                // Activation supersedes downloads that started while this snapshot was pending.
+                Activate(pending);
+                lastAppliedGeneration = Interlocked.Increment(ref refreshGeneration);
+            }
+            rejected = loaded != null && !TryPublish(loaded, now, generation);
+            current = policy;
+        }
+
+        if (rejected)
+        {
+            RejectedDownloads.Inc();
+            logger.LogWarning("Discarding superseded legal manifest download {Generation}.", generation);
+        }
+        if (previous.Active != current.Active)
+            logger.LogInformation(
+                "Legal manifest changed: withdrawal version {OldWithdrawalVersion} -> {NewWithdrawalVersion}, "
+                + "agreement hash {OldAgreementHash} -> {NewAgreementHash}.",
+                previous.Active?.Withdrawal.Version,
+                current.Active.Withdrawal.Version,
+                previous.Active?.Agreement.Hash,
+                current.Active.Agreement.Hash);
+        if (current.Pending != null && previous.Pending != current.Pending)
+            logger.LogInformation(
+                "The legal agreement becomes effective at {EffectiveFromUtc}; enforcement is deferred.",
+                current.Pending.Agreement.EffectiveFromUtc);
+        return current;
+    }
+
+    private bool TryPublish(LegalManifestSnapshot loaded, DateTimeOffset now, long generation)
+    {
+        if (generation <= lastAppliedGeneration)
+            return false;
+
+        lastAppliedGeneration = generation;
+        LoadedTimestamp.Set(now.ToUnixTimeSeconds());
+        if (loaded.Agreement.EffectiveFromUtc <= now.UtcDateTime)
+            Activate(loaded);
+        else
+            policy = new(policy.Active, loaded);
+        return true;
+    }
+
+    private void Activate(LegalManifestSnapshot snapshot)
+    {
+        var previous = policy.Active;
+        if (previous != null && Describe(previous) == Describe(snapshot))
+        {
+            if (policy.Pending != null)
+                policy = new(previous);
+            return;
+        }
+
+        policy = new(snapshot);
+        if (previous != null)
+            WithdrawalVersionInfo.RemoveLabelled(previous.Withdrawal.Version);
+        WithdrawalVersionInfo.WithLabels(snapshot.Withdrawal.Version).Set(1);
+    }
+
+    private static string Describe(LegalManifestSnapshot snapshot) =>
+        string.Join(
+            "|",
+            snapshot.Agreement.Hash,
+            snapshot.Agreement.EffectiveFromUtc.Ticks,
+            snapshot.Withdrawal.Version,
+            string.Join(",", snapshot.Withdrawal.Sha256.OrderBy(item => item.Key).Select(item => $"{item.Key}={item.Value}")),
+            snapshot.PremiumEarlyStart.Version,
+            string.Join(",", snapshot.PremiumEarlyStart.Sha256.OrderBy(item => item.Key).Select(item => $"{item.Key}={item.Value}")));
+
+    private async Task<LegalManifestSnapshot> Load(Uri uri, CancellationToken cancellationToken)
     {
         var client = clients.CreateClient(nameof(LegalManifestService));
         var manifestBytes = await client.GetByteArrayAsync(uri, cancellationToken);
@@ -439,11 +580,16 @@ public sealed class LegalManifestService : BackgroundService
         AgreementDescriptor Descriptor,
         List<LoadedAgreement> Dependencies);
 
-    private sealed record LoadedManifest(
-        LegalAgreementSnapshot Agreement,
-        LegalDocumentSnapshot Withdrawal,
-        LegalDeclarationSnapshot PremiumEarlyStart);
 }
+
+/// <summary>An immutable view of the legal manifest. Read all values of one operation from the same instance.</summary>
+/// <param name="Agreement">The agreement identity.</param>
+/// <param name="Withdrawal">The withdrawal document identity.</param>
+/// <param name="PremiumEarlyStart">The premium early start declaration.</param>
+public sealed record LegalManifestSnapshot(
+    LegalAgreementSnapshot Agreement,
+    LegalDocumentSnapshot Withdrawal,
+    LegalDeclarationSnapshot PremiumEarlyStart);
 
 /// <summary>Represents a legal agreement snapshot.</summary>
 /// <param name="Id">The agreement ID.</param>

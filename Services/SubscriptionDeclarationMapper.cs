@@ -1,6 +1,7 @@
 using System;
 using Coflnet.Payments.Client.Model;
 using Coflnet.Sky.Api.Models;
+using Coflnet.Sky.Core;
 
 namespace Coflnet.Sky.Api.Services;
 
@@ -10,6 +11,8 @@ namespace Coflnet.Sky.Api.Services;
 /// </summary>
 public static class SubscriptionDeclarationMapper
 {
+    internal const string InvalidDeclarationSlug = "invalid_service_performance_declaration";
+
     /// <summary>de for German locales, en otherwise; the requested locale wins over the request fallback.</summary>
     public static string ResolveLegalLocale(string requested, string requestFallback)
     {
@@ -68,7 +71,7 @@ public static class SubscriptionDeclarationMapper
         if (withdrawal == null)
             throw new InvalidOperationException("The withdrawal identity is unavailable.");
         if (!string.Equals(args.declarationVersion, declaration.Version, StringComparison.Ordinal))
-            throw new InvalidOperationException("The Premium declaration changed. Review it and try again.");
+            throw new CoflnetException(InvalidDeclarationSlug, "The Premium declaration changed. Review it and try again.");
         result.DeclarationVersion = declaration.Version;
         result.DeclarationText = declaration.Locales[locale];
         result.DeclarationSha256 = declaration.Sha256[locale];
@@ -81,7 +84,7 @@ public static class SubscriptionDeclarationMapper
     private static readonly string[] PaymentsDeclarationSlugs =
     {
         "service_performance_declaration_required",
-        "invalid_service_performance_declaration"
+        InvalidDeclarationSlug
     };
 
     /// <summary>The declaration error slug in a Payments error message, null for other errors.</summary>
