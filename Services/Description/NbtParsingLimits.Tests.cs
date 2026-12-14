@@ -163,6 +163,42 @@ public class NbtParsingLimitsTests
     }
 
     [Test]
+    public void NativeDisplayNamesKeepInventorySlots()
+    {
+        var name = new NbtCompound("minecraft:custom_name") { new NbtString("text", "Test") };
+        var item = new NbtCompound
+        {
+            new NbtString("id", "minecraft:stick"), new NbtInt("count", 2),
+            new NbtCompound("components") { name, new NbtCompound("minecraft:custom_data") { new NbtString("id", "STICK") } }
+        };
+        var simple = (NbtCompound)item.Clone();
+        var suffix = new NbtCompound { new NbtString("text", "!") };
+        var child = new NbtCompound { new NbtString("text", " Stick"), new NbtList("extra", new[] { suffix }) };
+        name.Add(new NbtList("extra", new[] { child }));
+
+        var items = service.InventoryToItems(new() { FullInventoryNbt = Encode(simple, item) });
+
+        items.Should().OnlyContain(i => i.Tag == "STICK" && i.Count == 2);
+        items.Select(i => i.ItemName).Should().Equal(NBT.GetName(simple), NBT.GetName(item));
+        logger.Entries.Should().NotContain(e => e.Level == LogLevel.Error);
+    }
+
+    [Test]
+    public void SkinHandlerFailurePreservesParsedItem()
+    {
+        using var missingHandler = new ModDescriptionService(null, null, null, null, null, null, logger, null,
+            null, null, itemSkinHandler: null, null, null, null, null, null, null);
+        var stick = Item("STICK", new NbtCompound("ExtraAttributes") { new NbtString("marker", "kept") });
+
+        var item = missingHandler.InventoryToItems(new() { FullInventoryNbt = Encode(stick) }).Single();
+
+        item.Tag.Should().Be("STICK");
+        item.ItemName.Should().Be("item");
+        item.Count.Should().Be(1);
+        item.ExtraAttributes["marker"].Should().Be("kept");
+    }
+
+    [Test]
     public void InventoryToItemsLogsOneSummaryAndKeepsThePositions()
     {
         // only one parsed description for four items: indexing it fails for the other three

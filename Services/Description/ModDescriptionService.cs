@@ -414,16 +414,21 @@ public partial class ModDescriptionService : IDisposable
         var result = new List<Item>(items.Count);
         for (var index = 0; index < items.Count; index++)
         {
+            Item item = null;
             try
             {
                 var compound = (NbtCompound)items[index];
-                result.Add(compound.Count == 0 ? new Item() : InventoryItemFromNbt(compound, auctionRepresent[index].auction?.Tag, petInfo));
+                if (compound.Count != 0)
+                {
+                    item = InventoryItemFromNbt(compound, auctionRepresent[index].auction?.Tag, petInfo);
+                    itemSkinHandler.StoreIfNeeded(item.Tag, compound);
+                }
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
                 failures.Add(e, index, items[index]);
-                result.Add(new Item());
             }
+            result.Add(item ?? new Item());
         }
         failures.Log(logger, "item", items.Count);
         return result;
@@ -450,8 +455,6 @@ public partial class ModDescriptionService : IDisposable
                     item.ExtraAttributes["tier"] = tier;
             }
         }
-        itemSkinHandler.StoreIfNeeded(item.Tag, compound);
-
         return item;
     }
 

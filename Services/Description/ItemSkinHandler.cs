@@ -122,11 +122,13 @@ public class ItemSkinHandler : BackgroundService, IItemSkinHandler
         else if (!skinTags.TryUpdate(tag, SkinState.TextureAttempted, SkinState.Eligible)
             && !skinTags.TryUpdate(tag, SkinState.TextureAttempted, SkinState.NameAttempted))
             return null;
-        if (!nameIsExactShard && displayName != null && tag.StartsWith("SHARD_", StringComparison.Ordinal)
-            && !ModDescriptionService.TryGetExactShardTagFromName(displayName, out _)
-            && ModDescriptionService.TryGetShardTagFromName(displayName, out var fuzzyTag) && fuzzyTag == tag)
+        if (!nameIsExactShard && displayName != null && tag.StartsWith("SHARD_", StringComparison.Ordinal))
         {
-            return Task.CompletedTask; // the tag was guessed from a similar shard name, its texture could belong to another shard
+            // The parser may have seen only part of the name. Reject conflicting exact matches and all fuzzy matches.
+            if (ModDescriptionService.TryGetExactShardTagFromName(displayName, out var exactTag)
+                ? exactTag != tag
+                : ModDescriptionService.TryGetShardTagFromName(displayName, out _))
+                return Task.CompletedTask;
         }
         return Task.Run(async () =>
         {
@@ -146,10 +148,9 @@ public class ItemSkinHandler : BackgroundService, IItemSkinHandler
     // JSON before it reaches that decoder, keeping the native NBT path unchanged.
     private static string ReadDisplayName(NbtCompound item)
     {
-        var name = item.Get<NbtCompound>("tag")?.Get<NbtCompound>("display")?.Get<NbtString>("Name");
-        if (name == null)
-            item.Get<NbtCompound>("components")?.TryGet("minecraft:custom_name", out name);
-        return name == null ? NBT.GetName(item) : DecodeText(name.Value);
+        var name = item.Get<NbtCompound>("tag")?.Get<NbtCompound>("display")?.Get("Name")
+            ?? item.Get<NbtCompound>("components")?.Get("minecraft:custom_name");
+        return name is NbtString text ? DecodeText(text.Value) : NBT.GetName(item);
     }
 
     private static IEnumerable<string> ReadLore(NbtCompound item)
