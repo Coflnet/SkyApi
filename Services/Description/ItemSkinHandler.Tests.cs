@@ -1,6 +1,7 @@
 using System;
 using System.Threading;
 using System.Threading.Tasks;
+using Coflnet.Sky.Core;
 using Coflnet.Sky.Items.Client.Api;
 using fNbt.Tags;
 using Moq;
@@ -64,6 +65,20 @@ public class ItemSkinHandlerTests
             Assert.That(call.texture, Is.Null);
             Assert.That(call.name, Is.EqualTo("§aFaction Rabbit Chasm"));
         });
+    }
+
+    [Test]
+    public async Task NativeDisplayNameUsesSharedDecoder()
+    {
+        var (itemsApi, called) = SetupCapturingApi();
+        var handler = new ItemSkinHandler(itemsApi.Object);
+        handler.ApplyNoIconList(["STICK"]);
+        var name = new NbtCompound("minecraft:custom_name") { new NbtString("text", "Test Stick") };
+        var item = new NbtCompound("") { new NbtCompound("components") { name } };
+
+        await handler.TryStore("STICK", item);
+
+        Assert.That((await AwaitCall(called)).name, Is.EqualTo(NBT.GetName(item)));
     }
 
     private static NbtCompound WithTexture(string rawName) => WithDisplayName(rawName, new NbtString("id", "minecraft:stone"));
@@ -233,15 +248,15 @@ public class ItemSkinHandlerTests
             .ThrowsAsync(new InvalidOperationException("SkyItems unavailable"))
             .Returns(Task.CompletedTask);
         var handler = new ItemSkinHandler(itemsApi.Object);
-        var compound = WithTexture("§aFlora");
+        var compound = WithTexture("Skeletor Shard");
 
-        handler.ApplyNoIconList(["SHARD_FLORA"]);
-        await handler.TryStore("SHARD_FLORA", compound);
-        Assert.That(handler.TryStore("SHARD_FLORA", compound), Is.Null); // bounded: no second attempt before the next refresh
-        handler.ApplyNoIconList(["SHARD_FLORA"]); // next refresh still lists it
-        await handler.TryStore("SHARD_FLORA", compound);
+        handler.ApplyNoIconList(["SHARD_SKELETOR"]);
+        await handler.TryStore("SHARD_SKELETOR", compound);
+        Assert.That(handler.TryStore("SHARD_SKELETOR", compound), Is.Null); // bounded: no second attempt before the next refresh
+        handler.ApplyNoIconList(["SHARD_SKELETOR"]); // next refresh still lists it
+        await handler.TryStore("SHARD_SKELETOR", compound);
 
-        VerifyPushes(itemsApi, "SHARD_FLORA", 2);
+        VerifyPushes(itemsApi, "SHARD_SKELETOR", 2);
     }
 
     [Test]
@@ -262,11 +277,11 @@ public class ItemSkinHandlerTests
         itemsApi.Setup(a => a.ItemsNoiconGetWithHttpInfoAsync(It.IsAny<int>(), It.IsAny<CancellationToken>()))
             .ThrowsAsync(new InvalidOperationException("SkyItems unavailable"));
         var handler = new ItemSkinHandler(itemsApi.Object);
-        handler.ApplyNoIconList(["SHARD_FLORA"]);
+        handler.ApplyNoIconList(["SHARD_SKELETOR"]);
 
         await handler.RefreshAsync();
 
-        Assert.That(handler.TryStore("SHARD_FLORA", WithTexture("§aFlora")), Is.Not.Null);
+        Assert.That(handler.TryStore("SHARD_SKELETOR", WithTexture("Skeletor Shard")), Is.Not.Null);
     }
 
     [Test]
@@ -274,20 +289,20 @@ public class ItemSkinHandlerTests
     {
         var itemsApi = new Mock<IItemsApi>();
         var handler = new ItemSkinHandler(itemsApi.Object);
-        handler.ApplyNoIconList(["SHARD_FLORA"]);
-        var compound = WithTexture("§aFlora");
+        handler.ApplyNoIconList(["SHARD_SKELETOR"]);
+        var compound = WithTexture("Skeletor Shard");
         var claims = new System.Collections.Concurrent.ConcurrentBag<Task>();
 
         Parallel.For(0, 64, _ =>
         {
-            var task = handler.TryStore("SHARD_FLORA", compound);
+            var task = handler.TryStore("SHARD_SKELETOR", compound);
             if (task != null)
                 claims.Add(task);
         });
         await Task.WhenAll(claims);
 
         Assert.That(claims, Has.Count.EqualTo(1));
-        VerifyPushes(itemsApi, "SHARD_FLORA", 1);
+        VerifyPushes(itemsApi, "SHARD_SKELETOR", 1);
     }
 
     [Test]
@@ -330,6 +345,39 @@ public class ItemSkinHandlerTests
         handler.ApplyNoIconList(["SHARD_ANT"]);
         await handler.TryStore("SHARD_ANT", WithTexture("§aAnt Shard"));
         VerifyPushes(itemsApi, "SHARD_ANT", 1);
+    }
+
+    [TestCase("Lapis ", true, true)]
+    [TestCase("Lapis ", true, false)]
+    [TestCase("Lapi ", false, true)]
+    [TestCase("Lapi ", false, false)]
+    public async Task SplitShardNameDoesNotPostToMismatchedTag(string prefix, bool exact, bool withTexture)
+    {
+        const string parsedTag = "SHARD_SKELETOR";
+        const string decodedTag = "SHARD_LAPIS_SKELETON";
+        var itemsApi = new Mock<IItemsApi>();
+        var handler = new ItemSkinHandler(itemsApi.Object);
+        handler.ApplyNoIconList([parsedTag, decodedTag]);
+        var compound = new NbtCompound("")
+        {
+            new NbtString("id", withTexture ? "minecraft:stone" : "minecraft:player_head"),
+            new NbtCompound("components")
+            {
+                new NbtString("minecraft:custom_name", $$"""{"text":"{{prefix}}","extra":[{"text":"Skeleton Shard"}]}"""),
+                new NbtCompound("minecraft:custom_data") { new NbtString("id", "ATTRIBUTE_SHARD") }
+            }
+        };
+
+        Assert.That(ModDescriptionService.TryGetShardTagFromName(NBT.GetName(compound), out var tag), Is.True);
+        Assert.That(tag, Is.EqualTo(parsedTag));
+        Assert.That(ModDescriptionService.TryGetExactShardTagFromName(prefix + "Skeleton Shard", out _), Is.EqualTo(exact));
+        Assert.That(ModDescriptionService.TryGetShardTagFromName(prefix + "Skeleton Shard", out var resolvedTag), Is.True);
+        Assert.That(resolvedTag, Is.EqualTo(decodedTag));
+
+        await (handler.TryStore(tag, compound) ?? Task.CompletedTask);
+
+        VerifyPushes(itemsApi, parsedTag, 0);
+        VerifyPushes(itemsApi, decodedTag, 0);
     }
 
     [Test]
