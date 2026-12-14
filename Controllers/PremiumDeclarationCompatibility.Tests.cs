@@ -1,5 +1,4 @@
 using Coflnet.Sky.Api.Models;
-using Coflnet.Sky.Api.Services;
 using Coflnet.Payments.Client.Model;
 using Microsoft.Extensions.Configuration;
 using NUnit.Framework;
@@ -59,14 +58,6 @@ public class PremiumDeclarationCompatibilityTests
     [Test]
     public void TermsEnforcementIsOffByDefaultAndBlocksOnlyWhenEnabled()
     {
-        TermsAcceptancePolicy.Initialize(new(
-            "skycofl",
-            "2030-01-01",
-            new string('a', 64),
-            "https://coflnet.com/legal/agreements/root.json",
-            DateTime.UtcNow.AddDays(-1),
-            DateTime.UtcNow.AddDays(-1),
-            []));
         var shadow = new ConfigurationBuilder().Build();
         var enforced = new ConfigurationBuilder()
             .AddInMemoryCollection(new Dictionary<string, string>
@@ -77,25 +68,10 @@ public class PremiumDeclarationCompatibilityTests
 
         Assert.Multiple(() =>
         {
-            Assert.That(PremiumController.MustRejectNewContract(false, shadow),
-                Is.False);
-            Assert.That(PremiumController.MustRejectDeclaredPurchase(false),
-                Is.True);
-            Assert.That(PremiumController.MustRejectNewContract(false, enforced),
-                Is.True);
+            Assert.That(PremiumController.RequiresAcceptance(shadow, declared: false), Is.False);
+            Assert.That(PremiumController.RequiresAcceptance(shadow, declared: true), Is.True);
+            Assert.That(PremiumController.RequiresAcceptance(enforced, declared: false), Is.True);
         });
-
-        TermsAcceptancePolicy.Initialize(new(
-            "skycofl",
-            "2031-01-01",
-            new string('b', 64),
-            "https://coflnet.com/legal/agreements/future.json",
-            DateTime.UtcNow.AddDays(1),
-            DateTime.UtcNow.AddDays(1),
-            []));
-        Assert.That(PremiumController.MustRejectDeclaredPurchase(false),
-            Is.True,
-            "Declared purchases require exact current acceptance independently of rollout enforcement.");
     }
 }
 #pragma warning restore CS1591

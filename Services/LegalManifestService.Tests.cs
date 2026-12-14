@@ -8,7 +8,9 @@ using System.Text;
 using System.Text.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Coflnet.Sky.Core;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using NUnit.Framework;
 
@@ -19,14 +21,6 @@ namespace Coflnet.Sky.Api.Services;
 [NonParallelizable]
 public class LegalManifestServiceTests
 {
-    /// <summary>Resets shared agreement state before each test.</summary>
-    [SetUp]
-    public void SetUp() => TermsAcceptancePolicy.ResetForTests();
-
-    /// <summary>Performs the tear down operation.</summary>
-    [TearDown]
-    public void TearDown() => TermsAcceptancePolicy.ResetForTests();
-
     /// <summary>Performs the future root does not block startup and activates when effective operation.</summary>
     [Test]
     public async Task FutureRootDoesNotBlockStartupAndActivatesWhenEffective()
@@ -49,22 +43,22 @@ public class LegalManifestServiceTests
         await service.StartAsync(CancellationToken.None);
         await delayEntered.Task.WaitAsync(TimeSpan.FromSeconds(1));
         Assert.That(service.Agreement, Is.Null);
-        var signupStatus = TermsAcceptancePolicy.GetStatus(
+        var signupStatus = service.Policy.GetStatus(
             false,
             utcNow: now.UtcDateTime,
             canContinueWithoutAccepting: false);
-        var existingUserStatus = TermsAcceptancePolicy.GetStatus(
+        var existingUserStatus = service.Policy.GetStatus(
             false,
             utcNow: now.UtcDateTime,
             canContinueWithoutAccepting: true);
-        var pendingAgreement = TermsAcceptancePolicy.GetAcceptanceAgreement(false);
+        var pendingManifest = service.Policy.ForAcceptance(false);
         var acceptedAt = now.UtcDateTime;
-        var acceptedSignupStatus = TermsAcceptancePolicy.GetStatus(
+        var acceptedSignupStatus = service.Policy.GetStatus(
             true,
             acceptedAt,
             now.UtcDateTime,
             canContinueWithoutAccepting: true,
-            agreementOverride: pendingAgreement);
+            acceptedManifest: pendingManifest);
         Assert.Multiple(() =>
         {
             Assert.That(signupStatus.Required, Is.True);
@@ -74,10 +68,10 @@ public class LegalManifestServiceTests
             Assert.That(existingUserStatus.Required, Is.False);
             Assert.That(existingUserStatus.Hash, Is.Empty);
             Assert.That(acceptedSignupStatus.Required, Is.False);
-            Assert.That(acceptedSignupStatus.Hash, Is.EqualTo(pendingAgreement.Hash));
+            Assert.That(acceptedSignupStatus.Hash, Is.EqualTo(pendingManifest.Agreement.Hash));
             Assert.That(acceptedSignupStatus.AcceptedAtUtc, Is.EqualTo(acceptedAt));
-            Assert.That(TermsAcceptancePolicy.CanAcceptAgreement(false, now.UtcDateTime), Is.True);
-            Assert.That(TermsAcceptancePolicy.CanAcceptAgreement(true, now.UtcDateTime), Is.False);
+            Assert.That(service.Policy.ForAcceptance(false), Is.Not.Null);
+            Assert.That(service.Policy.ForAcceptance(true), Is.Null);
         });
 
         now = effective;
@@ -90,11 +84,11 @@ public class LegalManifestServiceTests
             Assert.That(service.Agreement.Hash, Has.Length.EqualTo(64));
             Assert.That(service.Withdrawal?.Version, Is.EqualTo("future"));
             Assert.That(service.PremiumEarlyStart?.Sha256?["en"], Has.Length.EqualTo(64));
-            Assert.That(TermsAcceptancePolicy.GetStatus(
+            Assert.That(service.Policy.GetStatus(
                 false,
                 utcNow: now.UtcDateTime,
                 canContinueWithoutAccepting: true).Required, Is.True);
-            Assert.That(TermsAcceptancePolicy.CanAcceptAgreement(true, now.UtcDateTime), Is.True);
+            Assert.That(service.Policy.ForAcceptance(true), Is.SameAs(service.Current));
         });
     }
 
@@ -162,7 +156,7 @@ public class LegalManifestServiceTests
     }
 
     /// <summary>Drives the refresh loop one delay at a time.</summary>
-    private sealed class LoopDriver : IDisposable
+    internal sealed class LoopDriver : IDisposable
     {
         private readonly SemaphoreSlim entered = new(0);
         private readonly SemaphoreSlim gate = new(0);
@@ -177,7 +171,7 @@ public class LegalManifestServiceTests
         }
 
         /// <summary>Waits until the loop is waiting in a delay, i.e. one iteration finished.</summary>
-        public Task Settled() => entered.WaitAsync(TimeSpan.FromSeconds(5));
+        public Task Settled() => entered.WaitAsync().WaitAsync(TimeSpan.FromSeconds(5));
 
         /// <summary>Lets the pending delay elapse and waits for the following iteration.</summary>
         public async Task Tick()
@@ -210,7 +204,7 @@ public class LegalManifestServiceTests
             Assert.That(service.Current.Withdrawal.Version, Is.EqualTo("v1"));
             Assert.That(service.Agreement, Is.SameAs(service.Current.Agreement));
             Assert.That(driver.Delays, Is.EqualTo(new[] { TimeSpan.FromSeconds(300) }));
-            Assert.That(TermsAcceptancePolicy.CurrentHash, Is.EqualTo(service.Agreement.Hash));
+            Assert.That(service.Policy.Active?.Agreement.Hash, Is.EqualTo(service.Agreement.Hash));
         });
     }
 
@@ -235,7 +229,7 @@ public class LegalManifestServiceTests
             Assert.That(service.Withdrawal.Version, Is.EqualTo("v2"));
             Assert.That(service.Withdrawal.Sha256["en"], Is.Not.EqualTo(first.Withdrawal.Sha256["en"]));
             Assert.That(service.Agreement.Hash, Is.Not.EqualTo(first.Agreement.Hash));
-            Assert.That(TermsAcceptancePolicy.CurrentHash, Is.EqualTo(service.Agreement.Hash));
+            Assert.That(service.Policy.Active?.Agreement.Hash, Is.EqualTo(service.Agreement.Hash));
         });
     }
 
@@ -273,7 +267,7 @@ public class LegalManifestServiceTests
         Assert.Multiple(() =>
         {
             Assert.That(service.Current, Is.SameAs(first));
-            Assert.That(TermsAcceptancePolicy.CurrentHash, Is.EqualTo(first.Agreement.Hash));
+            Assert.That(service.Policy.Active?.Agreement.Hash, Is.EqualTo(first.Agreement.Hash));
             Assert.That(driver.Delays.Last(), Is.EqualTo(TimeSpan.FromSeconds(30)));
         });
 
@@ -325,9 +319,133 @@ public class LegalManifestServiceTests
         Assert.Multiple(() =>
         {
             Assert.That(service.Withdrawal.Version, Is.EqualTo("v1"));
-            Assert.That(TermsAcceptancePolicy.GetAcceptanceAgreement(false).Version, Is.EqualTo("v2"));
+            Assert.That(service.Policy.ForAcceptance(false).Agreement.Version, Is.EqualTo("v2"));
             Assert.That(driver.Delays.Last(), Is.EqualTo(TimeSpan.FromSeconds(300)));
         });
+    }
+
+    /// <summary>Publication must expose the same verified agreement and declaration to both readers.</summary>
+    [Test]
+    public async Task PolicyAndManifestChangeTogether()
+    {
+        var now = DateTimeOffset.Parse("2026-09-30T08:00:00Z");
+        using var driver = new LoopDriver();
+        var handler = new ManifestHandler(new Fixture("v1", now.AddDays(-2)));
+        var logger = new PublicationLogger();
+        using var service = CreateService(handler, () => now, driver.Delay, logger: logger);
+        await service.StartAsync(CancellationToken.None);
+        await driver.Settled();
+
+        logger.OnPublish = () =>
+        {
+            var status = service.Policy.GetStatus(false);
+            return (service.Agreement.Hash, status.Hash, status.PremiumPurchaseDeclaration.Version);
+        };
+        handler.Fixture = new Fixture("v2", now.AddDays(-1), declarationVersion: "premium-v2");
+        await driver.Tick();
+
+        Assert.That(logger.Observed, Is.EqualTo((service.Agreement.Hash, service.Agreement.Hash, "premium-v2")));
+    }
+
+    private sealed class PublicationLogger : ILogger<LegalManifestService>
+    {
+        public Func<(string, string, string)> OnPublish { get; set; }
+        public (string, string, string) Observed { get; private set; }
+        public IDisposable BeginScope<TState>(TState state) => null;
+        public bool IsEnabled(LogLevel logLevel) => true;
+        public void Log<TState>(LogLevel level, EventId id, TState state, Exception error,
+            Func<TState, Exception, string> formatter)
+        {
+            if (level == LogLevel.Information && OnPublish != null)
+                Observed = OnPublish();
+        }
+    }
+
+    /// <summary>Activation cannot depend on a successful download or the next retry.</summary>
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task VerifiedPendingManifestActivatesDuringOutage(bool warm)
+    {
+        var now = DateTimeOffset.Parse("2026-09-30T08:00:00Z");
+        var effective = now.AddMinutes(6);
+        using var driver = new LoopDriver();
+        var staged = new Fixture("v2", effective, declarationVersion: "premium-v2");
+        var handler = new ManifestHandler(warm ? new Fixture("v1", now) : staged);
+        using var service = CreateService(handler, () => now, driver.Delay);
+        await service.StartAsync(CancellationToken.None);
+        await driver.Settled();
+        if (warm)
+        {
+            handler.Fixture = staged;
+            await driver.Tick();
+        }
+        var pending = service.Policy.ForAcceptance(false);
+        handler.FailAll = true;
+        now = effective.AddSeconds(-5);
+        await driver.Tick();
+        Assert.That(service.Agreement?.Version, Is.EqualTo(warm ? "v1" : null));
+        Assert.That(driver.Delays.Last(), Is.EqualTo(TimeSpan.FromSeconds(5)));
+
+        now = effective;
+        Assert.Multiple(() =>
+        {
+            Assert.That(service.Current, Is.SameAs(pending));
+            Assert.That(service.Withdrawal?.Version, Is.EqualTo("v2"));
+            Assert.That(service.PremiumEarlyStart?.Version, Is.EqualTo("premium-v2"));
+            Assert.That(service.Policy.Active?.Agreement.Hash, Is.EqualTo(pending.Agreement.Hash));
+        });
+        await driver.Tick();
+        Assert.That(service.Current, Is.SameAs(pending));
+    }
+
+    /// <summary>Accepting a future signup agreement does not satisfy today's purchase requirement.</summary>
+    [Test]
+    public async Task StagedSignupAcceptanceDoesNotAuthorizeActiveContract()
+    {
+        var now = DateTimeOffset.Parse("2026-09-30T08:00:00Z");
+        using var driver = new LoopDriver();
+        var handler = new ManifestHandler(new Fixture("v1", now.AddDays(-1)));
+        using var service = CreateService(handler, () => now, driver.Delay);
+        await service.StartAsync(CancellationToken.None);
+        await driver.Settled();
+        handler.Fixture = new Fixture("v2", now.AddHours(1), declarationVersion: "premium-v2");
+        await driver.Tick();
+
+        var pending = service.Policy.ForAcceptance(false);
+        var status = service.Policy.GetStatus(true, now.UtcDateTime, now.UtcDateTime,
+            acceptedManifest: pending);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(status.Hash, Is.EqualTo(pending.Agreement.Hash));
+            Assert.That(status.AcceptedAtUtc, Is.EqualTo(now.UtcDateTime));
+            Assert.That(status.PremiumPurchaseDeclaration.Version, Is.EqualTo("premium-v2"));
+            Assert.That(status.CanStartNewContract, Is.False);
+            Assert.That(service.Policy.GetStatus(true, utcNow: now.UtcDateTime).CanStartNewContract, Is.True);
+        });
+    }
+
+    /// <summary>Staging counts as verification, activation and failed loads do not.</summary>
+    [Test]
+    public async Task StagingUpdatesLastSuccessfulVerification()
+    {
+        var now = DateTimeOffset.Parse("2026-09-30T08:00:00Z");
+        using var driver = new LoopDriver();
+        var handler = new ManifestHandler(new Fixture("v1", now));
+        using var service = CreateService(handler, () => now, driver.Delay);
+        await service.StartAsync(CancellationToken.None);
+        await driver.Settled();
+        now = now.AddMinutes(5);
+        var verifiedAt = now.ToUnixTimeSeconds();
+        handler.Fixture = new Fixture("v2", now.AddMinutes(1));
+        await driver.Tick();
+        var gauge = Prometheus.Metrics.CreateGauge("sky_api_legal_manifest_loaded_timestamp_seconds", "");
+        Assert.That(gauge.Value, Is.EqualTo(verifiedAt));
+
+        now = now.AddMinutes(1);
+        handler.FailAll = true;
+        await driver.Tick();
+        Assert.That(gauge.Value, Is.EqualTo(verifiedAt));
     }
 
     /// <summary>The refresh interval is read from configuration and clamped to 30..3600 seconds.</summary>
@@ -365,12 +483,14 @@ public class LegalManifestServiceTests
         Assert.That(driver.Delays.Single(), Is.EqualTo(TimeSpan.FromSeconds(45)));
     }
 
-    private static LegalManifestService CreateService(
+    internal static LegalManifestService CreateService(
         HttpMessageHandler handler,
         Func<DateTimeOffset> utcNow,
         Func<TimeSpan, CancellationToken, Task> delay,
         string url = "https://coflnet.com/legal/manifest.json",
-        string refreshSeconds = null) =>
+        string refreshSeconds = null,
+        ILogger<LegalManifestService> logger = null,
+        Func<int, string, string, Task<AgreementAcceptanceRecord>> lookupAcceptance = null) =>
         new(
             new ClientFactory(new HttpClient(handler)),
             new ConfigurationBuilder().AddInMemoryCollection(
@@ -379,9 +499,10 @@ public class LegalManifestServiceTests
                     ["LEGAL_MANIFEST_URL"] = url,
                     ["LEGAL_MANIFEST_REFRESH_SECONDS"] = refreshSeconds
                 }).Build(),
-            NullLogger<LegalManifestService>.Instance,
+            logger ?? NullLogger<LegalManifestService>.Instance,
             utcNow,
-            delay);
+            delay,
+            lookupAcceptance);
 
     private static string Hash(byte[] value) =>
         Convert.ToHexString(SHA256.HashData(value)).ToLowerInvariant();
@@ -396,12 +517,12 @@ public class LegalManifestServiceTests
             await Task.Delay(10, timeout.Token);
     }
 
-    private sealed class Fixture
+    internal sealed class Fixture
     {
         private readonly Dictionary<string, byte[]> routes = [];
         public byte[] Manifest { get; }
 
-        public Fixture(string version, DateTimeOffset effective, bool tamperRoot = false)
+        public Fixture(string version, DateTimeOffset effective, bool tamperRoot = false, string declarationVersion = "premium-v1")
         {
             var documents = new[]
             {
@@ -453,7 +574,7 @@ public class LegalManifestServiceTests
                 {
                     ["premiumEarlyStart"] = new
                     {
-                        version = "premium-v1",
+                        version = declarationVersion,
                         locales = new Dictionary<string, object>
                         {
                             ["en"] = new { text = premiumEn, sha256 = Hash(Encoding.UTF8.GetBytes(premiumEn)) },
@@ -534,7 +655,7 @@ public class LegalManifestServiceTests
         public HttpClient CreateClient(string name) => client;
     }
 
-    private sealed class ManifestHandler(Fixture fixture, int failures = 0) : HttpMessageHandler
+    internal sealed class ManifestHandler(Fixture fixture, int failures = 0) : HttpMessageHandler
     {
         private int manifestRequests;
         public Fixture Fixture { get; set; } = fixture;

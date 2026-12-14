@@ -8,25 +8,18 @@ using NUnit.Framework;
 namespace Coflnet.Sky.Api.Services;
 
 /// <summary>Contains terms acceptance policy tests.</summary>
-[NonParallelizable]
 public class TermsAcceptancePolicyTests
 {
     private static readonly DateTime EffectiveAtUtc =
         new(2030, 1, 1, 0, 0, 0, DateTimeKind.Utc);
 
-    /// <summary>Sets up.</summary>
-    [SetUp]
-    public void SetUp() => TermsAcceptancePolicy.Initialize(Agreement(), new(
+    private readonly TermsAcceptancePolicy policy = new(new(Agreement(), null, new(
         "premium-start-v1",
         new Dictionary<string, string>
         {
             ["en"] = "English declaration",
             ["de"] = "Deutsche Erklärung"
-        }));
-
-    /// <summary>Performs the tear down operation.</summary>
-    [TearDown]
-    public void TearDown() => TermsAcceptancePolicy.ResetForTests();
+        })));
 
     /// <summary>Performs the status exposes root and complete localized bundle operation.</summary>
     [Test]
@@ -34,7 +27,7 @@ public class TermsAcceptancePolicyTests
     {
         var acceptedAt = EffectiveAtUtc.AddMinutes(1);
 
-        var status = TermsAcceptancePolicy.GetStatus(
+        var status = policy.GetStatus(
             true,
             acceptedAt,
             EffectiveAtUtc,
@@ -66,7 +59,7 @@ public class TermsAcceptancePolicyTests
     [Test]
     public void Signup_without_prior_terms_cannot_continue_without_accepting()
     {
-        var status = TermsAcceptancePolicy.GetStatus(
+        var status = policy.GetStatus(
             false,
             utcNow: EffectiveAtUtc,
             canContinueWithoutAccepting: false);
@@ -83,7 +76,7 @@ public class TermsAcceptancePolicyTests
     [Test]
     public void Prior_terms_require_review_once_current_root_is_effective()
     {
-        var status = TermsAcceptancePolicy.GetStatus(
+        var status = policy.GetStatus(
             false,
             utcNow: EffectiveAtUtc,
             canContinueWithoutAccepting: true);
@@ -100,10 +93,9 @@ public class TermsAcceptancePolicyTests
     [Test]
     public void Current_root_hash_controls_contract_eligibility()
     {
-        Assert.That(TermsAcceptancePolicy.IsCurrent(true), Is.True);
-        Assert.That(TermsAcceptancePolicy.IsCurrent(false), Is.False);
-        Assert.That(TermsAcceptancePolicy.CanStartNewContract(false, EffectiveAtUtc), Is.False);
-        Assert.That(TermsAcceptancePolicy.RequiresCurrentAcceptance(false, EffectiveAtUtc), Is.True);
+        Assert.That(policy.CanStartNewContract(true, EffectiveAtUtc), Is.True);
+        Assert.That(policy.CanStartNewContract(false, EffectiveAtUtc), Is.False);
+        Assert.That(policy.RequiresCurrentAcceptance(false, EffectiveAtUtc), Is.True);
     }
 
     /// <summary>Performs the agreement is not required before effective time operation.</summary>
@@ -112,27 +104,27 @@ public class TermsAcceptancePolicyTests
     {
         var before = EffectiveAtUtc.AddTicks(-1);
 
-        Assert.That(TermsAcceptancePolicy.RequiresCurrentAcceptance(false, before), Is.False);
-        Assert.That(TermsAcceptancePolicy.CanStartNewContract(false, before), Is.True);
+        Assert.That(policy.RequiresCurrentAcceptance(false, before), Is.False);
+        Assert.That(policy.CanStartNewContract(false, before), Is.True);
     }
 
     /// <summary>Performs the missing verified root fails closed for new contracts operation.</summary>
     [Test]
     public void Missing_verified_root_fails_closed_for_new_contracts()
     {
-        TermsAcceptancePolicy.ResetForTests();
+        var policy = new TermsAcceptancePolicy();
 
-        Assert.That(TermsAcceptancePolicy.RequiresCurrentAcceptance(false), Is.True);
-        Assert.That(TermsAcceptancePolicy.CanStartNewContract(false), Is.False);
+        Assert.That(policy.RequiresCurrentAcceptance(false), Is.True);
+        Assert.That(policy.CanStartNewContract(false), Is.False);
     }
 
     /// <summary>Users covered by a prior agreement can continue while the current root is unavailable.</summary>
     [Test]
     public void Missing_verified_root_does_not_block_users_under_prior_terms()
     {
-        TermsAcceptancePolicy.ResetForTests();
+        var policy = new TermsAcceptancePolicy();
 
-        var status = TermsAcceptancePolicy.GetStatus(
+        var status = policy.GetStatus(
             false,
             canContinueWithoutAccepting: true);
 

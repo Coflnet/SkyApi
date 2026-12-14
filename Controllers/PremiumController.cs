@@ -22,8 +22,8 @@ using StackExchange.Redis;
 
 #nullable enable annotations
 
-namespace Coflnet.Sky.Api.Controller
-{
+namespace Coflnet.Sky.Api.Controller;
+
     /// <summary>
     /// Endpoints for related to paid services
     /// </summary>
@@ -118,8 +118,8 @@ namespace Coflnet.Sky.Api.Controller
             var user = await GetUserOrDefault();
             if (user == default)
                 return Unauthorized("no googletoken header");
-            if (await MustRejectNewContract(user.Id, configuration))
-                return TermsAcceptanceRequired();
+            if (await CheckTerms(user.Id, legalManifest?.Current) is { } rejection)
+                return rejection;
 
             TopUpOptions options = GetOptions(args, user);
             try
@@ -211,8 +211,8 @@ namespace Coflnet.Sky.Api.Controller
             var user = await GetUserOrDefault();
             if (user == default)
                 return Unauthorized("no googletoken header");
-            if (await MustRejectNewContract(user.Id, configuration))
-                return TermsAcceptanceRequired();
+            if (await CheckTerms(user.Id, legalManifest?.Current) is { } rejection)
+                return rejection;
 
             try
             {
@@ -235,8 +235,8 @@ namespace Coflnet.Sky.Api.Controller
             var user = await GetUserOrDefault();
             if (user == default)
                 return Unauthorized("no googletoken header");
-            if (await MustRejectNewContract(user.Id, configuration))
-                return TermsAcceptanceRequired();
+            if (await CheckTerms(user.Id, legalManifest?.Current) is { } rejection)
+                return rejection;
             return new PlaystorTopup()
             {
                 UserId = user.Id.ToString()
@@ -316,8 +316,8 @@ namespace Coflnet.Sky.Api.Controller
             var user = await GetUserOrDefault();
             if (user == default)
                 return Unauthorized("no googletoken header");
-            if (await MustRejectNewContract(user.Id, configuration))
-                return TermsAcceptanceRequired();
+            if (await CheckTerms(user.Id, legalManifest?.Current) is { } rejection)
+                return rejection;
 
             try
             {
@@ -866,15 +866,17 @@ namespace Coflnet.Sky.Api.Controller
             var user = await GetUserOrDefault(true);
             if (user == default)
                 return Unauthorized("no googletoken header");
-            if (await MustRejectNewContract(user.Id, configuration))
-                return TermsAcceptanceRequired();
+            var manifest = legalManifest.Current;
+            var declared = UsesDeclaredPurchase(args);
+            if (await CheckTerms(user.Id, manifest, declared) is { } rejection)
+                return rejection;
             try
             {
                 var reference = args.reference;
                 var count = args.count == 0 ? 1 : args.count;
                 if (string.IsNullOrEmpty(reference))
                     reference = "apiautofill" + DateTime.UtcNow;
-                if (!UsesDeclaredPurchase(args))
+                if (!declared)
                 {
                     if (args.slotIds != null)
                         return BadRequest("Slot extensions require the service declaration.");
@@ -885,15 +887,8 @@ namespace Coflnet.Sky.Api.Controller
                         count);
                     return Ok();
                 }
-                if (MustRejectDeclaredPurchase(
-                        await HasCurrentAgreement(user.Id)))
-                    return TermsAcceptanceRequired();
                 var legalLocale = SubscriptionDeclarationMapper.ResolveLegalLocale(
                     args.legalLocale, GetLocale());
-                // One snapshot for every field so a concurrent manifest refresh cannot mix versions.
-                var manifest = legalManifest.Current
-                    ?? throw new InvalidOperationException(
-                        "The legal manifest is unavailable.");
                 var declaration = manifest.PremiumEarlyStart
                     ?? throw new InvalidOperationException(
                         "The Premium declaration is unavailable.");
@@ -938,9 +933,6 @@ namespace Coflnet.Sky.Api.Controller
 
         internal static bool UsesDeclaredPurchase(PurchaseArgs args) =>
             !string.IsNullOrWhiteSpace(args?.declarationRequestId);
-
-        internal static bool MustRejectDeclaredPurchase(bool hasCurrentAgreement) =>
-            !TermsAcceptancePolicy.IsCurrent(hasCurrentAgreement);
 
         /// <summary>
         /// Get adjusted prices
@@ -1042,8 +1034,9 @@ namespace Coflnet.Sky.Api.Controller
             var user = await GetUserOrDefault();
             if (user == default)
                 return Unauthorized("no googletoken header");
-            if (await MustRejectNewContract(user.Id, configuration))
-                return TermsAcceptanceRequired();
+            var manifest = legalManifest.Current;
+            if (await CheckTerms(user.Id, manifest) is { } rejection)
+                return rejection;
             try
             {
                 TopUpOptions options = GetOptions(new(), user);
@@ -1054,7 +1047,6 @@ namespace Coflnet.Sky.Api.Controller
                     options.SuccessUrl = "https://sky.coflnet.com/account?slots=checkout#purchased-slots";
                 options.Country = NormalizeCountry(country);
                 options.Region = RequestBuyerRegion(country);
-                var manifest = legalManifest.Current;
                 options.ServicePerformanceDeclaration = SubscriptionDeclarationMapper.ToDeclaration(
                     declaration, GetLocale(), manifest?.PremiumEarlyStart, manifest?.Agreement, manifest?.Withdrawal);
                 var link = await SubscriptionCheckoutRouter.Subscribe(topUpApi, normalizedProvider, user.Id.ToString(), subscriptionSlug, options);
@@ -1264,8 +1256,8 @@ namespace Coflnet.Sky.Api.Controller
             var user = await GetUserOrDefault();
             if (user == default)
                 return Unauthorized("no googletoken header");
-            if (await MustRejectNewContract(user.Id, configuration))
-                return TermsAcceptanceRequired();
+            if (await CheckTerms(user.Id, legalManifest?.Current) is { } rejection)
+                return rejection;
             try
             {
                 await subscriptionApi.ApiSubscriptionResumeSubscriptionIdPostAsync(externalId, user.Id.ToString());
@@ -1295,12 +1287,12 @@ namespace Coflnet.Sky.Api.Controller
             var user = await GetUserOrDefault();
             if (user == default)
                 return Unauthorized("no googletoken header");
-            if (await MustRejectNewContract(user.Id, configuration))
-                return TermsAcceptanceRequired();
+            var manifest = legalManifest.Current;
+            if (await CheckTerms(user.Id, manifest) is { } rejection)
+                return rejection;
             SubscriptionExtensionRequest request;
             try
             {
-                var manifest = legalManifest.Current;
                 request = BuildExtensionRequest(
                     externalId, declaration, GetLocale(), manifest?.PremiumEarlyStart, manifest?.Agreement, manifest?.Withdrawal);
             }
@@ -1413,12 +1405,12 @@ namespace Coflnet.Sky.Api.Controller
             var user = await GetUserOrDefault();
             if (user == default)
                 return Unauthorized("no googletoken header");
-            if (await MustRejectNewContract(user.Id, configuration))
-                return TermsAcceptanceRequired();
+            var manifest = legalManifest.Current;
+            if (await CheckTerms(user.Id, manifest) is { } rejection)
+                return rejection;
             SubscriptionTermSwitchRequest request;
             try
             {
-                var manifest = legalManifest.Current;
                 request = BuildTermSwitchRequest(
                     externalId, args, GetLocale(), manifest?.PremiumEarlyStart, manifest?.Agreement, manifest?.Withdrawal);
             }
@@ -1580,47 +1572,31 @@ namespace Coflnet.Sky.Api.Controller
             return new CoflnetException(slug, message);
         }
 
-        private ObjectResult TermsAcceptanceRequired()
+        internal static bool RequiresAcceptance(IConfiguration configuration, bool declared) =>
+            declared || configuration?.GetValue<bool>("LEGAL:ENFORCE_CURRENT_TERMS") == true;
+
+        private async Task<ObjectResult?> CheckTerms(int userId, LegalManifestSnapshot? manifest, bool declared = false)
         {
-            if (!TermsAcceptancePolicy.IsEffective())
+            if (!RequiresAcceptance(configuration, declared))
+                return null;
+            var agreement = manifest?.Agreement;
+            if (agreement == null)
                 return StatusCode(StatusCodes.Status503ServiceUnavailable, new
                 {
                     slug = "terms_publication_unavailable",
                     message = "New purchases and subscription changes are temporarily unavailable because the Terms publication time is not configured."
                 });
+            if (await legalManifest.GetAcceptance(userId, agreement) != null)
+                return null;
             return StatusCode(StatusCodes.Status428PreconditionRequired, new
             {
                 slug = "terms_acceptance_required",
                 message = "Accept the current SkyCofl Agreement at https://sky.coflnet.com/premium before starting a new purchase, top-up, upgrade, subscription reactivation or subscription renewal.",
-                agreementId = TermsAcceptancePolicy.CurrentAgreementId,
-                version = TermsAcceptancePolicy.CurrentVersion,
-                hash = TermsAcceptancePolicy.CurrentHash,
-                agreementUrl = TermsAcceptancePolicy.CurrentAgreementUrl
+                agreementId = agreement.Id,
+                version = agreement.Version,
+                hash = agreement.Hash,
+                agreementUrl = agreement.Url
             });
-        }
-
-        private static async Task<bool> MustRejectNewContract(
-            int userId,
-            IConfiguration configuration) =>
-            MustRejectNewContract(
-                await HasCurrentAgreement(userId),
-                configuration);
-
-        internal static bool MustRejectNewContract(
-            bool hasCurrentAgreement,
-            IConfiguration configuration) =>
-            configuration?.GetValue<bool>(
-                "LEGAL:ENFORCE_CURRENT_TERMS") == true
-            && !TermsAcceptancePolicy.CanStartNewContract(hasCurrentAgreement);
-
-        private static async Task<bool> HasCurrentAgreement(int userId)
-        {
-            if (string.IsNullOrEmpty(TermsAcceptancePolicy.CurrentHash))
-                return false;
-            return await UserService.Instance.GetAgreementAcceptance(
-                userId,
-                TermsAcceptancePolicy.CurrentAgreementId,
-                TermsAcceptancePolicy.CurrentHash) != null;
         }
 
         /// <summary>Switches a subscription to another tier.</summary>
@@ -1632,8 +1608,8 @@ namespace Coflnet.Sky.Api.Controller
             var user = await GetUserOrDefault();
             if (user == default)
                 return Unauthorized("no googletoken header");
-            if (await MustRejectNewContract(user.Id, configuration))
-                return TermsAcceptanceRequired();
+            if (await CheckTerms(user.Id, legalManifest?.Current) is { } rejection)
+                return rejection;
             if (string.IsNullOrWhiteSpace(targetProductSlug))
                 return BadRequest("Select a subscription plan.");
             return await ForwardSubscriptionResponse(subscriptionApi.ApiSubscriptionSubscriptionIdSwitchPutAsync(
@@ -1717,4 +1693,3 @@ namespace Coflnet.Sky.Api.Controller
             return HttpContext.Connection.RemoteIpAddress?.ToString();
         }
     }
-}

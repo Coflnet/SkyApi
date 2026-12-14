@@ -34,7 +34,7 @@ public class GoogletokenService
     /// <param name="token"></param>
     /// <param name="highSecurity"></param>
     /// <returns></returns>
-    public async Task<GoogleUser> GetUserWithToken(string token, bool highSecurity = false)
+    public virtual async Task<GoogleUser> GetUserWithToken(string token, bool highSecurity = false)
     {
         token = token.Replace("Bearer ", "");
         // high security mode is currently requiring a google login
