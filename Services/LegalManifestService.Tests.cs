@@ -324,6 +324,83 @@ public class LegalManifestServiceTests
         });
     }
 
+    /// <summary>Restoring the active manifest cancels the future agreement.</summary>
+    [Test]
+    public async Task WithdrawnStagedAgreementNeverActivates()
+    {
+        var now = DateTimeOffset.Parse("2026-09-30T08:00:00Z");
+        var original = new Fixture("v1", now);
+        var handler = new ManifestHandler(original);
+        using var driver = new LoopDriver();
+        using var service = CreateService(handler, () => now, driver.Delay);
+        await service.StartAsync(CancellationToken.None);
+        await driver.Settled();
+        var active = service.Current;
+
+        handler.Fixture = new Fixture("v2", now.AddDays(1));
+        await driver.Tick();
+        Assert.That(service.Policy.Pending?.Agreement.Version, Is.EqualTo("v2"));
+        handler.Fixture = original;
+        await driver.Tick();
+
+        Assert.That(service.Policy.Pending, Is.Null);
+        now = now.AddDays(1);
+        Assert.That(service.Current, Is.SameAs(active));
+    }
+
+    /// <summary>A correction may bring the effective date forward.</summary>
+    [Test]
+    public async Task EarlierReplacementActivatesInsteadOfStagedAgreement()
+    {
+        var now = DateTimeOffset.Parse("2026-09-30T08:00:00Z");
+        var handler = new ManifestHandler(new Fixture("v1", now));
+        using var driver = new LoopDriver();
+        using var service = CreateService(handler, () => now, driver.Delay);
+        await service.StartAsync(CancellationToken.None);
+        await driver.Settled();
+
+        handler.Fixture = new Fixture("v2", now.AddDays(2));
+        await driver.Tick();
+        Assert.That(service.Policy.Pending?.Agreement.Version, Is.EqualTo("v2"));
+        handler.Fixture = new Fixture("v3", now.AddDays(1));
+        await driver.Tick();
+
+        Assert.That(service.Agreement.Version, Is.EqualTo("v1"));
+        now = now.AddDays(1);
+        Assert.That(service.Agreement.Version, Is.EqualTo("v3"));
+        now = now.AddDays(1);
+        Assert.That(service.Agreement.Version, Is.EqualTo("v3"));
+    }
+
+    /// <summary>Declaration-only revisions share all publication and effective dates.</summary>
+    [Test]
+    public async Task LateRefreshCannotRollBackDeclarationWithIdenticalDates()
+    {
+        var now = DateTimeOffset.Parse("2026-09-30T08:00:00Z");
+        var handler = new ManifestHandler(new Fixture("v1", now));
+        var logger = new PublicationLogger();
+        using var driver = new LoopDriver();
+        using var service = CreateService(handler, () => now, driver.Delay, logger: logger);
+        await service.StartAsync(CancellationToken.None);
+        await driver.Settled();
+        var rejected = Prometheus.Metrics.CreateCounter("sky_api_legal_manifest_rejected_downloads_total", "");
+        var before = rejected.Value;
+
+        var resume = NewSignal();
+        handler.BeforeManifestResponse = () => resume.Task;
+        var delayed = service.RefreshOnceAsync(CancellationToken.None);
+        handler.BeforeManifestResponse = null;
+        handler.Fixture = new Fixture("v1", now, declarationVersion: "premium-v2");
+        await driver.Tick();
+        Assert.That(service.PremiumEarlyStart.Version, Is.EqualTo("premium-v2"));
+        resume.SetResult();
+        await delayed;
+
+        Assert.That(service.PremiumEarlyStart.Version, Is.EqualTo("premium-v2"));
+        Assert.That(rejected.Value, Is.EqualTo(before + 1));
+        Assert.That(logger.WarningCount, Is.EqualTo(1));
+    }
+
     /// <summary>A download of the old agreement can finish after a reader activates the staged one.</summary>
     [TestCase(false)]
     [TestCase(true)]
@@ -373,16 +450,11 @@ public class LegalManifestServiceTests
         await service.StartAsync(CancellationToken.None);
         await driver.Settled();
         var originalHash = service.Agreement.Hash;
-        var second = new Fixture("v2", now.AddDays(-1));
-        handler.Fixture = second;
+        handler.Fixture = new Fixture("v2", now.AddDays(-1));
         await driver.Tick();
         Assert.That(service.Agreement.Hash, Is.Not.EqualTo(originalHash));
 
-        handler.Fixture = new Fixture("v1", originalDate, withdrawalDate: now);
-        await driver.Tick();
-        Assert.That(service.Agreement.Hash, Is.EqualTo(originalHash));
-
-        handler.Fixture = second;
+        handler.Fixture = new Fixture("v1", originalDate);
         await driver.Tick();
         Assert.That(service.Agreement.Hash, Is.EqualTo(originalHash));
     }
@@ -426,6 +498,7 @@ public class LegalManifestServiceTests
     private sealed class PublicationLogger : ILogger<LegalManifestService>
     {
         public Action OnPublish { get; set; }
+        public int WarningCount { get; private set; }
         public IDisposable BeginScope<TState>(TState state) => null;
         public bool IsEnabled(LogLevel logLevel) => true;
         public void Log<TState>(LogLevel level, EventId id, TState state, Exception error,
@@ -433,6 +506,8 @@ public class LegalManifestServiceTests
         {
             if (level == LogLevel.Information)
                 OnPublish?.Invoke();
+            if (level == LogLevel.Warning)
+                WarningCount++;
         }
     }
 

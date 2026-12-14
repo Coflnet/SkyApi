@@ -902,7 +902,7 @@ namespace Coflnet.Sky.Api.Controller;
                         args.declarationVersion,
                         declaration.Version,
                         StringComparison.Ordinal))
-                    throw new InvalidOperationException(
+                    throw new CoflnetException(SubscriptionDeclarationMapper.InvalidDeclarationSlug,
                         "The Premium declaration changed. Review it and try again.");
                 var purchaseRequest = new ServicePurchaseRequest(
                     reference: reference,
@@ -925,7 +925,7 @@ namespace Coflnet.Sky.Api.Controller;
                     user.Id.ToString(), args.slug, purchaseRequest);
                 return Ok();
             }
-            catch (Exception e)
+            catch (Exception e) when (e is not CoflnetException { Slug: SubscriptionDeclarationMapper.InvalidDeclarationSlug })
             {
                 throw new CoflnetException("payment_error", e.Message);
             }

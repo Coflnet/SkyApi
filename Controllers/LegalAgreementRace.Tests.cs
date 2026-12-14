@@ -92,6 +92,23 @@ public class LegalAgreementRaceTests
     }
 
     [Test]
+    public void DeclaredPurchaseRejectsStaleDeclarationWithTheReloadSlug()
+    {
+        var error = Assert.ThrowsAsync<CoflnetException>(() => Premium().PurchaseService(new PurchaseArgs
+        {
+            slug = "premium",
+            declarationRequestId = RequestId,
+            declarationVersion = "stale",
+            legalLocale = "en",
+            immediatePerformanceRequested = true,
+            withdrawalConsequenceAcknowledged = true
+        }));
+
+        Assert.That(error.Slug, Is.EqualTo("invalid_service_performance_declaration"));
+        Assert.That(error.Message, Is.EqualTo("The Premium declaration changed. Review it and try again."));
+    }
+
+    [Test]
     public void SubscribeRejectsStaleDeclarationWithTheReloadSlug()
     {
         var declaration = Declaration();

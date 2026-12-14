@@ -34,6 +34,9 @@ public sealed class LegalManifestService : BackgroundService
     private static readonly Counter RefreshFailures = Metrics.CreateCounter(
         "sky_api_legal_manifest_refresh_failures_total",
         "Failed legal manifest load attempts");
+    private static readonly Counter RejectedDownloads = Metrics.CreateCounter(
+        "sky_api_legal_manifest_rejected_downloads_total",
+        "Legal manifest downloads superseded by a refresh or activation");
     private static readonly Uri CoflnetOrigin = new("https://coflnet.com/");
     private readonly IHttpClientFactory clients;
     private readonly IConfiguration configuration;
@@ -42,6 +45,8 @@ public sealed class LegalManifestService : BackgroundService
     private readonly Func<TimeSpan, CancellationToken, Task> delay;
     private readonly Func<int, string, string, Task<AgreementAcceptanceRecord>> lookupAcceptance;
     private readonly object publicationLock = new();
+    private long refreshGeneration;
+    private long lastAppliedGeneration;
     private TermsAcceptancePolicy policy = new();
     private Uri manifestUri;
     private TimeSpan refreshInterval = DefaultRefreshInterval;
@@ -153,10 +158,11 @@ public sealed class LegalManifestService : BackgroundService
         }
     }
 
-    private async Task RefreshOnceAsync(CancellationToken cancellationToken)
+    internal async Task RefreshOnceAsync(CancellationToken cancellationToken)
     {
         UpdatePolicy();
-        UpdatePolicy(await Load(manifestUri, cancellationToken));
+        var generation = Interlocked.Increment(ref refreshGeneration);
+        UpdatePolicy(await Load(manifestUri, cancellationToken), generation);
     }
 
     private TimeSpan DelayUntilRefresh(TimeSpan interval)
@@ -168,9 +174,10 @@ public sealed class LegalManifestService : BackgroundService
         return remaining <= TimeSpan.Zero ? TimeSpan.Zero : Min(remaining, interval);
     }
 
-    private TermsAcceptancePolicy UpdatePolicy(LegalManifestSnapshot loaded = null)
+    private TermsAcceptancePolicy UpdatePolicy(LegalManifestSnapshot loaded = null, long generation = 0)
     {
         TermsAcceptancePolicy previous, current;
+        bool rejected;
         lock (publicationLock)
         {
             if (loaded == null && policy.Pending == null)
@@ -178,12 +185,20 @@ public sealed class LegalManifestService : BackgroundService
             previous = policy;
             var now = utcNow();
             if (policy.Pending is { } pending && pending.Agreement.EffectiveFromUtc <= now.UtcDateTime)
+            {
+                // Activation supersedes downloads that started while this snapshot was pending.
                 Activate(pending);
-            if (loaded != null)
-                Publish(loaded, now);
+                lastAppliedGeneration = Interlocked.Increment(ref refreshGeneration);
+            }
+            rejected = loaded != null && !TryPublish(loaded, now, generation);
             current = policy;
         }
 
+        if (rejected)
+        {
+            RejectedDownloads.Inc();
+            logger.LogWarning("Discarding superseded legal manifest download {Generation}.", generation);
+        }
         if (previous.Active != current.Active)
             logger.LogInformation(
                 "Legal manifest changed: withdrawal version {OldWithdrawalVersion} -> {NewWithdrawalVersion}, "
@@ -199,20 +214,18 @@ public sealed class LegalManifestService : BackgroundService
         return current;
     }
 
-    private void Publish(LegalManifestSnapshot loaded, DateTimeOffset now)
+    private bool TryPublish(LegalManifestSnapshot loaded, DateTimeOffset now, long generation)
     {
-        // Schema v1 has no manifest revision. Only a strictly newer publication of the
-        // verified agreement or withdrawal can roll back to an earlier effective agreement.
-        // A late download must also respect a verified publication still awaiting activation.
-        var latest = policy.Pending ?? policy.Active;
-        if (latest != null && loaded.PublicationOrder.CompareTo(latest.PublicationOrder) < 0)
-            return;
+        if (generation <= lastAppliedGeneration)
+            return false;
 
+        lastAppliedGeneration = generation;
         LoadedTimestamp.Set(now.ToUnixTimeSeconds());
         if (loaded.Agreement.EffectiveFromUtc <= now.UtcDateTime)
             Activate(loaded);
         else
             policy = new(policy.Active, loaded);
+        return true;
     }
 
     private void Activate(LegalManifestSnapshot snapshot)
@@ -235,7 +248,6 @@ public sealed class LegalManifestService : BackgroundService
         string.Join(
             "|",
             snapshot.Agreement.Hash,
-            snapshot.PublishedAtUtc.Ticks,
             snapshot.Agreement.EffectiveFromUtc.Ticks,
             snapshot.Withdrawal.Version,
             string.Join(",", snapshot.Withdrawal.Sha256.OrderBy(item => item.Key).Select(item => $"{item.Key}={item.Value}")),
@@ -324,7 +336,6 @@ public sealed class LegalManifestService : BackgroundService
                     StringComparison.OrdinalIgnoreCase))
                 throw new InvalidOperationException("A Premium declaration hash is invalid.");
 
-        var withdrawalPublishedAt = DateTimeOffset.Parse(withdrawal.PublishedAtUtc).UtcDateTime;
         return new(
             agreement,
             new LegalDocumentSnapshot(
@@ -333,10 +344,7 @@ public sealed class LegalManifestService : BackgroundService
             new LegalDeclarationSnapshot(
                 premium.Version,
                 premium.Locales.ToDictionary(item => item.Key, item => item.Value.Text),
-                premium.Locales.ToDictionary(item => item.Key, item => item.Value.Sha256)))
-        {
-            PublishedAtUtc = withdrawalPublishedAt > publishedAt ? withdrawalPublishedAt : publishedAt
-        };
+                premium.Locales.ToDictionary(item => item.Key, item => item.Value.Sha256)));
     }
 
     private static async Task<LoadedAgreement> LoadAgreement(
@@ -581,12 +589,7 @@ public sealed class LegalManifestService : BackgroundService
 public sealed record LegalManifestSnapshot(
     LegalAgreementSnapshot Agreement,
     LegalDocumentSnapshot Withdrawal,
-    LegalDeclarationSnapshot PremiumEarlyStart)
-{
-    internal DateTime PublishedAtUtc { get; init; }
-    internal (DateTime Published, DateTime Effective) PublicationOrder =>
-        (PublishedAtUtc, Agreement.EffectiveFromUtc);
-}
+    LegalDeclarationSnapshot PremiumEarlyStart);
 
 /// <summary>Represents a legal agreement snapshot.</summary>
 /// <param name="Id">The agreement ID.</param>
