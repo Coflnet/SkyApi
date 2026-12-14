@@ -1,6 +1,7 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Linq;
+using System.Text.RegularExpressions;
 using System.Threading;
 using System.Threading.Tasks;
 using Coflnet.Sky.Core;
@@ -108,6 +109,7 @@ public class ItemSkinHandler : BackgroundService, IItemSkinHandler
         }
         if (!skinTags.TryGetValue(tag, out var state) || state == SkinState.TextureAttempted)
             return null;
+        displayName = ResolveSaleName(displayName, compound);
         var skullUrl = ResolveTextureUrl(compound);
         if (skullUrl == null)
         {
@@ -138,6 +140,24 @@ public class ItemSkinHandler : BackgroundService, IItemSkinHandler
                 dev.Logger.Instance.Error(e, "loading skin for " + tag);
             }
         });
+    }
+
+    private static string ResolveSaleName(string displayName, NbtCompound compound)
+    {
+        const string upcomingSale = "UPCOMING SALE";
+        static string PlainText(string text) => Regex.Replace(text ?? "", "§[0-9a-fklmnor]", "", RegexOptions.IgnoreCase).Trim();
+
+        if (PlainText(displayName) != upcomingSale)
+            return displayName;
+
+        // The Fire Sales menu puts the formatted item name on the first visible lore line.
+        foreach (var line in NBT.GetLore(compound))
+        {
+            var name = PlainText(line);
+            if (name.Length > 0)
+                return name == upcomingSale ? null : line;
+        }
+        return null;
     }
 
     private static string ResolveTextureUrl(NbtCompound compound)
