@@ -192,6 +192,8 @@ namespace Coflnet.Sky.Api
 
             services.AddSingleton<ItemSkinHandler>();
             services.AddHostedService<ItemSkinHandler>(di => di.GetService<ItemSkinHandler>());
+            services.AddSingleton<FlipUpdateTimeService>();
+            services.AddHostedService(di => di.GetRequiredService<FlipUpdateTimeService>());
             services.AddHttpClient(ModRatCheckService.HttpClientName, client =>
             {
                 client.BaseAddress = new Uri(Configuration["RATCHECK_BASE_URL"] ?? "https://isthisarat.com");

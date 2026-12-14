@@ -77,7 +77,7 @@ public partial class ModDescriptionService
             ProduceNow(inventoryData, items, target, null);
             return;
         }
-        var message = BuildInventoryUpdate(inventoryData.ChestName, null, items, inventoryData.Position, inventoryData.HeldSlot, target.ReceivedAt);
+        var message = BuildInventoryUpdate(inventoryData.ChestName, null, items, inventoryData.Position, inventoryData.HeldSlot, target.ReceivedAt, inventoryData.ProfileTab);
         var bytes = EstimateBytes(inventoryData.ChestName, items);
         if (!TryReserve(bytes))
         {
@@ -89,7 +89,7 @@ public partial class ModDescriptionService
     }
 
     private void ProduceNow(InventoryData inventoryData, List<Item> items, PublishTarget target, string? userId) =>
-        ProduceInventory(inventoryData.ChestName, target.PlayerId, userId, items, inventoryData.Position, inventoryData.HeldSlot, target.ReceivedAt);
+        ProduceInventory(inventoryData.ChestName, target.PlayerId, userId, items, inventoryData.Position, inventoryData.HeldSlot, target.ReceivedAt, inventoryData.ProfileTab);
 
     private bool TryReserve(long bytes)
     {

@@ -8,6 +8,7 @@ using Coflnet.Sky.Api.Models.Tasks;
 using Coflnet.Sky.Api.Services;
 using Coflnet.Sky.Api.Services.Tasks;
 using Coflnet.Sky.Api.Services.Tasks.Setups;
+using Coflnet.Sky.Api.Services.Tasks.Setups.Acquisition;
 using Coflnet.Sky.Core;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -80,6 +81,64 @@ public class TasksController : ControllerBase
         catch (CoflnetException e)
         {
             return Unavailable(e);
+        }
+    }
+
+    /// <summary>Purchase and resale quotes for tradeable gear variants, in request order. Unavailable quotes have null prices.</summary>
+    [HttpPost("gear/resale")]
+    [Consumes("application/json")]
+    [RequestSizeLimit(65536)]
+    [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+    [ProducesResponseType(typeof(List<GearResaleQuote>), 200)]
+    public async Task<ActionResult<List<GearResaleQuote>>> GearResale([FromBody] List<GearResaleItem> items,
+        [FromServices] ItemDetails details, [FromServices] IItemResaleService resale,
+        [FromServices] IGearAcquisitionService acquisition, CancellationToken ct)
+    {
+        if (items is not { Count: > 0 and <= 64 } || items.Any(i => string.IsNullOrWhiteSpace(i?.Tag)))
+            return BadRequest();
+
+        // Leave time in the player's two-second batch budget to return completed quotes.
+        using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        budget.CancelAfter(TimeSpan.FromMilliseconds(1500));
+        // Validate against public item ids, independent of which tasks or paid setups contain them.
+        if (details.TagLookup.IsEmpty)
+            await details.LoadLookup();
+        var quotes = new Dictionary<(string Tag, string Tier, bool Level100), Task<GearResaleQuote>>();
+        return Ok(await Task.WhenAll(items.Select(QuoteItem)));
+
+        Task<GearResaleQuote> QuoteItem(GearResaleItem item)
+        {
+            var filters = item.Filters;
+            var pet = filters is { Count: > 0 };
+            var rarity = filters?.GetValueOrDefault("Rarity");
+            if (!details.TagLookup.ContainsKey(item.Tag) || pet && (
+                !item.Tag.StartsWith("PET_", StringComparison.Ordinal) || filters.GetValueOrDefault("PetLevel") != "100"
+                || filters.Keys.Any(k => k is not ("Rarity" or "PetLevel"))
+                || filters.ContainsKey("Rarity") && rarity is not ("COMMON" or "UNCOMMON" or "RARE" or "EPIC" or "LEGENDARY" or "MYTHIC")))
+                return Task.FromResult(new GearResaleQuote(null, null));
+            var key = (item.Tag, rarity, pet);
+            if (!quotes.TryGetValue(key, out var quote))
+                quotes[key] = quote = Quote(item.Tag, pet ? filters : null);
+            return quote;
+        }
+
+        async Task<GearResaleQuote> Quote(string tag, Dictionary<string, string> filters)
+        {
+            // Filtered history uses closed sales. Only a matching live pet listing can establish the buy price.
+            var listing = filters == null ? null : WithinBudget(acquisition.GetAsync(
+                new GearPetSpec { Type = tag[4..], Tier = filters.GetValueOrDefault("Rarity"), Level = 100 }, budget.Token));
+            // A level-only search can buy a different rarity than the pets driving historical sales.
+            var mixedRarities = tag.StartsWith("PET_", StringComparison.Ordinal) && filters?.GetValueOrDefault("Rarity") == null;
+            var quote = mixedRarities && listing != null ? null
+                : await WithinBudget(resale.GetQuoteAsync(tag, filters, TimeSpan.FromSeconds(1), budget.Token));
+            double? buy = listing == null ? quote?.Buy : (await listing)?.Direct?.Price;
+            return new(buy, !mixedRarities && buy > 0 && quote is { Degraded: false, Resale: > 0 } ? Math.Min(buy.Value, quote.Resale.Value) : null);
+        }
+
+        async Task<T> WithinBudget<T>(Task<T> task) where T : class
+        {
+            try { return await task.WaitAsync(budget.Token); }
+            catch (OperationCanceledException) when (!ct.IsCancellationRequested) { return null; }
         }
     }
 
@@ -197,3 +256,9 @@ public class TasksController : ControllerBase
         return StatusCode(StatusCodes.Status503ServiceUnavailable, new ErrorResponse { Slug = e.Slug, Message = e.Message });
     }
 }
+
+/// <summary>One gear variant from the task catalog.</summary>
+public record GearResaleItem(string Tag, Dictionary<string, string> Filters);
+
+/// <summary>Matching buy and estimated resale prices in coins.</summary>
+public record GearResaleQuote(double? Buy, double? Resale);

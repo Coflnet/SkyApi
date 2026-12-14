@@ -120,6 +120,32 @@ public class MinionSetupEvaluatorTests
     }
 
     [Test]
+    public void TierUpgradeChargesOnlyTheNextRecipeAndRequiresItsFullPrice()
+    {
+        var coal = Minion("Coal Minion", "Mining", "COAL", 1) with
+        {
+            Storage = [64, 192],
+            Upgrade = [[Cost("COAL", 80)], [Cost("ENCHANTED_COAL", 8)]]
+        };
+        var setup = Setup("COAL_GENERATOR_1");
+        var evaluator = new MinionSetupEvaluator([coal], Market(("COAL", 5, 4), ("ENCHANTED_COAL", 50, 40)));
+        var option = Evaluate(evaluator, setup).Options.Single(o => o.Kind == "tier");
+        option.Tag.Should().Be("COAL_GENERATOR_2");
+        option.ItemCost.Should().Be(400);
+        option.DeltaCoinsPerHour.Should().BeApproximately(128 * 5 / 12d, 0.01);
+        Evaluate(evaluator, Setup("COAL_GENERATOR_2")).Options.Should().NotContain(o => o.Kind == "tier");
+        Evaluate(new MinionSetupEvaluator([coal], Market(("COAL", 5, 4))), setup).Options.Should().NotContain(o => o.Kind == "tier");
+    }
+
+    [TestCase(64, 64 * 28 / 10800d)]
+    [TestCase(1600, 3 + (1600 * 28 - 3 * 10800) / 3600d)]
+    public void FillTimeAccountsForCatalystBurningFirst(int storage, double hours)
+    {
+        var result = Evaluate(CoalEvaluator(storage, ("CATALYST", 2, 1)), Setup("COAL_GENERATOR_2", "CATALYST"));
+        result.HoursToFill.Should().BeApproximately(hours, 0.01);
+    }
+
+    [Test]
     public void FuelWithoutAPrice_IsNeverSuggested()
     {
         var result = Evaluate(WheatEvaluator(), Setup("WHEAT_GENERATOR_2"));
@@ -340,7 +366,20 @@ public class MinionSetupEvaluatorTests
     }
 
     [Test]
-    public void AWornSuperCompactor_ValuesOnlyTheCompactedForm()
+    public void DiamondSpreadingContributesToTheSameCompactedBatch()
+    {
+        var market = Market(("DIAMOND", 5, 4), ("ENCHANTED_DIAMOND", 100, 90)) with
+        {
+            Compaction = new Dictionary<string, MinionCompaction> { ["DIAMOND"] = new("ENCHANTED_DIAMOND", 160) }
+        };
+        var evaluator = new MinionSetupEvaluator([Minion("Diamond Minion", "Mining", "DIAMOND", 1, storage: 640, delay: 12)], market);
+        var setup = Setup("DIAMOND_GENERATOR_2", null, null, "SUPER_COMPACTOR_3000", "DIAMOND_SPREADING");
+        // 150 harvests + 15 bonus diamonds make one enchanted diamond and five raw.
+        Evaluate(evaluator, setup, 1).CoinsPerHour.Should().Be(125);
+    }
+
+    [Test]
+    public void AWornSuperCompactor_ValuesCompleteBatchesAndTheRawRemainder()
     {
         var market = new MinionMarket(
             new Dictionary<string, MinionItemPrice> { ["COAL"] = new(5, 4), ["ENCHANTED_COAL"] = new(100, 90) },
@@ -350,8 +389,8 @@ public class MinionSetupEvaluatorTests
         var raw = Evaluate(evaluator, Setup("COAL_GENERATOR_2")).CoinsPerHour!.Value;
         var compacted = Evaluate(evaluator, Setup("COAL_GENERATOR_2", null, null, "SUPER_COMPACTOR_3000")).CoinsPerHour!.Value;
 
-        // 12 h at 28 s per harvest is 1542 coal, 9.64 enchanted coal at 100: worse than selling raw, and the compactor cannot be skipped
-        compacted.Should().BeApproximately(1542.86 / 160 * 100 / 12, 0.5);
+        // 12 h at 28 s per harvest is 1542 coal, 9 enchanted coal at 100 and the remaining coal at 5: worse than selling raw, and the compactor cannot be skipped
+        compacted.Should().BeApproximately((9 * 100 + (1542.86 - 9 * 160) * 5) / 12, 0.5);
         compacted.Should().BeLessThan(raw);
     }
 

@@ -18,7 +18,7 @@ public record MinionMarket(
 /// Modelling decisions (all UNVERIFIED against the game, see <see cref="MinionSetupData"/>):
 /// the player collects every <c>awayHours</c> and refuels then, so a fuel burning shorter than that only boosts the share
 /// <c>duration / awayHours</c> of the time and costs one item per <c>max(duration, awayHours)</c>; a worn compactor always compacts,
-/// so the minion is valued as selling the compacted form only (a block is worth its parts, the Super Compactor sells the enchanted
+/// so the minion sells compacted batches and the remainder (a block is worth its parts, the Super Compactor sells complete enchanted
 /// forms at their market price like the ranking endpoint). A worn fuel the data does not know is never swapped (no fuel options),
 /// a worn Inferno fuel makes the figure unreliable like a Soulflow engine.
 /// </summary>
@@ -47,7 +47,7 @@ public class MinionSetupEvaluator
 
     /// <summary>
     /// The prices extended by the block forms, each worth the sum of its parts. A block of an item without a price gets none: the
-    /// compacted product then carries nine times the npc price of the raw item (see <see cref="Compact"/>).
+    /// compacted product then carries nine times the npc price of the raw item.
     /// </summary>
     private Dictionary<string, MinionItemPrice> WithBlockPrices(IReadOnlyDictionary<string, MinionItemPrice> prices)
     {
@@ -81,7 +81,7 @@ public class MinionSetupEvaluator
         if (Run(minion, tier, setup, away) is not { } current)
             return Unknown(input.Id, tier);
         return new MinionSetupResult(input.Id, true, minion.Name, tier, Math.Round(current.CoinsPerHour, 2), Math.Round(current.HoursToFill, 2), current.StorageLimited,
-            UnknownItems(setup), current.FuelUnpriced, Options(minion, tier, setup, current, away), Replacements(minion, tier, setup, current, away));
+            UnknownItems(setup), current.FuelUnpriced, Options(type, minion, tier, setup, current, away), Replacements(minion, tier, setup, current, away));
     }
 
     private static string? NullIfEmpty(string? value) => string.IsNullOrEmpty(value) ? null : value;
@@ -106,11 +106,20 @@ public class MinionSetupEvaluator
 
     // changes
 
-    private List<MinionSetupOption> Options(MinionService.Minion minion, int tier, Setup setup, Outcome current, double away)
+    private List<MinionSetupOption> Options(string type, MinionService.Minion minion, int tier, Setup setup, Outcome current, double away)
     {
         var options = new List<MinionSetupOption>();
         if (setup.Fuel == null || MinionSetupData.Fuel(setup.Fuel) != null)
             options.AddRange(FuelOptions(minion, tier, setup, current, away));
+        // The placed minion already pays for every step through its current tier.
+        if (tier < minion.Upgrade.Count && tier < minion.TierDelay.Count && tier < minion.Storage.Count
+            && !IsSlayer(minion) && type != "FISHING")
+        {
+            var step = minion with { Upgrade = [minion.Upgrade[tier]] };
+            var (cost, missing, unpriced) = calculator.SetupCost(step, 1, MinionBuyMode.InstaBuy);
+            if (cost > 0 && missing.Count == 0 && unpriced.Count == 0 && Run(minion, tier + 1, setup, away) is { } next)
+                options.Add(Option("tier", $"{type}_GENERATOR_{tier + 1}", $"tier {tier + 1}", null, cost, next, current, false));
+        }
         options.AddRange(UpgradeOptions(minion, tier, setup, current, away));
         options.AddRange(ShippingOptions(minion, tier, setup, current, away));
         return options.Where(o => o.DeltaCoinsPerHour > 0).OrderByDescending(o => o.DeltaCoinsPerHour).Take(MaxOptions).ToList();
@@ -189,7 +198,7 @@ public class MinionSetupEvaluator
 
     private IReadOnlyList<MinionReplacement> Replacements(MinionService.Minion minion, int tier, Setup setup, Outcome current, double away)
     {
-        var candidates = minions.Values.Where(m => m.Name != minion.Name && !IsSlayer(m) && tier <= m.TierDelay.Count && tier <= m.Storage.Count);
+        var candidates = minions.Values.Where(m => m.Name != minion.Name && m.Name != "Fishing Minion" && !IsSlayer(m) && tier <= m.TierDelay.Count && tier <= m.Storage.Count);
         return candidates.Select(other => Replacement(other, tier, setup, current, away)).OfType<MinionReplacement>()
             .OrderByDescending(r => r.DeltaCoinsPerHour).Take(MaxReplacements).ToList();
     }
@@ -229,9 +238,25 @@ public class MinionSetupEvaluator
             AllowCompaction = false,
         };
         var kind = upgrades.Select(u => u.Compaction).DefaultIfEmpty(MinionCompactionKind.None).Max();
-        var shaped = Compact(WithExtraProducts(minion, upgrades), kind);
-        var outlook = calculator.Evaluate(shaped, tier, query);
-        return outlook == null ? null : new Outcome(outlook.CoinsPerDay / 24, outlook.SecondsToFill / 3600, outlook.StorageLimited, fuelPrice == null);
+        var steps = kind switch
+        {
+            MinionCompactionKind.Enchanted => market.Compaction,
+            MinionCompactionKind.Blocks => blockSteps,
+            _ => null
+        };
+        var outlook = calculator.EvaluateSetup(WithExtraProducts(minion, upgrades), tier, query, steps);
+        if (outlook == null)
+            return null;
+        var fillHours = outlook.SecondsToFill / 3600;
+        // The average rate gives the total over a visit, but fuel burns at the start of it.
+        if (fuel?.DurationHours is { } duration)
+        {
+            var baseSpeed = 1 + upgrades.Sum(u => u.SpeedBoost);
+            var activeRate = (baseSpeed + fuel.SpeedFor(minion.Type)) * fuel.OutputMultiplier;
+            var work = fillHours * (1 + query.SpeedBoost) * query.OutputMultiplier;
+            fillHours = work <= duration * activeRate ? work / activeRate : duration + (work - duration * activeRate) / baseSpeed;
+        }
+        return new Outcome(outlook.CoinsPerDay / 24, fillHours, outlook.StorageLimited, fuelPrice == null);
     }
 
     /// <summary>One item per visit, and an item that burns longer than the away time is not replaced at the next visit: <c>max(duration, away)</c>.</summary>
@@ -242,28 +267,16 @@ public class MinionSetupEvaluator
         return price.Value * 24 / Math.Max(hours, away);
     }
 
-    /// <summary>
-    /// The minion as a worn compactor sees it: every product with a compacted form is replaced by that form (storage counts the
-    /// stored items, so <c>1/amount</c> per harvest), worth <c>amount</c> times the npc price of the raw item when the form has no price.
-    /// </summary>
-    private MinionService.Minion Compact(MinionService.Minion minion, MinionCompactionKind kind)
-    {
-        if (kind == MinionCompactionKind.None)
-            return minion;
-        var steps = kind == MinionCompactionKind.Enchanted ? market.Compaction : blockSteps;
-        var products = minion.Products.Select(p => p.Tag != null && steps.TryGetValue(p.Tag, out var step) ? Folded(p, step) : p).ToList();
-        return minion with { Products = products };
-    }
-
-    private static MinionService.Product Folded(MinionService.Product product, MinionCompaction step)
-        => new(product.ItemName, product.PerTime / step.Amount, product.NpcPrice * step.Amount, product.Exp, product.ExpType) { Tag = step.Tag };
-
     private MinionService.Minion WithExtraProducts(MinionService.Minion minion, IReadOnlyList<MinionUpgradeEffect> upgrades)
     {
         var extras = upgrades.Where(u => u.ExtraProductTag != null)
             .Select(u => new MinionService.Product(u.Name, u.ExtraPerHarvest, npcPrices.GetValueOrDefault(u.ExtraProductTag!), null, null) { Tag = u.ExtraProductTag })
             .ToList();
-        return extras.Count == 0 ? minion : minion with { Products = minion.Products.Concat(extras).ToList() };
+        return extras.Count == 0 ? minion : minion with
+        {
+            Products = minion.Products.Concat(extras).GroupBy(p => p.Tag)
+                .Select(g => g.First() with { PerTime = g.Sum(p => p.PerTime) }).ToList()
+        };
     }
 
     private static bool Applies(MinionUpgradeEffect upgrade, MinionService.Minion minion)
