@@ -52,10 +52,12 @@ public class AuctionsControllerArchiveTests
     public async Task ArchivedAuctionStillReturnsDetails()
     {
         using var context = CreateContext();
-        using var descriptions = new ModDescriptionService(null, null, null, null, null, null,
-            NullLogger<ModDescriptionService>.Instance, null, null, null, null, null, null, null, null, null, null);
+        using var descriptions = CreateDescriptions();
         var api = new Mock<IAuctionApi>(MockBehavior.Strict);
-        var json = $$"""{"uuid":"{{AuctionUuid}}","tag":"STICK","itemName":"Stick","enchantments":[]}""";
+        var json = $$"""
+            {"uuid":"{{AuctionUuid}}","tag":"STICK","itemName":"Stick","enchantments":[],
+             "highestBidAmount":40,"bids":[{"amount":10},{"amount":90},{"amount":50}]}
+            """;
         api.Setup(a => a.ApiAuctionUuidGetWithHttpInfoAsync(AuctionUuid, It.IsAny<int>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new ApiResponse<ArchiveAuction>(HttpStatusCode.OK, null, json));
 
@@ -63,6 +65,7 @@ public class AuctionsControllerArchiveTests
 
         Assert.That(result.Value?.Uuid, Is.EqualTo(AuctionUuid));
         Assert.That(result.Value?.ItemName, Is.EqualTo("Stick"));
+        Assert.That(result.Value?.HighestBidAmount, Is.EqualTo(90));
         api.Verify(a => a.ApiAuctionUuidGetWithHttpInfoAsync(AuctionUuid, It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
@@ -79,8 +82,7 @@ public class AuctionsControllerArchiveTests
         using var context = CreateContext();
         context.Auctions.Add(new SaveAuction { UId = internId, Uuid = AuctionUuid, Tag = "STICK", ItemName = "Stick" });
         await context.SaveChangesAsync();
-        using var descriptions = new ModDescriptionService(null, null, null, null, null, null,
-            NullLogger<ModDescriptionService>.Instance, null, null, null, null, null, null, null, null, null, null);
+        using var descriptions = CreateDescriptions();
 
         var result = await CreateController(context, new Mock<IAuctionApi>(MockBehavior.Strict).Object, descriptions).getAuctionDetails(shortUid);
 
@@ -164,10 +166,13 @@ public class AuctionsControllerArchiveTests
         api.Verify(a => a.ApiAuctionUuidGetWithHttpInfoAsync(AuctionUuid, It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
-    private static HypixelContext CreateContext() => new(new DbContextOptionsBuilder<HypixelContext>()
+    internal static HypixelContext CreateContext() => new(new DbContextOptionsBuilder<HypixelContext>()
         .UseInMemoryDatabase(Guid.NewGuid().ToString()).Options);
 
-    private static AuctionsController CreateController(HypixelContext context, IAuctionApi api, ModDescriptionService descriptions = null)
+    internal static ModDescriptionService CreateDescriptions() => new(null, null, null, null, null, null,
+        NullLogger<ModDescriptionService>.Instance, null, null, null, null, null, null, null, null, null, null);
+
+    internal static AuctionsController CreateController(HypixelContext context, IAuctionApi api, ModDescriptionService descriptions = null)
         => new(new AuctionService(), context, NullLogger<AuctionsController>.Instance, null, null, null, null, null, null,
             null, descriptions, api, null, null, null, null, null, null, null, null, TimeProvider.System);
 }
