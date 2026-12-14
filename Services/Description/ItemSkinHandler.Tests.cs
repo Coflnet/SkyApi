@@ -68,11 +68,42 @@ public class ItemSkinHandlerTests
 
     private static NbtCompound WithTexture(string rawName) => WithDisplayName(rawName, new NbtString("id", "minecraft:stone"));
 
+    private static NbtCompound WithLore(NbtCompound item, params string[] lines)
+    {
+        item.Get<NbtCompound>("tag").Get<NbtCompound>("display")
+            .Add(new NbtList("Lore", Array.ConvertAll(lines, line => new NbtString(line))));
+        return item;
+    }
+
+    // PlayerState MenuSample, "(3/#) Previous Fire Sales", 2026-12-14.
+    [TestCase("PET_SKIN_HEDGEHOG_STRAWBERRY", "Strawberry Hedgehog Skin", "Consumed on use")]
+    [TestCase("SHARK_SCALE_HOODIE_SEAL", "Seal Hoodie Skin", "Combinable in Anvil")]
+    [TestCase("UNIQUE_RUNE_AXE_RAINBOW", "§6◆ Fading §cR§6a§ei§an§bb§9o§dw§6 Rune III", "Requires level 0")]
+    [TestCase("JERRY_NEW_YEAR_26", "A Very Jerry New Year 2026", "")]
+    [TestCase("UNIQUE_RUNE_CROWNED", "◆ Crowned Rune III", "")]
+    public async Task PreviousFireSalesForwardFormattedNameAfterHeading(string tag, string name, string detail)
+    {
+        var (itemsApi, called) = SetupCapturingApi();
+        var handler = new ItemSkinHandler(itemsApi.Object);
+        handler.ApplyNoIconList([tag]);
+        var compound = WithLore(WithDisplayName("EXCLUSIVE ITEM"), "Fire Sale", "", name, detail);
+
+        await handler.TryStore(tag, compound);
+
+        Assert.That((await AwaitCall(called)).name, Is.EqualTo(name));
+    }
+
     [TestCase("§c§lUPCOMING SALE", "§6Sled Penguin Skin", "§6Sled Penguin Skin")]
+    [TestCase("UPCOMING SALE", "§6Fire Sale", null)]
     [TestCase("UPCOMING SALE", null, null)]
     [TestCase("UPCOMING SALE", "§eUPCOMING SALE", null)]
+    [TestCase("§eEXCLUSIVE ITEM", null, null)]
+    [TestCase("UPCOMING SALE", "§7Consumed on use", null)]
+    [TestCase("UPCOMING SALE", "§7Pet skins change the look and", null)]
+    [TestCase("UPCOMING SALE", "Unrelated Skin", null)]
+    [TestCase("UPCOMING SALE", """{"text":"Sled Penguin Skin"}""", null)]
     [TestCase("§aPenguin", "§7Some lore", "§aPenguin")]
-    public async Task OnlyUpcomingSalesUseFirstNonEmptyLoreLine(string displayName, string firstLine, string expectedName)
+    public async Task SalePlaceholdersOnlyForwardPlausibleNamesWithTexture(string displayName, string firstLine, string expectedName)
     {
         const string tag = "PET_SKIN_PENGUIN_SLED";
         var (itemsApi, called) = SetupCapturingApi();
@@ -80,8 +111,7 @@ public class ItemSkinHandlerTests
         handler.ApplyNoIconList([tag]);
         var compound = WithTexture(displayName);
         if (firstLine != null)
-            compound.Get<NbtCompound>("tag").Get<NbtCompound>("display").Add(new NbtList("Lore",
-                new[] { new NbtString("§r  "), new NbtString(firstLine), new NbtString("§7Sale starts soon") }));
+            WithLore(compound, "§r  ", firstLine, "§7Sale starts soon", "§7Penguin");
 
         await handler.TryStore(tag, compound);
 
@@ -90,16 +120,23 @@ public class ItemSkinHandlerTests
         Assert.That(call.name, Is.EqualTo(expectedName));
     }
 
-    [Test]
-    public async Task UpcomingSaleWithoutLoreOrTextureDoesNotPost()
+    [TestCase("§cUPCOMING SALE")]
+    [TestCase("§r  ")]
+    public async Task EmptySightingLeavesNameClaimForNextSaleSighting(string emptyDisplay)
     {
-        var itemsApi = new Mock<IItemsApi>();
+        const string tag = "PET_SKIN_PENGUIN_SLED";
+        var (itemsApi, called) = SetupCapturingApi();
         var handler = new ItemSkinHandler(itemsApi.Object);
-        handler.ApplyNoIconList(["PET_SKIN_PENGUIN_SLED"]);
+        handler.ApplyNoIconList([tag]);
 
-        await handler.TryStore("PET_SKIN_PENGUIN_SLED", WithDisplayName("§cUPCOMING SALE"));
+        await (handler.TryStore(tag, WithDisplayName(emptyDisplay)) ?? Task.CompletedTask);
+        VerifyPushes(itemsApi, tag, 0);
 
-        VerifyPushes(itemsApi, "PET_SKIN_PENGUIN_SLED", 0);
+        var compound = WithLore(WithDisplayName("§cUPCOMING SALE"), "§6Fire Sale", "§r ", "§6Sled Penguin Skin");
+        await (handler.TryStore(tag, compound) ?? Task.CompletedTask);
+
+        VerifyPushes(itemsApi, tag, 1);
+        Assert.That((await AwaitCall(called)).name, Is.EqualTo("§6Sled Penguin Skin"));
     }
 
     private static void VerifyPushes(Mock<IItemsApi> api, string tag, int times) =>
