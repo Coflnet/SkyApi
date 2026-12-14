@@ -68,6 +68,10 @@ public class AuctionsControllerArchiveTests
 
     [TestCase(0x1a2b3c4d5e6f7890L, 17)]
     [TestCase(0x1a2b3c4d5e6f789L, 16)]
+    [TestCase(0x2b3c4d5e6f789aL, 15)]
+    [TestCase(0x2b3c4d5e6f789L, 14)]
+    [TestCase(0xb3c4d5e6f789L, 13)]
+    [TestCase(0x12345678L, 8)]
     public async Task ShortUidFromGetUuidFindsStoredAuction(long internId, int expectedLength)
     {
         var shortUid = new AuctionService().GetUuid(internId);
@@ -97,7 +101,9 @@ public class AuctionsControllerArchiveTests
     }
 
     [TestCase("1a2b3c4d5e6fz7890")]
-    [TestCase("1a2b3c4d5e6f78")]
+    [TestCase("1a2b3c4d5e")]
+    [TestCase("1a2b3c4d5e6f")]
+    [TestCase("12a05f200")]
     [TestCase("1a2b3c4d5e6f7890123")]
     [TestCase("")]
     public async Task MalformedShortUidIsRejected(string value)
@@ -105,6 +111,44 @@ public class AuctionsControllerArchiveTests
         var result = await CreateController(null, null).getAuctionDetails(value);
 
         Assert.That(result.Result, Is.TypeOf<BadRequestObjectResult>());
+    }
+
+    [Test]
+    public void ShortUidRoundTripsGetUuidForManyIds()
+    {
+        var service = new AuctionService();
+        var random = new Random(1234);
+        var ids = new System.Collections.Generic.List<long>
+        {
+            0, 1, 255, 4_999_999_999, 5_000_000_000, 5_000_000_001, -1, long.MinValue, long.MaxValue, 1L << 44, (1L << 44) - 1,
+            1L << 48, 1L << 60, (1L << 60) + 12345
+        };
+        for (int bits = 1; bits < 63; bits++)
+            ids.Add(random.NextInt64(1L << (bits - 1), 1L << bits));
+        for (int i = 0; i < 2000; i++)
+            ids.Add(random.NextInt64(long.MinValue, long.MaxValue));
+        var checkedIds = 0;
+        foreach (var id in ids)
+        {
+            string shortUid;
+            try { shortUid = service.GetUuid(id); }
+            catch (ArgumentOutOfRangeException) when (id >= 5_000_000_000 && id < 1L << 44) { continue; } // GetUuid can't print these ids
+            Assert.That(AuctionsController.TryParseShortUid(shortUid, out var parsed), Is.True, $"{id} -> {shortUid}");
+            Assert.That(parsed, Is.EqualTo(id == 0 ? 1 : id), $"{id} -> {shortUid}");
+            checkedIds++;
+        }
+        Assert.That(checkedIds, Is.GreaterThan(1500));
+    }
+
+    [Test]
+    public void ShortUidMatchesGetIdForSixteenAndSeventeenChars()
+    {
+        var service = new AuctionService();
+        foreach (var uid in new[] { "1a2b3c4d5e6f7890", "1a2b3c4d5e6f78901", "00000000000040000", "0000000000004000" })
+        {
+            Assert.That(AuctionsController.TryParseShortUid(uid, out var parsed), Is.True);
+            Assert.That(parsed, Is.EqualTo(service.GetId(uid)), uid);
+        }
     }
 
     [Test]

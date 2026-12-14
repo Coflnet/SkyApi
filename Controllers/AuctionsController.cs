@@ -141,26 +141,50 @@ namespace Coflnet.Sky.Api.Controller
             this.itemDetails = itemDetails;
         }
 
+        private const long MaxUninsertedId = 5_000_000_000;
+
         /// <summary>
-        /// Accepts a full guid (normalized to "N") or the short uid form of <see cref="AuctionService.GetUuid"/> (16 or 17 hex chars, kept as is).
+        /// Accepts a full guid (normalized to "N") or the short uid form of <see cref="AuctionService.GetUuid"/>.
         /// The archive only understands full guids, so <paramref name="isFullGuid"/> tells whether it may be asked.
-        /// Everything else is rejected so <see cref="AuctionService.GetId"/> can't throw on garbage.
+        /// Everything else is rejected so the id parsing can't throw on garbage.
         /// </summary>
-        private static bool TryNormalizeAuctionId(string auctionUuid, out string normalized, out bool isFullGuid)
+        private bool TryResolveAuctionId(string auctionUuid, out string normalized, out long uid, out bool isFullGuid)
         {
             normalized = null;
+            uid = -1;
             isFullGuid = false;
             if (auctionUuid == null)
                 return false;
-            if (Guid.TryParse(auctionUuid, out var uuid))
+            if (Guid.TryParse(auctionUuid, out var guid))
             {
-                normalized = uuid.ToString("N");
+                normalized = guid.ToString("N");
+                uid = auctionService.GetId(normalized);
                 isFullGuid = true;
                 return true;
             }
-            if (auctionUuid.Length is not (16 or 17) || !auctionUuid.All(Uri.IsHexDigit))
-                return false;
             normalized = auctionUuid;
+            return TryParseShortUid(auctionUuid, out uid);
+        }
+
+        /// <summary>
+        /// Reverse of <see cref="AuctionService.GetUuid"/>. GetUuid prints the id as hex and inserts a "4" at index 12
+        /// unless 0 &lt;= id &lt; 5e9. Hence 1-9 chars are a plain hex id below 5e9 and 13-17 chars have the char at index 12 removed.
+        /// 10-12 chars are never produced: ids from 5e9 up to 11 hex digits make Insert(12) throw and
+        /// 12 hex digits append the "4" at index 12, giving 13 chars.
+        /// </summary>
+        internal static bool TryParseShortUid(string shortUid, out long uid)
+        {
+            uid = -1;
+            if (string.IsNullOrEmpty(shortUid) || shortUid.Length > 17 || !shortUid.All(Uri.IsHexDigit))
+                return false;
+            if (shortUid.Length is > 9 and < 13)
+                return false;
+            var hex = shortUid.Length >= 13 ? shortUid.Remove(12, 1) : shortUid;
+            uid = Convert.ToInt64(hex, 16);
+            if (shortUid.Length < 13 && uid >= MaxUninsertedId)
+                return false;
+            if (uid == 0)
+                uid = 1; // same quirk as AuctionService.GetId
             return true;
         }
 
@@ -178,9 +202,8 @@ namespace Coflnet.Sky.Api.Controller
         [ProducesResponseType(typeof(ErrorResponse), StatusCodes.Status404NotFound)]
         public async Task<ActionResult<EnchantColorMapper.ColorSaveAuction>> getAuctionDetails(string auctionUuid)
         {
-            if (!TryNormalizeAuctionId(auctionUuid, out var normalizedUuid, out var isFullGuid))
+            if (!TryResolveAuctionId(auctionUuid, out var normalizedUuid, out var uid, out var isFullGuid))
                 return BadRequest(new ErrorResponse { Slug = "invalid_auction_uuid", Message = "The auction UUID is invalid" });
-            var uid = auctionService.GetId(normalizedUuid);
             var result = await context.Auctions.Where(a => a.UId == uid)
                         .Include(a => a.Enchantments)
                         .Include(a => a.NbtData)
