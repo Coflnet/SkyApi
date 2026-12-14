@@ -68,6 +68,40 @@ public class ItemSkinHandlerTests
 
     private static NbtCompound WithTexture(string rawName) => WithDisplayName(rawName, new NbtString("id", "minecraft:stone"));
 
+    [TestCase("§c§lUPCOMING SALE", "§6Sled Penguin Skin", "§6Sled Penguin Skin")]
+    [TestCase("UPCOMING SALE", null, null)]
+    [TestCase("UPCOMING SALE", "§eUPCOMING SALE", null)]
+    [TestCase("§aPenguin", "§7Some lore", "§aPenguin")]
+    public async Task OnlyUpcomingSalesUseFirstNonEmptyLoreLine(string displayName, string firstLine, string expectedName)
+    {
+        const string tag = "PET_SKIN_PENGUIN_SLED";
+        var (itemsApi, called) = SetupCapturingApi();
+        var handler = new ItemSkinHandler(itemsApi.Object);
+        handler.ApplyNoIconList([tag]);
+        var compound = WithTexture(displayName);
+        if (firstLine != null)
+            compound.Get<NbtCompound>("tag").Get<NbtCompound>("display").Add(new NbtList("Lore",
+                new[] { new NbtString("§r  "), new NbtString(firstLine), new NbtString("§7Sale starts soon") }));
+
+        await handler.TryStore(tag, compound);
+
+        var call = await AwaitCall(called);
+        Assert.That(call.texture, Is.Not.Null);
+        Assert.That(call.name, Is.EqualTo(expectedName));
+    }
+
+    [Test]
+    public async Task UpcomingSaleWithoutLoreOrTextureDoesNotPost()
+    {
+        var itemsApi = new Mock<IItemsApi>();
+        var handler = new ItemSkinHandler(itemsApi.Object);
+        handler.ApplyNoIconList(["PET_SKIN_PENGUIN_SLED"]);
+
+        await handler.TryStore("PET_SKIN_PENGUIN_SLED", WithDisplayName("§cUPCOMING SALE"));
+
+        VerifyPushes(itemsApi, "PET_SKIN_PENGUIN_SLED", 0);
+    }
+
     private static void VerifyPushes(Mock<IItemsApi> api, string tag, int times) =>
         api.Verify(a => a.ItemItemTagTexturePostAsync(
             tag, It.IsAny<string>(), It.IsAny<string>(), It.IsAny<int>(), It.IsAny<CancellationToken>()), Times.Exactly(times));
