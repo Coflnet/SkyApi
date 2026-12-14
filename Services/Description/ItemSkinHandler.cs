@@ -109,15 +109,13 @@ public class ItemSkinHandler : BackgroundService, IItemSkinHandler
         }
         if (!skinTags.TryGetValue(tag, out var state) || state == SkinState.TextureAttempted)
             return null;
-        displayName = ResolveSaleName(displayName, compound);
+        displayName = ResolveSaleName(tag, displayName, compound);
         var skullUrl = ResolveTextureUrl(compound);
         if (skullUrl == null)
         {
             // name only: once per interval, a later sighting with a texture can still follow
-            if (state == SkinState.NameAttempted || !skinTags.TryUpdate(tag, SkinState.NameAttempted, SkinState.Eligible))
+            if (displayName == null || !skinTags.TryUpdate(tag, SkinState.NameAttempted, SkinState.Eligible))
                 return null;
-            if (string.IsNullOrWhiteSpace(displayName))
-                return Task.CompletedTask;
         }
         else if (!skinTags.TryUpdate(tag, SkinState.TextureAttempted, SkinState.Eligible)
             && !skinTags.TryUpdate(tag, SkinState.TextureAttempted, SkinState.NameAttempted))
@@ -142,22 +140,32 @@ public class ItemSkinHandler : BackgroundService, IItemSkinHandler
         });
     }
 
-    private static string ResolveSaleName(string displayName, NbtCompound compound)
+    private static string ResolveSaleName(string tag, string displayName, NbtCompound compound)
     {
-        const string upcomingSale = "UPCOMING SALE";
         static string PlainText(string text) => Regex.Replace(text ?? "", "§[0-9a-fklmnor]", "", RegexOptions.IgnoreCase).Trim();
+        static bool IsPlaceholder(string name) => name is "UPCOMING SALE" or "EXCLUSIVE ITEM";
 
-        if (PlainText(displayName) != upcomingSale)
-            return displayName;
+        var plain = PlainText(displayName);
+        if (!IsPlaceholder(plain))
+            return plain.Length == 0 ? null : displayName;
 
-        // The Fire Sales menu puts the formatted item name on the first visible lore line.
+        // Only the first visible line after the optional heading can be the name.
         foreach (var line in NBT.GetLore(compound))
         {
             var name = PlainText(line);
-            if (name.Length > 0)
-                return name == upcomingSale ? null : line;
+            if (name.Length == 0 || name.Equals("Fire Sale", StringComparison.OrdinalIgnoreCase))
+                continue;
+            return !IsPlaceholder(name) && MatchesTag(name, tag) ? line : null;
         }
         return null;
+    }
+
+    private static bool MatchesTag(string name, string tag)
+    {
+        var words = Regex.Split(name, @"\W+");
+        return tag.Split('_', StringSplitOptions.RemoveEmptyEntries).Any(word =>
+            word is not ("PET" or "SKIN" or "UNIQUE" or "RUNE" or "ITEM" or "COSMETIC")
+            && words.Contains(word, StringComparer.OrdinalIgnoreCase));
     }
 
     private static string ResolveTextureUrl(NbtCompound compound)
