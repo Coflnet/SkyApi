@@ -94,6 +94,9 @@ public class ItemSkinHandlerTests
     }
 
     // Same MenuSample layout with the display name or name line split into JSON components.
+    [TestCase("""{"text":"Exclusive Item"}""", "Strawberry Hedgehog Skin")]
+    [TestCase("""{"text":"upCO","extra":[{"color":"gold","text":"ming Sale"}]}""", "Strawberry Hedgehog Skin")]
+    [TestCase(" §6Fi§LRE sALE§r ", "Strawberry Hedgehog Skin")]
     [TestCase("EXCLUSIVE ITEM", """{"text":"Strawberry ","extra":[{"text":"Hedgehog Skin"}]}""")]
     [TestCase("""{"text":"EXCLUSIVE ","extra":[{"text":"ITEM"}]}""", "Strawberry Hedgehog Skin")]
     [TestCase("""{"text":"EXCLUSIVE ","extra":["ITEM"]}""", "Strawberry Hedgehog Skin")]
@@ -112,6 +115,21 @@ public class ItemSkinHandlerTests
         };
 
         Assert.That(handler.TryStore(tag, new NbtCompound("") { components }), Is.Not.Null);
+        Assert.That((await AwaitCall(called)).name, Is.EqualTo("Strawberry Hedgehog Skin"));
+    }
+
+    [TestCase("""{"text":"Fire Sale"}""", """{"text":""}""")]
+    [TestCase("""{"color":"gold","text":"fi§LRE Sale"}""", """{"bold":true,"text":" "}""")]
+    public async Task LegacySaleLoreSkipsJsonHeadingAndBlankLine(string heading, string blank)
+    {
+        const string tag = "PET_SKIN_HEDGEHOG_STRAWBERRY";
+        var (itemsApi, called) = SetupCapturingApi();
+        var handler = new ItemSkinHandler(itemsApi.Object);
+        handler.ApplyNoIconList([tag]);
+        var compound = WithLore(WithDisplayName("EXCLUSIVE ITEM"), heading, blank,
+            """{"text":"","extra":[{"text":"Strawberry Hedgehog Skin"}]}""");
+
+        Assert.That(handler.TryStore(tag, compound), Is.Not.Null);
         Assert.That((await AwaitCall(called)).name, Is.EqualTo("Strawberry Hedgehog Skin"));
     }
 
@@ -135,6 +153,9 @@ public class ItemSkinHandlerTests
     [TestCase("""{"text":""", null, null)]
     [TestCase("""[{"text":"!unavailable"}]""", null, null)]
     [TestCase("""{"text":"Sled","text":"Penguin Skin"}""", null, null)]
+    // SkyItems #35 preserves these prefixes on receipt. Both display and lore must send them intact.
+    [TestCase("""{"text":"Pretty ","extra":[{"text":"Rabbit Skin"}]}""", null, "Pretty Rabbit Skin", "PET_SKIN_RABBIT")]
+    [TestCase("EXCLUSIVE ITEM", """{"text":"Fortified ","extra":[{"text":"Silverfish Skin"}]}""", "Fortified Silverfish Skin", "PET_SKIN_SILVERFISH")]
     [TestCase("EXCLUSIVE ITEM", """{"extra":["Sled ",{"text":"Penguin Skin"}]}""", "Sled Penguin Skin")]
     [TestCase("EXCLUSIVE ITEM", """{"text":"Sled Penguin","extra":[null]}""", null)]
     [TestCase("EXCLUSIVE ITEM", """{"text":"Sled Penguin","extra":[{"text":""", null)]
@@ -142,18 +163,22 @@ public class ItemSkinHandlerTests
     [TestCase("EXCLUSIVE ITEM", """{"text":"Sled ","extra":["Penguin Skin"]}""", "Sled Penguin Skin")]
     [TestCase("EXCLUSIVE ITEM", """{"text":"Sled ","extra":[{"color":"gold","text":"Penguin Skin"}]}""", "Sled §6Penguin Skin")]
     [TestCase("§c§lUPCOMING SALE", "§6Sled Penguin Skin", "§6Sled Penguin Skin")]
+    [TestCase(" §eExclu§Asive ITEM ", "§6Sled Penguin Skin", "§6Sled Penguin Skin")]
+    [TestCase("upcoming §Csale", null, null)]
     [TestCase("UPCOMING SALE", "§6Fire Sale", null)]
     [TestCase("UPCOMING SALE", null, null)]
     [TestCase("UPCOMING SALE", "§eUPCOMING SALE", null)]
+    [TestCase("UPCOMING SALE", "Ex§bclusive Item", null, "TEST_EXCLUSIVE")]
+    [TestCase("EXCLUSIVE ITEM", "upcoming §aSale", null, "TEST_SALE")]
     [TestCase("§eEXCLUSIVE ITEM", null, null)]
     [TestCase("UPCOMING SALE", "§7Consumed on use", null)]
     [TestCase("UPCOMING SALE", "§7Pet skins change the look and", null)]
     [TestCase("UPCOMING SALE", "Unrelated Skin", null)]
     [TestCase("UPCOMING SALE", """{"text":"Sled Penguin Skin"}""", null)]
     [TestCase("§aPenguin", "§7Some lore", "§aPenguin")]
-    public async Task SalePlaceholdersOnlyForwardPlausibleNamesWithTexture(string displayName, string firstLine, string expectedName)
+    public async Task SalePlaceholdersOnlyForwardPlausibleNamesWithTexture(string displayName, string firstLine,
+        string expectedName, string tag = "PET_SKIN_PENGUIN_SLED")
     {
-        const string tag = "PET_SKIN_PENGUIN_SLED";
         var (itemsApi, called) = SetupCapturingApi();
         var handler = new ItemSkinHandler(itemsApi.Object);
         handler.ApplyNoIconList([tag]);
@@ -169,6 +194,7 @@ public class ItemSkinHandlerTests
     }
 
     [TestCase("§cUPCOMING SALE")]
+    [TestCase("§cExclu§rsive Item")]
     [TestCase("§6Fire Sale")]
     [TestCase("§r  ")]
     public async Task EmptySightingLeavesNameClaimForNextSaleSighting(string emptyDisplay)

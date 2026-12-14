@@ -173,11 +173,14 @@ public class ItemSkinHandler : BackgroundService, IItemSkinHandler
         try
         {
             using var json = JsonDocument.Parse(value, new JsonDocumentOptions { MaxDepth = 16, AllowDuplicateProperties = false });
-            // Keep rejecting bare JSON text in legacy lore, where plain strings are expected.
-            if (legacyLore && !json.RootElement.TryGetProperty("extra", out _))
-                return null;
             var text = new StringBuilder();
-            return AppendText(json.RootElement, text) ? text.ToString() : null;
+            if (!AppendText(json.RootElement, text))
+                return null;
+            var decoded = text.ToString();
+            // Legacy text-only components can be headings or spacers, but not name candidates.
+            if (legacyLore && !json.RootElement.TryGetProperty("extra", out _) && !IsHeadingOrBlank(PlainText(decoded)))
+                return null;
+            return decoded;
         }
         catch (Exception e) when (e is System.Text.Json.JsonException or InvalidOperationException)
         {
@@ -217,15 +220,22 @@ public class ItemSkinHandler : BackgroundService, IItemSkinHandler
             text.Append("§o");
     }
 
+    private static string PlainText(string text) =>
+        Regex.Replace(text ?? "", "§[0-9a-fklmnor]", "", RegexOptions.IgnoreCase).Trim();
+
+    private static bool IsHeadingOrBlank(string name) =>
+        name.Length == 0 || name.Equals("Fire Sale", StringComparison.OrdinalIgnoreCase);
+
     private static string ResolveSaleName(string tag, string displayName, NbtCompound compound)
     {
-        static string PlainText(string text) => Regex.Replace(text ?? "", "§[0-9a-fklmnor]", "", RegexOptions.IgnoreCase).Trim();
-        static bool IsPlaceholder(string name) => name is "UPCOMING SALE" or "EXCLUSIVE ITEM"
-            || name.Equals("Fire Sale", StringComparison.OrdinalIgnoreCase);
+        static bool IsPlaceholder(string name) => name.Equals("UPCOMING SALE", StringComparison.OrdinalIgnoreCase)
+            || name.Equals("EXCLUSIVE ITEM", StringComparison.OrdinalIgnoreCase);
 
         var plain = PlainText(displayName);
-        if (!IsPlaceholder(plain))
-            return plain.Length == 0 || plain.StartsWith('!') ? null : displayName;
+        if (plain.Length == 0 || plain.StartsWith('!'))
+            return null;
+        if (!IsPlaceholder(plain) && !IsHeadingOrBlank(plain))
+            return displayName;
 
         // Only the first visible line after the optional heading can be the name.
         foreach (var line in ReadLore(compound))
@@ -233,7 +243,7 @@ public class ItemSkinHandler : BackgroundService, IItemSkinHandler
             if (line == null)
                 return null;
             var name = PlainText(line);
-            if (name.Length == 0 || name.Equals("Fire Sale", StringComparison.OrdinalIgnoreCase))
+            if (IsHeadingOrBlank(name))
                 continue;
             return !name.StartsWith('!') && !IsPlaceholder(name) && MatchesTag(name, tag) ? line : null;
         }
