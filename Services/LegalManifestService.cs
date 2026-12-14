@@ -215,14 +215,14 @@ public sealed class LegalManifestService : BackgroundService
             {
                 RejectedParts.WithLabels(reason).Inc();
                 logger.LogError("Rejected changed content for {Key} version {Version}. A new version is required.",
-                    key, version);
+                    LogIdentifier(key), LogIdentifier(version));
             }
         if (previous.Active != current.Active)
             logger.LogInformation(
                 "Legal manifest changed: withdrawal version {OldWithdrawalVersion} -> {NewWithdrawalVersion}, "
                 + "agreement hash {OldAgreementHash} -> {NewAgreementHash}.",
-                previous.Active?.Withdrawal.Version,
-                current.Active.Withdrawal.Version,
+                LogIdentifier(previous.Active?.Withdrawal.Version),
+                LogIdentifier(current.Active.Withdrawal.Version),
                 previous.Active?.Agreement.Hash,
                 current.Active.Agreement.Hash);
         if (current.Pending != null && previous.Pending != current.Pending)
@@ -231,6 +231,9 @@ public sealed class LegalManifestService : BackgroundService
                 current.Pending.Agreement.EffectiveFromUtc);
         return (current, superseded);
     }
+
+    private static string LogIdentifier(string value) =>
+        value is { Length: > 128 } ? value[..125] + "..." : value;
 
     private List<VersionConflict> Publish(
         LegalManifestSnapshot loaded, DateTimeOffset now, long generation)
@@ -277,8 +280,8 @@ public sealed class LegalManifestService : BackgroundService
         if (changed != null)
         {
             conflicts.Add(new("agreement_document_version_reused", changed.Key, changed.Version));
-            // Falling back to an active root for a future release would publish its other parts early.
-            return (future ? policy.Pending : policy.Active)?.Agreement;
+            // Reusing an earlier root could activate the rejected release's other parts early.
+            return future ? null : policy.Active?.Agreement;
         }
 
         foreach (var document in agreement.Documents)

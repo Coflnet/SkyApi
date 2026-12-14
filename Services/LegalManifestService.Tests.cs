@@ -266,8 +266,36 @@ public class LegalManifestServiceTests
                 ? Is.Not.EqualTo(original.Agreement.Hash) : Is.EqualTo(original.Agreement.Hash));
             if (changed == "withdrawal")
                 Assert.That(service.Withdrawal.Sha256, Is.EqualTo(original.Withdrawal.Sha256));
-            Assert.That(logger.ErrorCount, Is.EqualTo(1));
+            Assert.That(logger.Errors, Has.Count.EqualTo(1));
             Assert.That(rejected.Value, Is.EqualTo(before + 1));
+        });
+    }
+
+    /// <summary>Manifest identifiers must stay bounded in publication and repeated rejection logs.</summary>
+    [TestCase("premiumEarlyStart")]
+    [TestCase("terms")]
+    public async Task ManifestLogsBoundKeysAndVersions(string changed)
+    {
+        var now = DateTimeOffset.Parse("2026-09-30T08:00:00Z");
+        var version = new string('v', 8192);
+        var key = new string('k', 8192);
+        var handler = new ManifestHandler(new Fixture(version, now, declarationVersion: version, termsKey: key));
+        var logger = new PublicationLogger();
+        using var driver = new LoopDriver();
+        using var service = CreateService(handler, () => now, driver.Delay, logger: logger);
+        await service.StartAsync(CancellationToken.None);
+        await driver.Settled();
+
+        handler.Fixture = new Fixture(version, now, declarationVersion: version, changed: changed, termsKey: key);
+        await driver.Tick();
+        await driver.Tick();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(logger.Errors, Has.Count.EqualTo(2));
+            Assert.That(logger.Errors.Select(message => message.Length), Is.All.LessThan(350));
+            Assert.That(logger.LastPublication.Length, Is.LessThan(400));
+            Assert.That(service.Withdrawal.Version, Is.EqualTo(version));
         });
     }
 
@@ -288,6 +316,28 @@ public class LegalManifestServiceTests
 
         Assert.That(service.Current, Is.SameAs(original));
         Assert.That(service.Policy.Pending, Is.Null);
+    }
+
+    /// <summary>A rejected replacement cannot attach later wording to an earlier activation.</summary>
+    [Test]
+    public async Task ConflictingFutureAgreementPreservesPendingSnapshot()
+    {
+        var now = DateTimeOffset.Parse("2026-09-30T00:00:00Z");
+        var handler = new ManifestHandler(new Fixture("v1", now));
+        using var driver = new LoopDriver();
+        using var service = CreateService(handler, () => now, driver.Delay);
+        await service.StartAsync(CancellationToken.None);
+        await driver.Settled();
+        handler.Fixture = new Fixture("v2", now.AddHours(1), declarationVersion: "d2");
+        await driver.Tick();
+        var pending = service.Policy.Pending;
+
+        handler.Fixture = new Fixture("v1", now.AddHours(2), declarationVersion: "d3", changed: "terms");
+        await driver.Tick();
+        now = now.AddHours(1);
+
+        Assert.That(service.PremiumEarlyStart.Version, Is.EqualTo("d2"));
+        Assert.That(service.Current, Is.SameAs(pending));
     }
 
     /// <summary>Signup can display a staged declaration even if that manifest is later withdrawn.</summary>
@@ -585,18 +635,22 @@ public class LegalManifestServiceTests
     {
         public Action OnPublish { get; set; }
         public int WarningCount { get; private set; }
-        public int ErrorCount { get; private set; }
+        public List<string> Errors { get; } = [];
+        public string LastPublication { get; private set; }
         public IDisposable BeginScope<TState>(TState state) => null;
         public bool IsEnabled(LogLevel logLevel) => true;
         public void Log<TState>(LogLevel level, EventId id, TState state, Exception error,
             Func<TState, Exception, string> formatter)
         {
             if (level == LogLevel.Information)
+            {
+                LastPublication = formatter(state, error);
                 OnPublish?.Invoke();
+            }
             if (level == LogLevel.Warning)
                 WarningCount++;
             if (level == LogLevel.Error)
-                ErrorCount++;
+                Errors.Add(formatter(state, error));
         }
     }
 
@@ -781,11 +835,12 @@ public class LegalManifestServiceTests
         public byte[] Manifest { get; }
 
         public Fixture(string version, DateTimeOffset effective, bool tamperRoot = false,
-            string declarationVersion = "premium-v1", DateTimeOffset? withdrawalDate = null, string changed = null)
+            string declarationVersion = "premium-v1", DateTimeOffset? withdrawalDate = null, string changed = null,
+            string termsKey = "terms")
         {
             var documents = new[]
             {
-                new DocumentFixture("terms", "Core Terms", version, effective, changed == "terms"),
+                new DocumentFixture(termsKey, "Core Terms", version, effective, changed == "terms"),
                 new DocumentFixture("commerceTerms", "Commerce Terms", version, effective),
                 new DocumentFixture("aiTerms", "AI Terms", version, effective),
                 new DocumentFixture("skycoflTerms", "SkyCofl Terms", version, effective)
