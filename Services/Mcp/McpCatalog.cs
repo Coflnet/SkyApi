@@ -198,8 +198,7 @@ public partial class McpCatalog
                 {
                     if (!call.Principal.Allows(McpGroups.Account))
                         throw new CoflnetException("permission_missing", "crafts.profitable({ mine: true }) needs the account permission, the user can turn it on in the MCP settings");
-                    player = await McpAccount.GetMinecraftUuid(call)
-                        ?? throw new CoflnetException("no_verified_account", "Verify a minecraft account with the mod first");
+                    player = await MinecraftUuid(call);
                     profile = await call.Service<IProfileClient>().GetActiveProfileId(player);
                 }
                 return await call.Controller<CraftingController>().GetProfitable(player, profile);
@@ -353,8 +352,13 @@ public partial class McpCatalog
             "{ userId, tier, minecraftUuid, minecraftName }",
             async (call, a) =>
             {
-                var uuid = await McpAccount.GetMinecraftUuid(call);
-                var name = uuid == null ? null : await call.Service<PlayerNameService>().GetName(uuid);
+                string uuid = null, name = null;
+                try
+                {
+                    uuid = await MinecraftUuid(call);
+                    name = await call.Service<IVerifiedAccountResolver>().GetName(uuid);
+                }
+                catch (CoflnetException e) when (e.Slug == "no_verified_account") { }
                 return new { userId = call.Principal.User.Id, tier = call.Principal.Tier, minecraftUuid = uuid, minecraftName = name };
             }, null, "me", "account", "tier", "premium");
         yield return F("me.inventory", "me.inventory()",
@@ -367,7 +371,7 @@ public partial class McpCatalog
             "[{ itemTag, amount, filled, price, isSell, ... }]",
             async (call, a) =>
             {
-                var (_, name) = await McpAccount.RequireMinecraft(call);
+                var name = await call.Service<IVerifiedAccountResolver>().GetName(await MinecraftUuid(call));
                 return await call.Service<BazaarUserOrders>().Get(call.Principal.User.Id.ToString(), name);
             }, null, "bz", "orders", "outbid");
         yield return F("me.bazaarFlips", "me.bazaarFlips()",
@@ -375,7 +379,7 @@ public partial class McpCatalog
             "[{ itemTag, buyPrice, sellPrice, profit, ... }]",
             async (call, a) =>
             {
-                var (uuid, _) = await McpAccount.RequireMinecraft(call);
+                var uuid = await MinecraftUuid(call);
                 return await call.Service<PlayerState.Client.Api.IBazaarProfitApi>().BazaarProfitFlipsPlayerUuidGetAsync(Guid.Parse(uuid));
             }, null, "bz", "profit");
         yield return F("me.playerState", "me.playerState()",
@@ -383,7 +387,7 @@ public partial class McpCatalog
             "{ ... }",
             async (call, a) =>
             {
-                var (uuid, _) = await McpAccount.RequireMinecraft(call);
+                var uuid = await MinecraftUuid(call);
                 return (await call.Service<PlayerState.Client.Api.IPlayerStateApi>().PlayerStatePlayerIdGetAsync(uuid))?.ExtractedInfo;
             }, null, "hotm", "cookie", "state", "progress");
         yield return F("me.flips", "me.flips(from?: string, to?: string)",
@@ -391,7 +395,7 @@ public partial class McpCatalog
             "{ totalProfit, flips: [{ itemName, pricePaid, soldFor, profit, ... }] }",
             async (call, a) =>
             {
-                var (uuid, _) = await McpAccount.RequireMinecraft(call);
+                var uuid = await MinecraftUuid(call);
                 return await call.Controller<FlipController>().GetStats(uuid, a.OptionalDate(0)?.UtcDateTime ?? default, a.OptionalDate(1)?.UtcDateTime ?? default);
             }, "over 7 days: premium", "profit", "loss", "flips", "my");
         yield return F("me.notifications", "me.notifications()",
@@ -413,6 +417,8 @@ public partial class McpCatalog
             async (call, a) => await call.Controller<ModBridgeController>().GetGoals(),
             null, "goal", "progress", "track");
     }
+
+    private static Task<string> MinecraftUuid(McpCall call) => call.Service<IVerifiedAccountResolver>().GetVerifiedUuid(call.Principal.User);
 
     private static string Uuid(McpArgs a) => a.String(0, "uuid").Replace("-", "");
 }
