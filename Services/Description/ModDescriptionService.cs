@@ -423,7 +423,8 @@ public partial class ModDescriptionService : IDisposable
                     // GetRemainingAttributes removes the ID from the compound.
                     var nbtTag = NBT.ItemID(compound);
                     var parsedTag = auctionRepresent[index].auction?.Tag;
-                    var tag = parsedTag?.StartsWith("SHARD_") == true ? parsedTag : nbtTag;
+                    var tag = parsedTag?.StartsWith("SHARD_") == true || (nbtTag == null && parsedTag?.StartsWith("ENCHANTMENT_LOOTING_NEW_") == true)
+                        ? parsedTag : nbtTag;
                     item = InventoryItemFromNbt(compound, tag, petInfo);
                     itemSkinHandler.StoreIfNeeded(tag, compound, nbtTag);
                 }

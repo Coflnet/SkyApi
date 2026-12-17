@@ -296,7 +296,41 @@ public class ModDescriptionServiceTests
         }
     }
 
-    private static string TwoSlotInventoryNbt(string itemId = "THEORETICAL_HOE_WHEAT_3", int bigAttributeLength = 0)
+    [TestCase("§a§lBUY §5Looting VII", "ENCHANTMENT_LOOTING_NEW_7", "50af50")]
+    [TestCase("§6§lSELL §9Looting VI", "ENCHANTMENT_LOOTING_NEW_6", "ff0000")]
+    public async Task LootingOrderUsesTheSameBookForPricesHighlightAndUpload(string name, string tag, string color)
+    {
+        SetupSignedOutUser();
+        var book = new fNbt.Tags.NbtCompound {
+            new fNbt.Tags.NbtString("id", "minecraft:enchanted_book"), new fNbt.Tags.NbtByte("Count", 1),
+            new fNbt.Tags.NbtCompound("tag") { new fNbt.Tags.NbtCompound("display") {
+                new fNbt.Tags.NbtString("Name", name),
+                new fNbt.Tags.NbtList("Lore") { new fNbt.Tags.NbtString(null, "§7Order amount: §a1§7x"),
+                    new fNbt.Tags.NbtString(null, "§7Price per unit: §621,613,000.4 coins") }
+            } }
+        };
+        var inventory = new InventoryDataWithSettings {
+            ChestName = "Inventory", Version = 2, FullInventoryNbt = TwoSlotInventoryNbt("SKYBLOCK_MENU", first: book),
+            Settings = new DescriptionSetting { Fields = [[DescriptionField.BazaarBuy, DescriptionField.BazaarSell]] }
+        };
+        service.DeserializedCache.LastUpdate = DateTime.UtcNow;
+        service.DeserializedCache.BazaarItems = ImmutableDictionary<string, ItemPrice>.Empty.Add(tag, new() { BuyPrice = 120, SellPrice = 100 });
+        var line = (await service.GetModifications(inventory, "player", "")).First().Single().Value;
+        line.Should().Contain("Buy: §6120").And.Contain("Sell: §6100");
+        var auctions = service.ConvertToAuctions(inventory);
+        service.InventoryToItems(inventory, auctions)[0].Tag.Should().Be(tag);
+        var books = new Dictionary<string, OrderBook> {
+            [tag] = new() { Buy = [new() { PricePerUnit = 100, Amount = 1 }], Sell = [new() { PricePerUnit = 120, Amount = 1 }] }
+        };
+        var data = new DataContainer {
+            inventory = inventory, auctionRepresent = auctions, mods = [[], []],
+            Loaded = new() { [nameof(BazaarOrderAdjust)] = Task.FromResult(JsonConvert.SerializeObject(books)) }
+        };
+        new BazaarOrderAdjust(null).Apply(data);
+        data.mods[0].Single(m => m.Type == DescModification.ModType.HIGHLIGHT).Value.Should().Be(color);
+    }
+
+    private static string TwoSlotInventoryNbt(string itemId = "THEORETICAL_HOE_WHEAT_3", int bigAttributeLength = 0, fNbt.Tags.NbtCompound first = null)
     {
         var hoe = new fNbt.Tags.NbtCompound() {
             new fNbt.Tags.NbtString("id", "minecraft:diamond_hoe"), new fNbt.Tags.NbtByte("Count", 1),
@@ -309,7 +343,7 @@ public class ModDescriptionServiceTests
             }
         };
         var nbt = new fNbt.NbtFile(new fNbt.Tags.NbtCompound("") {
-            new fNbt.Tags.NbtList("i", new[] { new fNbt.Tags.NbtCompound(), hoe }) });
+            new fNbt.Tags.NbtList("i", new[] { first ?? new fNbt.Tags.NbtCompound(), hoe }) });
         using var stream = new MemoryStream();
         nbt.SaveToStream(stream, fNbt.NbtCompression.GZip);
         return Convert.ToBase64String(stream.ToArray());
