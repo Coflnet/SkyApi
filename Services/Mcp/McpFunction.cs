@@ -134,6 +134,19 @@ public class McpArgs
         return token as JObject ?? throw new CoflnetException("invalid_argument", $"{function}: argument {index + 1} must be an object");
     }
 
+    /// <summary>Converts an object argument to a request, unknown fields are refused.</summary>
+    public static T To<T>(JObject json)
+    {
+        try
+        {
+            return json.ToObject<T>(Newtonsoft.Json.JsonSerializer.Create(new() { MissingMemberHandling = Newtonsoft.Json.MissingMemberHandling.Error }));
+        }
+        catch (Newtonsoft.Json.JsonException e)
+        {
+            throw new CoflnetException("invalid_argument", e.Message);
+        }
+    }
+
     /// <summary>An argument that may be a string or an object, null unless it is an object.</summary>
     public JObject Object(int index, bool allowString)
     {

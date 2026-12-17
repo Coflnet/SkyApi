@@ -101,6 +101,7 @@ public class McpWritesTests
         Assert.That(invalid.Slug, Is.EqualTo("invalid_filter"));
         var empty = Assert.Throws<CoflnetException>(() => McpCatalog.ApplyChanges(new FlipSettings(), JObject.Parse("{ blacklistAdd: [{ }] }")))!;
         Assert.That(empty.Slug, Is.EqualTo("invalid_argument"));
+        Assert.Throws<CoflnetException>(() => McpCatalog.ApplyChanges(new FlipSettings(), new JObject()), "an empty change would replace the last undo");
         var topLevel = Assert.Throws<CoflnetException>(() => McpCatalog.ApplyChanges(new FlipSettings(), JObject.Parse("{ filters: { Seller: 'x' } }")))!;
         Assert.That(topLevel.Slug, Is.EqualTo("invalid_argument"));
         var outOfRange = Assert.Throws<CoflnetException>(() => McpCatalog.ApplyChanges(new FlipSettings(), JObject.Parse("{ blacklistRemove: [0] }")))!;
@@ -144,7 +145,7 @@ public class McpWritesTests
         Assert.That(restored.BlackList.Select(e => e.ItemTag), Is.EqualTo(new[] { "SECRET_0", "SECRET_1", "SECRET_2" }));
 
         var again = await Run("return filters.undo()");
-        Assert.That(again.Error, Does.Contain("nothing_to_undo"));
+        Assert.That(again.Error, Does.Contain("changed_since"));
     }
 
     [Test]
