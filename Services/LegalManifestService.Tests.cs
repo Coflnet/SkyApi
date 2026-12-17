@@ -233,6 +233,200 @@ public class LegalManifestServiceTests
         });
     }
 
+    /// <summary>Recomputed hashes do not authorize new wording under a confirmed version.</summary>
+    [TestCase("premiumEarlyStart", "declaration_version_reused")]
+    [TestCase("terms", "agreement_document_version_reused")]
+    [TestCase("withdrawal", "withdrawal_version_reused")]
+    public async Task ChangedTextRequiresNewVersion(string changed, string reason)
+    {
+        var now = DateTimeOffset.Parse("2026-09-30T08:00:00Z");
+        var handler = new ManifestHandler(new Fixture("v1", now));
+        var logger = new PublicationLogger();
+        using var driver = new LoopDriver();
+        using var service = CreateService(handler, () => now, driver.Delay, logger: logger);
+        await service.StartAsync(CancellationToken.None);
+        await driver.Settled();
+        var original = service.Current;
+        var rejected = Prometheus.Metrics.CreateCounter("sky_api_legal_manifest_rejected_parts_total", "",
+            new Prometheus.CounterConfiguration { LabelNames = ["reason"] }).WithLabels(reason);
+        var before = rejected.Value;
+
+        var declarationChanged = changed == "premiumEarlyStart";
+        handler.Fixture = new Fixture(declarationChanged ? "v2" : "v1", now,
+            declarationVersion: declarationChanged ? "premium-v1" : "premium-v2", changed: changed);
+        await driver.Tick();
+
+        Assert.Multiple(() =>
+        {
+            if (declarationChanged)
+                Assert.That(service.PremiumEarlyStart, Is.SameAs(original.PremiumEarlyStart));
+            else
+                Assert.That(service.PremiumEarlyStart.Version, Is.EqualTo("premium-v2"));
+            Assert.That(service.Agreement.Hash, declarationChanged
+                ? Is.Not.EqualTo(original.Agreement.Hash) : Is.EqualTo(original.Agreement.Hash));
+            if (changed == "withdrawal")
+                Assert.That(service.Withdrawal.Sha256, Is.EqualTo(original.Withdrawal.Sha256));
+            Assert.That(logger.Errors, Has.Count.EqualTo(1));
+            Assert.That(rejected.Value, Is.EqualTo(before + 1));
+        });
+    }
+
+    /// <summary>Manifest identifiers must stay bounded in publication and repeated rejection logs.</summary>
+    [TestCase("premiumEarlyStart")]
+    [TestCase("terms")]
+    public async Task ManifestLogsBoundKeysAndVersions(string changed)
+    {
+        var now = DateTimeOffset.Parse("2026-09-30T08:00:00Z");
+        var version = new string('v', 8192);
+        var key = new string('k', 8192);
+        var handler = new ManifestHandler(new Fixture(version, now, declarationVersion: version, termsKey: key));
+        var logger = new PublicationLogger();
+        using var driver = new LoopDriver();
+        using var service = CreateService(handler, () => now, driver.Delay, logger: logger);
+        await service.StartAsync(CancellationToken.None);
+        await driver.Settled();
+
+        handler.Fixture = new Fixture(version, now, declarationVersion: version, changed: changed, termsKey: key);
+        await driver.Tick();
+        await driver.Tick();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(logger.Errors, Has.Count.EqualTo(2));
+            Assert.That(logger.Errors.Select(message => message.Length), Is.All.LessThan(350));
+            Assert.That(logger.LastPublication.Length, Is.LessThan(400));
+            Assert.That(service.Withdrawal.Version, Is.EqualTo(version));
+        });
+    }
+
+    /// <summary>Using today's root for a rejected future agreement would publish its declaration early.</summary>
+    [Test]
+    public async Task ConflictingFutureAgreementDoesNotPublish()
+    {
+        var now = DateTimeOffset.Parse("2026-09-30T08:00:00Z");
+        var handler = new ManifestHandler(new Fixture("v1", now));
+        using var driver = new LoopDriver();
+        using var service = CreateService(handler, () => now, driver.Delay);
+        await service.StartAsync(CancellationToken.None);
+        await driver.Settled();
+        var original = service.Current;
+
+        handler.Fixture = new Fixture("v1", now.AddHours(1), declarationVersion: "premium-v2", changed: "terms");
+        await driver.Tick();
+
+        Assert.That(service.Current, Is.SameAs(original));
+        Assert.That(service.Policy.Pending, Is.Null);
+    }
+
+    /// <summary>A rejected replacement cannot attach later wording to an earlier activation.</summary>
+    [Test]
+    public async Task ConflictingFutureAgreementPreservesPendingSnapshot()
+    {
+        var now = DateTimeOffset.Parse("2026-09-30T00:00:00Z");
+        var handler = new ManifestHandler(new Fixture("v1", now));
+        using var driver = new LoopDriver();
+        using var service = CreateService(handler, () => now, driver.Delay);
+        await service.StartAsync(CancellationToken.None);
+        await driver.Settled();
+        handler.Fixture = new Fixture("v2", now.AddHours(1), declarationVersion: "d2");
+        await driver.Tick();
+        var pending = service.Policy.Pending;
+
+        handler.Fixture = new Fixture("v1", now.AddHours(2), declarationVersion: "d3", changed: "terms");
+        await driver.Tick();
+        now = now.AddHours(1);
+
+        Assert.That(service.PremiumEarlyStart.Version, Is.EqualTo("d2"));
+        Assert.That(service.Current, Is.SameAs(pending));
+    }
+
+    /// <summary>A rejected effective publication cannot cancel a verified staged agreement.</summary>
+    [Test]
+    public async Task ConflictingEffectiveAgreementPreservesPendingSnapshot()
+    {
+        var now = DateTimeOffset.Parse("2026-09-30T00:00:00Z");
+        var handler = new ManifestHandler(new Fixture("v1", now));
+        using var driver = new LoopDriver();
+        using var service = CreateService(handler, () => now, driver.Delay);
+        await service.StartAsync(CancellationToken.None);
+        await driver.Settled();
+        var active = service.Current;
+        handler.Fixture = new Fixture("v2", now.AddDays(1), declarationVersion: "d2");
+        await driver.Tick();
+        var pending = service.Policy.Pending;
+
+        handler.Fixture = new Fixture("v1", now, changed: "terms");
+        await driver.Tick();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(pending, Is.Not.Null);
+            Assert.That(service.Current, Is.SameAs(active));
+            Assert.That(service.Policy.Pending, Is.SameAs(pending));
+        });
+        now = now.AddDays(1);
+        Assert.That(service.Current, Is.SameAs(pending));
+    }
+
+    /// <summary>A full version history refuses new versions instead of forgetting a verified text.</summary>
+    [Test]
+    public async Task FullVersionHistoryRefusesNewVersions()
+    {
+        var now = DateTimeOffset.Parse("2026-09-30T00:00:00Z");
+        var handler = new ManifestHandler(new Fixture("v1", now));
+        using var driver = new LoopDriver();
+        using var service = CreateService(handler, () => now, driver.Delay);
+        await service.StartAsync(CancellationToken.None);
+        await driver.Settled();
+        var original = service.PremiumEarlyStart;
+        for (var i = 1; i < LegalManifestService.MaxRememberedVersions; i++)
+        {
+            handler.Fixture = new Fixture("v1", now, declarationVersion: $"d{i}");
+            await driver.Tick();
+        }
+        var full = service.Current;
+        var rejected = Prometheus.Metrics.CreateCounter("sky_api_legal_manifest_rejected_parts_total", "",
+            new Prometheus.CounterConfiguration { LabelNames = ["reason"] }).WithLabels("version_history_full");
+        var before = rejected.Value;
+
+        handler.Fixture = new Fixture("v1", now, declarationVersion: "overflow");
+        await driver.Tick();
+        var afterOverflow = service.Current;
+        handler.Fixture = new Fixture("v1", now, changed: "premiumEarlyStart");
+        await driver.Tick();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(full.PremiumEarlyStart.Version, Is.EqualTo($"d{LegalManifestService.MaxRememberedVersions - 1}"));
+            Assert.That(afterOverflow, Is.SameAs(full));
+            Assert.That(rejected.Value, Is.EqualTo(before + 1));
+            Assert.That(service.PremiumEarlyStart.Version, Is.EqualTo(original.Version));
+            Assert.That(service.PremiumEarlyStart.Locales, Is.EqualTo(original.Locales));
+        });
+    }
+
+    /// <summary>Signup can display a staged declaration even if that manifest is later withdrawn.</summary>
+    [Test]
+    public async Task WithdrawnDeclarationVersionKeepsItsOriginalText()
+    {
+        var now = DateTimeOffset.Parse("2026-09-30T08:00:00Z");
+        var handler = new ManifestHandler(new Fixture("future", now.AddDays(1)));
+        using var driver = new LoopDriver();
+        using var service = CreateService(handler, () => now, driver.Delay);
+        await service.StartAsync(CancellationToken.None);
+        await driver.Settled();
+        var shown = service.Policy.ForAcceptance(false).PremiumEarlyStart;
+        handler.Fixture = new Fixture("current", now, declarationVersion: "premium-v2");
+        await driver.Tick();
+        Assert.That(service.Policy.Pending, Is.Null);
+
+        handler.Fixture = new Fixture("current", now, changed: "premiumEarlyStart");
+        await driver.Tick();
+
+        Assert.That(service.PremiumEarlyStart.Locales, Is.EqualTo(shown.Locales));
+        Assert.That(service.PremiumEarlyStart.Sha256, Is.EqualTo(shown.Sha256));
+    }
+
     /// <summary>An unchanged manifest keeps the same snapshot instance.</summary>
     [Test]
     public async Task UnchangedManifestKeepsSnapshotInstance()
@@ -436,6 +630,13 @@ public class LegalManifestServiceTests
 
         Assert.That(activated, Is.SameAs(staged));
         Assert.That(service.Current, Is.SameAs(staged));
+        Assert.That(driver.Delays.Last(), Is.EqualTo(TimeSpan.Zero));
+
+        handler.BeforeManifestResponse = null;
+        handler.Fixture = new Fixture("v3", now);
+        await driver.Tick();
+        Assert.That(service.Agreement.Version, Is.EqualTo("v3"));
+        Assert.That(driver.Delays.Last(), Is.EqualTo(TimeSpan.FromSeconds(300)));
     }
 
     /// <summary>A newer publication may deliberately select the original agreement again.</summary>
@@ -499,15 +700,22 @@ public class LegalManifestServiceTests
     {
         public Action OnPublish { get; set; }
         public int WarningCount { get; private set; }
+        public List<string> Errors { get; } = [];
+        public string LastPublication { get; private set; }
         public IDisposable BeginScope<TState>(TState state) => null;
         public bool IsEnabled(LogLevel logLevel) => true;
         public void Log<TState>(LogLevel level, EventId id, TState state, Exception error,
             Func<TState, Exception, string> formatter)
         {
             if (level == LogLevel.Information)
+            {
+                LastPublication = formatter(state, error);
                 OnPublish?.Invoke();
+            }
             if (level == LogLevel.Warning)
                 WarningCount++;
+            if (level == LogLevel.Error)
+                Errors.Add(formatter(state, error));
         }
     }
 
@@ -616,6 +824,25 @@ public class LegalManifestServiceTests
             Is.EqualTo(TimeSpan.FromSeconds(expectedSeconds)));
     }
 
+    /// <summary>A cold pod can pick up a correction before the staged agreement takes effect.</summary>
+    [Test]
+    public async Task ColdStagedAgreementRefreshesAtConfiguredInterval()
+    {
+        var now = DateTimeOffset.Parse("2026-09-30T08:00:00Z");
+        var handler = new ManifestHandler(new Fixture("future", now.AddHours(2)));
+        using var driver = new LoopDriver();
+        using var service = CreateService(handler, () => now, driver.Delay, refreshSeconds: "30");
+        await service.StartAsync(CancellationToken.None);
+        await driver.Settled();
+        Assert.That(service.Current, Is.Null);
+        Assert.That(driver.Delays.Single(), Is.EqualTo(TimeSpan.FromSeconds(30)));
+
+        handler.Fixture = new Fixture("current", now);
+        now = now.AddSeconds(30);
+        await driver.Tick();
+        Assert.That(service.Agreement.Version, Is.EqualTo("current"));
+    }
+
     /// <summary>The configured refresh interval drives the loop delay.</summary>
     [Test]
     public async Task ConfiguredRefreshIntervalIsUsed()
@@ -673,11 +900,12 @@ public class LegalManifestServiceTests
         public byte[] Manifest { get; }
 
         public Fixture(string version, DateTimeOffset effective, bool tamperRoot = false,
-            string declarationVersion = "premium-v1", DateTimeOffset? withdrawalDate = null)
+            string declarationVersion = "premium-v1", DateTimeOffset? withdrawalDate = null, string changed = null,
+            string termsKey = "terms")
         {
             var documents = new[]
             {
-                new DocumentFixture("terms", "Core Terms", version, effective),
+                new DocumentFixture(termsKey, "Core Terms", version, effective, changed == "terms"),
                 new DocumentFixture("commerceTerms", "Commerce Terms", version, effective),
                 new DocumentFixture("aiTerms", "AI Terms", version, effective),
                 new DocumentFixture("skycoflTerms", "SkyCofl Terms", version, effective)
@@ -698,10 +926,13 @@ public class LegalManifestServiceTests
             if (tamperRoot)
                 routes[$"/legal/agreements/{root.Hash}.json"] = Encoding.UTF8.GetBytes("{}");
 
-            var withdrawal = new DocumentFixture("withdrawal", "Withdrawal", version, withdrawalDate ?? effective);
+            var withdrawal = new DocumentFixture("withdrawal", "Withdrawal", version, withdrawalDate ?? effective,
+                changed == "withdrawal");
             routes["/withdrawal-en"] = withdrawal.English;
             routes["/withdrawal-de"] = withdrawal.German;
             var premiumEn = $"I want Premium to start now. ({declarationVersion})";
+            if (changed == "premiumEarlyStart")
+                premiumEn += " Revised.";
             var premiumDe = $"Premium soll jetzt beginnen. ({declarationVersion})";
             Manifest = JsonSerializer.SerializeToUtf8Bytes(new
             {
@@ -772,11 +1003,11 @@ public class LegalManifestServiceTests
         public object Json { get; }
         public object Summary { get; }
 
-        public DocumentFixture(string key, string title, string version, DateTimeOffset effective)
+        public DocumentFixture(string key, string title, string version, DateTimeOffset effective, bool changed = false)
         {
             Key = key;
             English = Encoding.UTF8.GetBytes($"{key} English {version}");
-            German = Encoding.UTF8.GetBytes($"{key} German {version}");
+            German = Encoding.UTF8.GetBytes($"{key} German {version}" + (changed ? " Revised." : ""));
             var englishHash = Hash(English);
             var germanHash = Hash(German);
             var acceptanceHash = Hash(Encoding.UTF8.GetBytes(
