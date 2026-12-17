@@ -340,6 +340,71 @@ public class LegalManifestServiceTests
         Assert.That(service.Current, Is.SameAs(pending));
     }
 
+    /// <summary>A rejected effective publication cannot cancel a verified staged agreement.</summary>
+    [Test]
+    public async Task ConflictingEffectiveAgreementPreservesPendingSnapshot()
+    {
+        var now = DateTimeOffset.Parse("2026-09-30T00:00:00Z");
+        var handler = new ManifestHandler(new Fixture("v1", now));
+        using var driver = new LoopDriver();
+        using var service = CreateService(handler, () => now, driver.Delay);
+        await service.StartAsync(CancellationToken.None);
+        await driver.Settled();
+        var active = service.Current;
+        handler.Fixture = new Fixture("v2", now.AddDays(1), declarationVersion: "d2");
+        await driver.Tick();
+        var pending = service.Policy.Pending;
+
+        handler.Fixture = new Fixture("v1", now, changed: "terms");
+        await driver.Tick();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(pending, Is.Not.Null);
+            Assert.That(service.Current, Is.SameAs(active));
+            Assert.That(service.Policy.Pending, Is.SameAs(pending));
+        });
+        now = now.AddDays(1);
+        Assert.That(service.Current, Is.SameAs(pending));
+    }
+
+    /// <summary>A full version history refuses new versions instead of forgetting a verified text.</summary>
+    [Test]
+    public async Task FullVersionHistoryRefusesNewVersions()
+    {
+        var now = DateTimeOffset.Parse("2026-09-30T00:00:00Z");
+        var handler = new ManifestHandler(new Fixture("v1", now));
+        using var driver = new LoopDriver();
+        using var service = CreateService(handler, () => now, driver.Delay);
+        await service.StartAsync(CancellationToken.None);
+        await driver.Settled();
+        var original = service.PremiumEarlyStart;
+        for (var i = 1; i < LegalManifestService.MaxRememberedVersions; i++)
+        {
+            handler.Fixture = new Fixture("v1", now, declarationVersion: $"d{i}");
+            await driver.Tick();
+        }
+        var full = service.Current;
+        var rejected = Prometheus.Metrics.CreateCounter("sky_api_legal_manifest_rejected_parts_total", "",
+            new Prometheus.CounterConfiguration { LabelNames = ["reason"] }).WithLabels("version_history_full");
+        var before = rejected.Value;
+
+        handler.Fixture = new Fixture("v1", now, declarationVersion: "overflow");
+        await driver.Tick();
+        var afterOverflow = service.Current;
+        handler.Fixture = new Fixture("v1", now, changed: "premiumEarlyStart");
+        await driver.Tick();
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(full.PremiumEarlyStart.Version, Is.EqualTo($"d{LegalManifestService.MaxRememberedVersions - 1}"));
+            Assert.That(afterOverflow, Is.SameAs(full));
+            Assert.That(rejected.Value, Is.EqualTo(before + 1));
+            Assert.That(service.PremiumEarlyStart.Version, Is.EqualTo(original.Version));
+            Assert.That(service.PremiumEarlyStart.Locales, Is.EqualTo(original.Locales));
+        });
+    }
+
     /// <summary>Signup can display a staged declaration even if that manifest is later withdrawn.</summary>
     [Test]
     public async Task WithdrawnDeclarationVersionKeepsItsOriginalText()

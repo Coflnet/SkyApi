@@ -20,6 +20,8 @@ public sealed class LegalManifestService : BackgroundService
 {
     private const string AgreementId = "skycofl";
     private const string AgreementKind = "coflnet-legal-agreement-node";
+    /// <summary>Remembered versions per history; legal texts change a few times per year.</summary>
+    internal const int MaxRememberedVersions = 256;
     private static readonly TimeSpan RetryDelay = TimeSpan.FromSeconds(30);
     private static readonly TimeSpan DefaultRefreshInterval = TimeSpan.FromSeconds(300);
     private static readonly TimeSpan MinimumRefreshInterval = TimeSpan.FromSeconds(30);
@@ -211,12 +213,8 @@ public sealed class LegalManifestService : BackgroundService
             logger.LogWarning("Discarding superseded legal manifest download {Generation}.", generation);
         }
         if (conflicts != null)
-            foreach (var (reason, key, version) in conflicts)
-            {
-                RejectedParts.WithLabels(reason).Inc();
-                logger.LogError("Rejected changed content for {Key} version {Version}. A new version is required.",
-                    LogIdentifier(key), LogIdentifier(version));
-            }
+            foreach (var conflict in conflicts)
+                LogConflict(conflict);
         if (previous.Active != current.Active)
             logger.LogInformation(
                 "Legal manifest changed: withdrawal version {OldWithdrawalVersion} -> {NewWithdrawalVersion}, "
@@ -232,6 +230,23 @@ public sealed class LegalManifestService : BackgroundService
         return (current, superseded);
     }
 
+    private void LogConflict(VersionConflict conflict)
+    {
+        RejectedParts.WithLabels(conflict.Reason).Inc();
+        var key = LogIdentifier(conflict.Key);
+        var version = LogIdentifier(conflict.Version);
+        if (conflict.Reason == "version_history_full")
+        {
+            logger.LogError(
+                "Rejected {Key} version {Version}: {Limit} remembered versions reached; "
+                + "new versions stay rejected until a restart.",
+                key, version, MaxRememberedVersions);
+            return;
+        }
+        logger.LogError("Rejected changed content for {Key} version {Version}. A new version is required.",
+            key, version);
+    }
+
     private static string LogIdentifier(string value) =>
         value is { Length: > 128 } ? value[..125] + "..." : value;
 
@@ -240,10 +255,16 @@ public sealed class LegalManifestService : BackgroundService
     {
         lastAppliedGeneration = generation;
         List<VersionConflict> conflicts = [];
+        if (!HasRoomFor(loaded))
+        {
+            conflicts.Add(new("version_history_full", AgreementId, loaded.Agreement.Version));
+            return conflicts;
+        }
         var future = loaded.Agreement.EffectiveFromUtc > now.UtcDateTime;
         var agreement = VerifyAgreementVersions(loaded.Agreement, future, conflicts);
         if (agreement == null)
             return conflicts;
+        var agreementRejected = conflicts.Count > 0;
 
         var declaration = loaded.PremiumEarlyStart;
         if (!declarations.TryAdd(declaration.Version, declaration)
@@ -265,10 +286,34 @@ public sealed class LegalManifestService : BackgroundService
         LoadedTimestamp.Set(now.ToUnixTimeSeconds());
         if (future)
             policy = new(policy.Active, snapshot);
+        else if (agreementRejected)
+            ActivateKeepingPending(snapshot);
         else
             Activate(snapshot);
         return conflicts;
     }
+
+    // A rejected agreement publishes no new root, so it must not withdraw the verified staged one.
+    private void ActivateKeepingPending(LegalManifestSnapshot snapshot)
+    {
+        var pending = policy.Pending;
+        Activate(snapshot);
+        if (pending != null)
+            policy = new(policy.Active, pending);
+    }
+
+    // Refusing new versions instead of evicting old ones keeps every remembered text binding.
+    private bool HasRoomFor(LegalManifestSnapshot loaded)
+    {
+        var newDocuments = loaded.Agreement.Documents.Count(
+            document => !documentHashes.ContainsKey((document.Key, document.Version)));
+        return documentHashes.Count + newDocuments <= MaxRememberedVersions
+            && HasRoomFor(declarations, loaded.PremiumEarlyStart.Version)
+            && HasRoomFor(withdrawals, loaded.Withdrawal.Version);
+    }
+
+    private static bool HasRoomFor<T>(Dictionary<string, T> history, string version) =>
+        history.ContainsKey(version) || history.Count < MaxRememberedVersions;
 
     private LegalAgreementSnapshot VerifyAgreementVersions(
         LegalAgreementSnapshot agreement, bool future, List<VersionConflict> conflicts)
