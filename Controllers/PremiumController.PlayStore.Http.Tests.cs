@@ -350,6 +350,7 @@ public class PremiumControllerPlayStoreHttpTests
         services.AddTransient(sp => new PremiumController(null, null, null, null, null,
             sp.GetRequiredService<ILogger<PremiumController>>(), null, sp.GetRequiredService<IConfiguration>(), null));
         services.AddControllers().AddControllersAsServices();
+        services.AddMcpServer().WithHttpTransport();
     }
 
     private static void ConfigureTestPipeline(IApplicationBuilder app)
