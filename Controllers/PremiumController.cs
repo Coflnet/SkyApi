@@ -1022,12 +1022,13 @@ namespace Coflnet.Sky.Api.Controller;
         /// <param name="assignSlots">Return to the slot management page after checkout</param>
         /// <param name="provider">stripe, paypal or lemonsqueezy; defaults to lemonsqueezy</param>
         /// <param name="country">Optional ISO country the buyer selected; defaults to the request country</param>
+        /// <param name="northernIreland">True for a GB billing postcode starting with BT. The postcode stays in the browser.</param>
         /// <param name="declaration">Optional early performance declaration (withdrawal right); required by Payments once its enforcement is on</param>
         /// <returns></returns>
         [Route("premium/subscription/{subscriptionSlug}")]
         [HttpPost]
         [Microsoft.AspNetCore.Authorization.Authorize]
-        public async Task<ActionResult<TopUpIdResponse>> PurchaseServiceSubscription(string subscriptionSlug, string creatorCode = null, string discountcode = null, bool assignSlots = false, string provider = null, string country = null, [FromBody] SubscriptionDeclarationArgs declaration = null)
+        public async Task<ActionResult<TopUpIdResponse>> PurchaseServiceSubscription(string subscriptionSlug, string creatorCode = null, string discountcode = null, bool assignSlots = false, string provider = null, string country = null, [FromBody] SubscriptionDeclarationArgs declaration = null, bool northernIreland = false)
         {
             if (!SubscriptionCheckoutRouter.TryNormalize(provider, out var normalizedProvider))
                 return BadRequest("Unknown subscription provider");
@@ -1046,7 +1047,7 @@ namespace Coflnet.Sky.Api.Controller;
                 if (assignSlots)
                     options.SuccessUrl = "https://sky.coflnet.com/account?slots=checkout#purchased-slots";
                 options.Country = NormalizeCountry(country);
-                options.Region = RequestBuyerRegion(country);
+                options.Region = RequestBuyerRegion(country, northernIreland);
                 options.ServicePerformanceDeclaration = SubscriptionDeclarationMapper.ToDeclaration(
                     declaration, GetLocale(), manifest?.PremiumEarlyStart, manifest?.Agreement, manifest?.Withdrawal);
                 var link = await SubscriptionCheckoutRouter.Subscribe(topUpApi, normalizedProvider, user.Id.ToString(), subscriptionSlug, options);
@@ -1082,13 +1083,14 @@ namespace Coflnet.Sky.Api.Controller;
 
         /// <summary>Gets the subscription providers the buyer can choose for a plan.</summary>
         /// <param name="country">ISO country of the buyer</param>
+        /// <param name="northernIreland">True for a GB billing postcode starting with BT. The postcode stays in the browser.</param>
         /// <param name="productSlug">Optional plan slug; PayPal is only offered for plans it supports</param>
         [HttpGet]
         [Route("premium/subscription/providers")]
-        public async Task<IEnumerable<SubscriptionProviderOption>> GetSubscriptionProviders(string country = null, string productSlug = null)
+        public async Task<IEnumerable<SubscriptionProviderOption>> GetSubscriptionProviders(string country = null, string productSlug = null, bool northernIreland = false)
         {
             var buyerCountry = RequestBuyerCountry(country);
-            var region = RequestBuyerRegion(country);
+            var region = RequestBuyerRegion(country, northernIreland);
             return await FallbackWhenPaymentsLacksEndpoint(
                 () => topUpApi.TopUpSubscribeProvidersGetAsync(buyerCountry, productSlug, region),
                 new List<SubscriptionProviderOption>());
@@ -1111,16 +1113,17 @@ namespace Coflnet.Sky.Api.Controller;
         }
 
         /// <summary>Gets the promotion applied automatically to new subscriptions.</summary>
+        /// <param name="northernIreland">True for a GB billing postcode starting with BT. The postcode stays in the browser.</param>
         /// <param name="country">ISO country of the buyer</param>
         /// <returns>The discount, or 204 when there is none</returns>
         [HttpGet]
         [Route("premium/discount/auto")]
         [ProducesResponseType(typeof(AutoDiscount), 200)]
         [ProducesResponseType(204)]
-        public async Task<ActionResult<AutoDiscount>> GetAutoDiscount(string country = null, [FromServices] IMemoryCache cache = null)
+        public async Task<ActionResult<AutoDiscount>> GetAutoDiscount(string country = null, [FromServices] IMemoryCache cache = null, bool northernIreland = false)
         {
             var normalizedCountry = RequestBuyerCountry(country);
-            var region = RequestBuyerRegion(country);
+            var region = RequestBuyerRegion(country, northernIreland);
             var discount = await cache.GetOrCreateAsync(AutoDiscountCacheKey(normalizedCountry, region), entry =>
             {
                 entry.AbsoluteExpirationRelativeToNow = TimeSpan.FromSeconds(60);
@@ -1134,8 +1137,10 @@ namespace Coflnet.Sky.Api.Controller;
         internal static string AutoDiscountCacheKey(string country, string region = null)
             => "premium-auto-discount-" + country + (region == null ? "" : "-" + region);
 
-        internal string RequestBuyerRegion(string country)
+        internal string RequestBuyerRegion(string country, bool northernIreland = false)
         {
+            if (northernIreland && RequestBuyerCountry(country) == "GB")
+                return "NIR";
             Request.Headers.TryGetValue("cf-ipcountry", out StringValues ipCountry);
             Request.Headers.TryGetValue("cf-region-code", out StringValues regionCode);
             return BuyerRegion(country, ipCountry.ToString(), regionCode.ToString());
