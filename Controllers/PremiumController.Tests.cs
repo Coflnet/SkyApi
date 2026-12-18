@@ -704,6 +704,24 @@ public class PremiumControllerTests
     }
 
     [Test]
+    public async Task NorthernIrelandOnlyChangesGbRoutingAndCachesItsOfferSeparately()
+    {
+        var handler = new RecordingHandler();
+        var controller = ControllerWith(handler, "US", "CA");
+        using var cache = new Microsoft.Extensions.Caching.Memory.MemoryCache(new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions());
+
+        await controller.GetSubscriptionProviders("GB", "premium", northernIreland: true);
+        await controller.GetAutoDiscount("GB", cache, northernIreland: true);
+        await controller.GetAutoDiscount("GB", cache);
+
+        Assert.That(handler.Queries, Has.Count.EqualTo(3));
+        Assert.That(handler.Queries[0], Does.Contain("region=NIR"));
+        Assert.That(handler.Queries[1], Does.Contain("region=NIR"));
+        Assert.That(handler.Queries[2], Does.Not.Contain("region"));
+        Assert.That(controller.RequestBuyerRegion("US", northernIreland: true), Is.EqualTo("CA"));
+    }
+
+    [Test]
     public async Task Providers_DropTheRegionForAnotherSelectedCountry()
     {
         var handler = new RecordingHandler();
