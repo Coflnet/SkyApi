@@ -125,7 +125,7 @@ namespace Coflnet.Sky.Api.Controller;
         {
             if (request is null)
                 return BadRequest("request body is required");
-            var user = await GetUserOrDefault();
+            var user = await GetUserOrDefault(siteOnly: true);
             if (user == default)
                 return Unauthorized("no googletoken header");
             var policy = legalManifest.Policy;
@@ -190,17 +190,19 @@ namespace Coflnet.Sky.Api.Controller;
         [Microsoft.AspNetCore.Authorization.Authorize]
         public async Task<ActionResult<AccountDeletionResult>> DeleteAccount()
         {
-            var user = await GetUserOrDefault();
+            var user = await GetUserOrDefault(siteOnly: true);
             if (user == default)
                 return Unauthorized("no googletoken header");
             var result = await accountDeletionService.DeleteAccount(user);
             return Accepted(result);
         }
 
-        private async Task<GoogleUser?> GetUserOrDefault()
+        private async Task<GoogleUser?> GetUserOrDefault(bool siteOnly = false)
         {
             if (!Request.Headers.TryGetValue("GoogleToken", out StringValues value)
                 && !Request.Headers.TryGetValue("Authorization", out value))
+                return null;
+            if (siteOnly && GoogletokenService.IsDelegated(value.ToString()))
                 return null;
             return await tokenService.GetUserWithToken(value);
         }

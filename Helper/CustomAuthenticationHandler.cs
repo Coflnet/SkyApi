@@ -1,5 +1,5 @@
 using Microsoft.AspNetCore.Authentication;
-using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -70,7 +70,10 @@ namespace Coflnet.Sky.Api.Helper
             {
                 // Use the existing GoogleTokenService to validate the token
                 var googleTokenService = Context.RequestServices.GetRequiredService<GoogletokenService>();
-                var user = await googleTokenService.GetUserWithToken(token);
+                var action = Context.GetEndpoint()?.Metadata.GetMetadata<ControllerActionDescriptor>();
+                // A delegated grant or a renewable website session must never authorize a new grant.
+                var approval = action?.ControllerTypeInfo.AsType() == typeof(Controller.OAuthController);
+                var user = await googleTokenService.GetUserWithToken(token, highSecurity: approval);
 
                 if (user == null)
                 {

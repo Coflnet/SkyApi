@@ -128,7 +128,7 @@ public class TierSlotsController(GoogletokenService tokens, ITierSlotsApi slots,
             await slots.ApiTierSlotsOwnerOwnerIdIdAssignmentPutAsync(ownerId, slotId,
                 new TierSlotAssignment(userId, varVersion: recipient.Version));
         }
-        catch (Coflnet.Payments.Client.Client.ApiException ex) when (ex.ErrorCode is >= 400 and <= 599)
+        catch (Coflnet.Payments.Client.Client.ApiException ex) when (ex.ErrorCode is >= 400 and < 500)
         {
             return new ContentResult { StatusCode = ex.ErrorCode, ContentType = "application/json", Content = ex.ErrorContent as string };
         }

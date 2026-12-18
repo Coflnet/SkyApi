@@ -1,16 +1,24 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
+using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using AwesomeAssertions;
 using Coflnet.Sky.Api.Client.Api;
 using Coflnet.Sky.Api.Client.Model;
+using Coflnet.Sky.Api.Services;
+using Coflnet.Sky.Core;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.TestHost;
+using Microsoft.Extensions.Caching.Memory;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using NUnit.Framework;
+using SupplyElement = Coflnet.Sky.Api.Models.SupplyElement;
 
 namespace Coflnet.Sky.Api.Controller;
 
@@ -33,6 +41,53 @@ public class AuctionsControllerLowSupplyTests
 
     private void SetField(string name, object value)
         => typeof(AuctionsController).GetField(name, System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Instance).SetValue(controller, value);
+
+    [Test]
+    public async Task LowSupplyChecksTheTierOnEveryRequestEvenWithSharedDataCached()
+    {
+        const string item = "EXCLUSIVE_LOW_SUPPLY_ITEM";
+        var premium = new Mock<PremiumTierService>(null, null);
+        premium.Setup(service => service.GetUserAndTier(It.IsAny<ControllerBase>()))
+            .ReturnsAsync((ControllerBase action) => action.Request.Headers["GoogleToken"].ToString() switch
+            {
+                "" => (null, "anonymous"),
+                "expired" => throw new CoflnetException("invalid_token", "Expired token"),
+                var tier => (new GoogleUser(), tier)
+            });
+        SetField("premiumTierService", premium.Object);
+        using var host = FlipControllerCacheTests.CreateHost(out _, builder => builder.ConfigureTestServices(services =>
+        {
+            services.AddControllers().AddControllersAsServices();
+            services.AddSingleton(controller);
+        }));
+        host.Services.GetRequiredService<IMemoryCache>()
+            .Set("low-supply", new List<SupplyElement> { new() { Tag = item } });
+        using var client = host.GetTestClient();
+
+        foreach (var (token, expected) in new (string, HttpStatusCode)[]
+        {
+            ("premium", HttpStatusCode.OK),
+            ("logged_in", HttpStatusCode.Forbidden),
+            ("premium_plus", HttpStatusCode.OK),
+            ("starter_premium", HttpStatusCode.Forbidden),
+            (null, HttpStatusCode.Unauthorized),
+            ("expired", HttpStatusCode.Unauthorized)
+        })
+        {
+            using var request = new HttpRequestMessage(HttpMethod.Get, "/api/auctions/supply/low");
+            request.Headers.Add("X-ClientId", "cache-regression-test");
+            if (token != null)
+                request.Headers.Add("GoogleToken", token);
+            using var response = await client.SendAsync(request);
+            var body = await response.Content.ReadAsStringAsync();
+
+            response.StatusCode.Should().Be(expected, "{0}", body);
+            (response.Headers.CacheControl?.NoStore).Should().BeTrue();
+            body.Contains(item).Should().Be(expected == HttpStatusCode.OK);
+        }
+
+        premium.Verify(service => service.GetUserAndTier(It.IsAny<ControllerBase>()), Times.Exactly(6));
+    }
 
     [Test]
     public async Task ItemWithFailingLowestBinLookupIsSkippedAndOthersAreReturned()
