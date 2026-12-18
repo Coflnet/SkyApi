@@ -26,6 +26,7 @@ using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using SkyApi.Services.Description;
+using StackExchange.Redis;
 using static Coflnet.Sky.Core.Services.ExoticColorService;
 
 namespace Coflnet.Sky.Api.Services;
@@ -125,6 +126,7 @@ public partial class ModDescriptionService : IDisposable
     /// <param name="trackerApi"></param>
     /// <param name="itemsApi"></param>
     /// <param name="exoticColorService"></param>
+    /// <param name="eventsRedis">Shared events Redis used to match lowball recommendations to purchases.</param>
     public ModDescriptionService(ICraftsApi craftsApi,
                                  SettingsService settingsService,
                                  IdConverter idConverter,
@@ -143,7 +145,8 @@ public partial class ModDescriptionService : IDisposable
                                  IItemsApi itemsApi,
                                  Core.Services.ExoticColorService exoticColorService,
                                  Mod.GoalService? goalService = null,
-                                 IInstanceSettingsClient? instanceSettings = null)
+                                 IInstanceSettingsClient? instanceSettings = null,
+                                 [FromKeyedServices("bazaar")] IConnectionMultiplexer eventsRedis = null)
     {
         this.craftsApi = craftsApi;
         this.settingsService = settingsService;
@@ -155,7 +158,7 @@ public partial class ModDescriptionService : IDisposable
         this.config = config;
         this.stateService = stateService;
         this.sniperClient = sniperClient;
-        RegisterModifiers();
+        RegisterModifiers(eventsRedis);
         this.itemSkinHandler = itemSkinHandler;
         this.ahListChecker = ahListChecker;
         this.katApi = katApi;
@@ -185,9 +188,9 @@ public partial class ModDescriptionService : IDisposable
 
     private void Register(Regex chestName, ICustomModifier modifier) => customModifiers.Add((chestName, modifier));
 
-    private void RegisterModifiers()
+    private void RegisterModifiers(IConnectionMultiplexer eventsRedis)
     {
-        Register(ChestNamePatterns.TradeWindow, new TradeInfoDisplay());
+        Register(ChestNamePatterns.TradeWindow, new TradeInfoDisplay(eventsRedis));
         Register(ChestNamePatterns.CreateBin, new ListPriceRecommend());
         Register(ChestNamePatterns.CreateAuction, new AuctionNoteText());
         Register(ChestNamePatterns.ManageAuctions, new AuctionValueSummary());
@@ -761,6 +764,7 @@ public partial class ModDescriptionService : IDisposable
             flips = flips?.ToLookup(f => f.AuctionId),
             Loaded = preRequest.ToLoad,
             mcName = mcName,
+            receivedAt = preRequest.ReceivedAt,
             userId = userInfo.UserId
         };
 

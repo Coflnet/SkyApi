@@ -1,19 +1,22 @@
 using System.Globalization;
 using System.Linq;
+using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
 using Coflnet.Payments.Client.Api;
 using Coflnet.Sky.Api.Models.Mod;
 using Coflnet.Sky.Commands.MC;
 using Coflnet.Sky.Commands.Shared;
+using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
+using StackExchange.Redis;
 
 namespace Coflnet.Sky.Api.Services.Description;
 
 /// <summary>
 /// Compares value of receiving and sending in trade menu and suggests lowball prices
 /// </summary>
-public class TradeInfoDisplay : ICustomModifier
+public class TradeInfoDisplay(IConnectionMultiplexer eventsRedis = null) : ICustomModifier
 {
     private const string CoinSuffix = " coins";
 
@@ -78,9 +81,10 @@ public class TradeInfoDisplay : ICustomModifier
                 lowballPrice += selectedEstimate.Recommended;
                 worstCaseLowballPrice += selectedEstimate.WorstCase;
 
-                if (showBreakdown && selectedEstimate.Recommended > 0)
+                if (selectedEstimate.Recommended > 0)
                 {
                     itemBreakdown.Add(new LowballItemBreakdown(
+                        i,
                         Regex.Replace(item?.ItemName ?? item?.Tag ?? $"slot-{i}", "§.", string.Empty),
                         volume,
                         medianEstimate,
@@ -90,8 +94,6 @@ public class TradeInfoDisplay : ICustomModifier
                 }
             }
         }
-        Console.WriteLine($"trade warning send: {sendSum} receive: {receiveSum}");
-        Console.WriteLine(JsonConvert.SerializeObject(data.Items));
         data.mods[39].Add(new($"Send value: {data.modService.FormatNumber(sendSum)}"));
         data.mods[39].Add(new($"Receive value: {data.modService.FormatNumber(receiveSum)}"));
         data.mods[39].Add(new($"CoflMod estimate, please report issues"));
@@ -166,7 +168,7 @@ public class TradeInfoDisplay : ICustomModifier
             extraInfo.Add(new($"{McColorCodes.GRAY}Recommend: {McColorCodes.AQUA}{ModDescriptionService.FormatPriceShort(lowballPrice)}"));
         else
             extraInfo.Add(new(DescModification.ModType.SUGGEST, 0, $"----------------: " + ModDescriptionService.FormatPriceShort(lowballPrice).ToLower()));
-        var breakdownHover = BuildLowballBreakdownHover(itemBreakdown, lowballPrice, worstCaseLowballPrice,
+        var breakdownHover = BuildLowballBreakdownHover(showBreakdown ? itemBreakdown : [], lowballPrice, worstCaseLowballPrice,
             aiReceiveSum, receiveCount, showWorstCase, nonExactPct > 0, showBreakdown);
         extraInfo.Add(new LoreBuilder()
             .AddText($"{McColorCodes.GRAY}SkyCofl recommended", breakdownHover, "/cofl set")
@@ -204,6 +206,9 @@ public class TradeInfoDisplay : ICustomModifier
                 "/cofl set")
             .BuildLine());
 
+        if (lowballPrice > 0 && data.receivedAt != default && !string.IsNullOrWhiteSpace(data.mcName))
+            LogRecommendation(data, itemBreakdown, lowballPrice);
+
         static void NoPremium(List<DescModification> extraInfo)
         {
             var lines = new string[]
@@ -222,6 +227,34 @@ public class TradeInfoDisplay : ICustomModifier
                       + $"{McColorCodes.YELLOW}Click to see options\n"
                       + $"{McColorCodes.GRAY}/cofl set loreDisableIn Trade"
                       + $"{McColorCodes.GRAY}To disable this display", "/cofl buy").BuildLine());
+        }
+    }
+
+    private void LogRecommendation(DataContainer data, List<LowballItemBreakdown> items, long price)
+    {
+        // PlayerState uses this same view's OpenedAt and player to match the confirmed purchase.
+        var snapshot = Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes($"{data.mcName.ToLowerInvariant()}:{data.receivedAt.Ticks}")))[..24];
+        var quotes = items.Select(b => new
+        {
+            b.Slot, data.Items[b.Slot].Tag, data.Items[b.Slot].Count, data.PriceEst[b.Slot].ItemKey,
+            b.Volume, Median = b.Median.InputValue, Lbin = b.Lbin.InputValue, b.AiEstimate,
+            b.SelectedSource, b.Selected.Recommended, b.Selected.AppliedUndercut, b.Selected.ExactMatch
+        });
+        data.modService.logger.LogInformation("LowballRecommendation {Snapshot} {RecommendedCoins} {Items}",
+            snapshot, price, JsonConvert.SerializeObject(quotes));
+        if (string.IsNullOrEmpty(data.userId) || eventsRedis?.IsConnected != true)
+            return;
+
+        // Only a fully priced purchase will have the same slots. Don't wait for Redis on the tooltip path.
+        var slots = string.Join(',', items.Select(i => i.Slot));
+        try
+        {
+            eventsRedis.GetDatabase().StringSet($"lowball:v1:{data.userId}:{snapshot}:{slots}", price,
+                TimeSpan.FromMinutes(2), flags: CommandFlags.FireAndForget);
+        }
+        catch (RedisException e)
+        {
+            data.modService.logger.LogWarning(e, "Could not cache lowball recommendation for feedback");
         }
     }
 
@@ -244,11 +277,11 @@ public class TradeInfoDisplay : ICustomModifier
         if (aiReceiveSum > 0)
         {
             hover.AppendLine($"{McColorCodes.GRAY}AI estimate: {McColorCodes.AQUA}{ModDescriptionService.FormatPriceShort(aiReceiveSum)}");
-            var nonExactCount = itemBreakdown.Count(b => !(b.SelectedSource == "lbin" ? b.Lbin : b.Median).ExactMatch);
+            var nonExactCount = itemBreakdown.Count(b => !b.Selected.ExactMatch);
             if (nonExactCount > 0)
                 hover.AppendLine($"{McColorCodes.DARK_GRAY}{nonExactCount} item(s) used AI due to no exact price match");
         }
-        else if (itemBreakdown.Any(b => !(b.SelectedSource == "lbin" ? b.Lbin : b.Median).ExactMatch))
+        else if (itemBreakdown.Any(b => !b.Selected.ExactMatch))
         {
             hover.AppendLine($"{McColorCodes.DARK_GRAY}Some items have no exact price match");
             hover.AppendLine($"{McColorCodes.DARK_GRAY}Enable AI estimate: /cofl lore add AiEstimate");
@@ -269,7 +302,7 @@ public class TradeInfoDisplay : ICustomModifier
 
         foreach (var bd in itemBreakdown.Take(6))
         {
-            var chosen = bd.SelectedSource == "lbin" ? bd.Lbin : bd.Median;
+            var chosen = bd.Selected;
             var exactMark = chosen.ExactMatch ? string.Empty : $" {McColorCodes.RED}~";
             hover.AppendLine($"{McColorCodes.WHITE}{bd.ItemName}{McColorCodes.GRAY} ({bd.SelectedSource}){exactMark}");
             hover.AppendLine($"{McColorCodes.GRAY}  vol {bd.Volume:0.##} | med {ModDescriptionService.FormatPriceShort(bd.Median.InputValue)}->{ModDescriptionService.FormatPriceShort(bd.Median.Recommended)} ({bd.Median.AppliedUndercut}%)");
@@ -385,10 +418,14 @@ public class TradeInfoDisplay : ICustomModifier
         int NonExactAdjustment);
 
     private sealed record LowballItemBreakdown(
+        int Slot,
         string ItemName,
         float Volume,
         AdjustedValueEstimate Median,
         AdjustedValueEstimate Lbin,
         string SelectedSource,
-        long AiEstimate);
+        long AiEstimate)
+    {
+        public AdjustedValueEstimate Selected => SelectedSource == "lbin" ? Lbin : Median;
+    }
 }
