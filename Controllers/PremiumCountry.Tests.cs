@@ -21,6 +21,20 @@ public class PremiumCountryTests
         };
     }
 
+    [TestCase("203.0.113.1", "203.0.113.1")]
+    [TestCase(null, "192.0.2.1")]
+    [TestCase("invalid", "192.0.2.1")]
+    public void BillingUsesCloudflareOrTheDirectPeer(string cfIp, string expected)
+    {
+        var http = new DefaultHttpContext();
+        http.Connection.RemoteIpAddress = System.Net.IPAddress.Parse("::ffff:192.0.2.1");
+        http.Request.Headers["X-Original-Forwarded-For"] = "198.51.100.1";
+        http.Request.Headers["X-Forwarded-For"] = "198.51.100.2";
+        if (cfIp != null)
+            http.Request.Headers["CF-Connecting-IP"] = cfIp;
+        Assert.That(PremiumController.BillingIp(http), Is.EqualTo(expected));
+    }
+
     [TestCase("DE", "DE")]
     [TestCase("de", "DE")]
     [TestCase(" us ", "US")]

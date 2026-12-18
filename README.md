@@ -19,6 +19,33 @@ Legacy route enforcement remains disabled by default through
 `LEGAL:ENFORCE_CURRENT_TERMS` during the compatibility rollout. No copied legal
 version, hash or effective-time setting is required in SkyApi.
 
+### Third-party OAuth
+
+Public clients intentionally need no registration. Use HTTPS for remote apps.
+Local tools can listen on an ephemeral HTTP port on `127.0.0.1`, `[::1]` or
+`localhost`. Use a callback controlled by the app without a fragment, credentials
+or an onward redirect. A self-assigned `client_id` is optional and conveys no trust.
+
+The website at `https://sky.coflnet.com/oauth/authorize` requires fresh Google
+sign-in and shows the destination and permissions before approval. It returns a five-minute, single-use code bound
+to the client, callback and S256 PKCE challenge. Exchange it at
+`POST /api/oauth/token`. Redis holds hashed keys for codes and one-day opaque
+tokens. The flow has no refresh tokens. The default `read` scope allows GET and
+HEAD account requests, including transaction history. Apps that also need ordinary
+account writes must request `scope=read write` before approval. Grants cannot create site
+sessions, approve another client, accept terms, delete an account or satisfy
+an operation requiring a Google credential.
+
+For a local stdio MCP server, run `python3 tools/sky_mcp_login.py -- PROGRAM [ARGS ...]`.
+After browser approval the launcher passes the token in `SKYCOFL_ACCESS_TOKEN`
+to the server. Have the server use it as an Authorization bearer token for SkyApi.
+Use `--write` before `--` only if the server needs write access.
+
+Deploy the BazaarPro login update first and coordinate the website and
+SkyCommands audience check with SkyApi. Existing signed website
+sessions retain their normal lifetime. See the website's API access guide for
+the request and exchange fields.
+
 ### AI chat and knowledge index
 
 `POST /api/data/ai` accepts `{ "conversationId": "optional-server-id", "message": "...", "page": "/item/..." }`.

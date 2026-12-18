@@ -595,11 +595,13 @@ public class PremiumControllerTests
     [TestCase("Bad Gateway")]
     [TestCase("\"just a string\"")]
     [TestCase("{}")]
-    public void PaymentErrorMessage_FallsBackToExceptionMessage(string body)
+    [TestCase("""{"message":"internal-service","trace":"pod-123.trace"}""")]
+    public void PaymentErrorMessage_HidesUpstreamFailureDetails(string body)
     {
         var upstream = new ApiException(502, "Error calling TopUpStripeSubscribePost", body);
 
-        Assert.That(PremiumController.PaymentErrorMessage(upstream), Is.EqualTo("Error calling TopUpStripeSubscribePost"));
+        Assert.That(PremiumController.PaymentErrorMessage(upstream), Does.Not.Contain("TopUpStripe").And.Not.Contain("internal-service"));
+        Assert.DoesNotThrow(() => PremiumController.ForwardPaymentErrors(upstream));
     }
 
     [Test]

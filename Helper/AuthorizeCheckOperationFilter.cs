@@ -1,3 +1,5 @@
+using Coflnet.Sky.Api.Controller;
+using Coflnet.Sky.Api.Services;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.OpenApi;
 using Swashbuckle.AspNetCore.SwaggerGen;
@@ -8,18 +10,23 @@ using System.Linq;
 namespace Coflnet.Sky.Api.Helper
 {
     /// <summary>
-    /// Operation filter that only adds authorization requirements to endpoints with [Authorize] attribute
+    /// Documents the security schemes accepted by each protected endpoint.
     /// </summary>
     public class AuthorizeCheckOperationFilter : IOperationFilter
     {
         /// <inheritdoc/>
         public void Apply(OpenApiOperation operation, OperationFilterContext context)
         {
-            // Check if the endpoint has [Authorize] attribute
-            var hasAuthorize = context.MethodInfo.DeclaringType?.GetCustomAttributes(true).OfType<AuthorizeAttribute>().Any() == true
+            var controller = context.MethodInfo.DeclaringType;
+            var hasAuthorize = controller?.GetCustomAttributes(true).OfType<AuthorizeAttribute>().Any() == true
                              || context.MethodInfo.GetCustomAttributes(true).OfType<AuthorizeAttribute>().Any();
+            var hasApiKey = controller == typeof(ModBridgeController)
+                || context.MethodInfo.GetParameters().Any(parameter => parameter.ParameterType == typeof(ApiKeyService));
+            var hasAccountToken = hasAuthorize || controller == typeof(ModBridgeController)
+                || (controller == typeof(FlipController) && context.MethodInfo.Name == nameof(FlipController.PostBazaarPlanTrackItem))
+                || (controller == typeof(AuctionsController) && context.MethodInfo.Name == nameof(AuctionsController.GetLowSupply));
 
-            if (hasAuthorize)
+            if (hasAccountToken)
             {
                 // Add a detailed 401 response body explaining how to provide tokens
                 var instructionText = "Missing or invalid token. Provide a valid token in one of the headers:\n" +
@@ -66,6 +73,25 @@ namespace Coflnet.Sky.Api.Helper
                         ] = new List<string>()
                     }
                 };
+            }
+
+            if (hasApiKey)
+            {
+                (operation.Security ??= []).Add(new OpenApiSecurityRequirement
+                {
+                    [new OpenApiSecuritySchemeReference("ApiKey", context.Document)] = []
+                });
+                if (operation.Parameters != null)
+                {
+                    foreach (var parameter in operation.Parameters.OfType<OpenApiParameter>())
+                    {
+                        if (parameter.In == ParameterLocation.Query && parameter.Name == "apiKey")
+                        {
+                            parameter.Deprecated = true;
+                            parameter.Description = "Legacy query parameter. Prefer the X-Api-Key authorization header.";
+                        }
+                    }
+                }
             }
         }
     }

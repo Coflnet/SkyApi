@@ -45,7 +45,7 @@ public class LegalAgreementRaceTests
         original = service.Current;
         Assert.That(original, Is.Not.Null);
 
-        var tokenService = new Mock<GoogletokenService>(null, NullLogger<GoogletokenService>.Instance);
+        var tokenService = new Mock<GoogletokenService>(null, NullLogger<GoogletokenService>.Instance, null);
         tokenService.Setup(t => t.GetUserWithToken("buyer", It.IsAny<bool>()))
             .ReturnsAsync(new GoogleUser { Id = UserId });
         tokens = tokenService.Object;

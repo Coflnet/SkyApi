@@ -2,6 +2,7 @@ using System.Linq;
 using Coflnet.Sky.Commands.Shared;
 using System.Threading.Tasks;
 using Coflnet.Payments.Client.Api;
+using PaymentApiException = Coflnet.Payments.Client.Client.ApiException;
 using Coflnet.Sky.Core;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -110,11 +111,6 @@ namespace Coflnet.Sky.Api.Controller;
         [Microsoft.AspNetCore.Authorization.Authorize]
         public async Task<ActionResult<TopUpIdResponse>> StartTopUp(string productSlug, [FromBody] TopUpArguments args)
         {
-            foreach (var item in Request.Headers)
-            {
-                Console.WriteLine(item.Key + ": " + String.Join(", ", item.Value));
-            }
-
             var user = await GetUserOrDefault();
             if (user == default)
                 return Unauthorized("no googletoken header");
@@ -143,12 +139,12 @@ namespace Coflnet.Sky.Api.Controller;
                 throw new CoflnetException("payment_error", message);
         }
 
-        /// <summary>The user facing message from a Payments error body, falling back to the exception message.</summary>
-        internal static string PaymentErrorMessage(Exception ex) => UpstreamPaymentMessage(ex) ?? ex.Message;
+        /// <summary>Only forward user-facing validation messages from Payments.</summary>
+        internal static string PaymentErrorMessage(Exception ex) => UpstreamPaymentMessage(ex) ?? "Payments could not process the request. Please try again later.";
 
         private static string? UpstreamPaymentMessage(Exception ex)
         {
-            if (ex is not Coflnet.Payments.Client.Client.ApiException { ErrorContent: string errorContent })
+            if (ex is not PaymentApiException { ErrorCode: >= 400 and < 500, ErrorContent: string errorContent })
                 return null;
             try
             {
@@ -157,17 +153,15 @@ namespace Coflnet.Sky.Api.Controller;
             }
             catch (JsonException)
             {
-                // The upstream body is not an error object; keep the original exception message.
+                // The upstream body is not an error object.
                 return null;
             }
         }
 
         private TopUpOptions GetOptions(TopUpArguments args, GoogleUser user)
         {
-            var realIp = (Request.Headers.Where(h => h.Key.ToLower() == "x-original-forwarded-for" || h.Key.ToLower() == "cf-connecting-ip").Select(h => h.Value).First()).ToString();
-            Console.WriteLine("RealIp: " + realIp);
+            var realIp = BillingIp(HttpContext);
             var fingerprint = GetBrowserFingerprint();
-            Console.WriteLine("Fingerprint: " + fingerprint);
             string locale = GetLocale();
             var options = new TopUpOptions()
             {
@@ -182,6 +176,15 @@ namespace Coflnet.Sky.Api.Controller;
                 DiscountCode = args.Discountcode
             };
             return options;
+        }
+
+        // Both public checkout hosts use the Cloudflare-only gateway. Direct requests use the peer.
+        internal static string BillingIp(HttpContext context)
+        {
+            if (context.Request.Headers.TryGetValue("CF-Connecting-IP", out var value)
+                && System.Net.IPAddress.TryParse(value.ToString(), out var address))
+                return Helper.RequestIpUtility.NormalizeIp(address);
+            return Helper.RequestIpUtility.NormalizeIp(context.Connection.RemoteIpAddress);
         }
 
         private string GetLocale()
@@ -925,9 +928,9 @@ namespace Coflnet.Sky.Api.Controller;
                     user.Id.ToString(), args.slug, purchaseRequest);
                 return Ok();
             }
-            catch (Exception e) when (e is not CoflnetException { Slug: SubscriptionDeclarationMapper.InvalidDeclarationSlug })
+            catch (PaymentApiException e) when (e.ErrorCode is >= 400 and < 500)
             {
-                throw new CoflnetException("payment_error", e.Message);
+                throw new CoflnetException("payment_error", PaymentErrorMessage(e));
             }
         }
 
@@ -954,9 +957,9 @@ namespace Coflnet.Sky.Api.Controller;
                     return NotFound();
                 return Ok(adjusted);
             }
-            catch (Exception e)
+            catch (PaymentApiException e) when (e.ErrorCode is >= 400 and < 500)
             {
-                throw new CoflnetException("payment_error", e.Message);
+                throw new CoflnetException("payment_error", PaymentErrorMessage(e));
             }
         }
         /// <summary>
@@ -987,8 +990,7 @@ namespace Coflnet.Sky.Api.Controller;
         }
 
         /// <summary>
-        /// Get transaction history for the signed-in user. Third-party spending apps are intended
-        /// to use this read-only endpoint with a Google ID token issued to their own OAuth client.
+        /// Get transaction history for the signed-in user. Third-party apps must use a user-approved SkyCofl OAuth access token.
         /// </summary>
         /// <returns></returns>
         [Route("premium/transactions")]
@@ -1008,9 +1010,9 @@ namespace Coflnet.Sky.Api.Controller;
                     return NotFound();
                 return Ok(transactions);
             }
-            catch (Exception e)
+            catch (PaymentApiException e) when (e.ErrorCode is >= 400 and < 500)
             {
-                throw new CoflnetException("payment_error", e.Message);
+                throw new CoflnetException("payment_error", PaymentErrorMessage(e));
             }
         }
         /// <summary>
@@ -1052,7 +1054,7 @@ namespace Coflnet.Sky.Api.Controller;
                 var link = await SubscriptionCheckoutRouter.Subscribe(topUpApi, normalizedProvider, user.Id.ToString(), subscriptionSlug, options);
                 return Ok(link);
             }
-            catch (Exception e) when (e is not CoflnetException { Slug: SubscriptionDeclarationMapper.InvalidDeclarationSlug })
+            catch (PaymentApiException e) when (e.ErrorCode is >= 400 and < 500)
             {
                 // Payments explains country mismatches and unavailable providers in the error body.
                 var message = PaymentErrorMessage(e);
@@ -1262,9 +1264,9 @@ namespace Coflnet.Sky.Api.Controller;
             {
                 await subscriptionApi.ApiSubscriptionResumeSubscriptionIdPostAsync(externalId, user.Id.ToString());
             }
-            catch (Exception e)
+            catch (PaymentApiException e) when (e.ErrorCode is >= 400 and < 500)
             {
-                throw new CoflnetException("reactivate_failed", e.Message);
+                throw new CoflnetException("reactivate_failed", PaymentErrorMessage(e));
             }
             return Ok();
         }
@@ -1632,7 +1634,7 @@ namespace Coflnet.Sky.Api.Controller;
             {
                 return await request;
             }
-            catch (Coflnet.Payments.Client.Client.ApiException ex) when (ex.ErrorCode is >= 400 and <= 599)
+            catch (PaymentApiException ex) when (ex.ErrorCode is >= 400 and < 500)
             {
                 return new ContentResult { StatusCode = ex.ErrorCode, ContentType = "application/json",
                     Content = ex.ErrorContent as string };
