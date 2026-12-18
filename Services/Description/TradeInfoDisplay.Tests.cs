@@ -21,6 +21,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Moq;
 using NUnit.Framework;
+using StackExchange.Redis;
 
 namespace Coflnet.Sky.Api.Services.Description.Tests;
 
@@ -47,6 +48,55 @@ public class TradeInfoDisplayTests
         new TradeInfoDisplay().Apply(data);
 
         data.mods[39].Should().Contain(line => line.Value == $"Send value: {modService.FormatNumber(amount)}");
+    }
+
+    /// <summary>Uses the same snapshot and slot as the completed trade, independently of hover visibility.</summary>
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    [TestCase(false, false)]
+    public void RecommendationLogMatchesPublishedTradeView(bool hideBreakdown, bool disabled)
+    {
+        using var service = CreateModService();
+        var db = new Mock<IDatabase>();
+        var events = new Mock<IConnectionMultiplexer>();
+        events.SetupGet(r => r.IsConnected).Returns(true);
+        events.Setup(r => r.GetDatabase(-1, null)).Returns(db.Object);
+        var logger = new Mock<ILogger<ModDescriptionService>>();
+        service.logger = logger.Object;
+        var settings = DescriptionSetting.Default;
+        settings.LowballHideBreakdown = hideBreakdown;
+        settings.LowballMedUndercut = disabled ? (byte)100 : (byte)10;
+        settings.LowballLbinUndercut = 10;
+        var data = new DataContainer
+        {
+            mcName = "Ekwav", userId = "buyer", receivedAt = new DateTime(638359940780568064, DateTimeKind.Utc),
+            inventory = new InventoryDataWithSettings { Settings = settings },
+            Items = [null, null, null, null, null, new Item { Tag = "BLADE", ItemName = "Private name", Count = 1 }],
+            PriceEst = [null, null, null, null, null, new() { Median = 15_000_000, Lbin = new() { Price = 12_000_000 },
+                Volume = 2, ItemKey = "blade", LbinKey = "blade" }],
+            mods = Enumerable.Range(0, 40).Select(_ => new List<DescModification>()).ToList(),
+            accountInfo = new AccountInfo { Tier = AccountTier.PREMIUM, ExpiresAt = DateTime.UtcNow.AddDays(1) },
+            modService = service
+        };
+        new TradeInfoDisplay(events.Object).Apply(data);
+
+        var logs = logger.Invocations.Where(i => i.Method.Name == "Log").Select(i => i.Arguments[2].ToString()).ToList();
+        if (disabled)
+        {
+            db.VerifyNoOtherCalls();
+            logs.Should().BeEmpty();
+            return;
+        }
+        var write = db.Invocations.Single();
+        write.Arguments[0].ToString().Should().Be("lowball:v1:buyer:3105D7A8E2C2ABC7EA5B8923:5");
+        write.Arguments[1].ToString().Should().Be("10800000");
+        var log = logs.Single();
+        log.Should().StartWith("LowballRecommendation 3105D7A8E2C2ABC7EA5B8923 10800000 ").And.NotContain("Private name");
+        var quote = JsonSerializer.Deserialize<JsonElement[]>(log[log.IndexOf('[')..]).Single();
+        quote.GetProperty("Slot").GetInt32().Should().Be(5);
+        quote.GetProperty("Tag").GetString().Should().Be("BLADE");
+        quote.GetProperty("SelectedSource").GetString().Should().Be("lbin");
+        quote.GetProperty("Recommended").GetInt64().Should().Be(10_800_000);
     }
 
     /// <summary>Applies lowball mode builds readable breakdown with ai estimate and settings commands.</summary>
