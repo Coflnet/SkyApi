@@ -68,12 +68,14 @@ namespace Coflnet.Sky.Api.Controller
         /// <returns></returns>
         [Route("referred/by")]
         [HttpPost]
-    [Microsoft.AspNetCore.Authorization.Authorize]
+        [Microsoft.AspNetCore.Authorization.Authorize]
         public async Task<IActionResult> TopupOptions([FromBody] ReferredBy args)
         {
             var user = await GetUserOrDefault();
             if (user == default)
                 return Unauthorized("no googletoken header");
+            if (string.IsNullOrWhiteSpace(args?.RefCode) || hashids.Decode(args.RefCode) is not [var referrerId] || referrerId <= 0)
+                return BadRequest(new { slug = "invalid_referral", message = "Please check your referral code." });
             var token = configuration["REFERRAL_MUTATION_TOKEN"];
             if (!Uri.TryCreate(configuration["REFERRAL_BASE_URL"],
                     UriKind.Absolute, out var baseUri)
@@ -81,7 +83,7 @@ namespace Coflnet.Sky.Api.Controller
                 throw new CoflnetException(
                     "referral_unavailable",
                     "The referral service is temporarily unavailable.");
-            var path = $"Referral/{Uri.EscapeDataString(GetId(args.RefCode).ToString())}"
+            var path = $"Referral/{referrerId}"
                 + $"?referedUser={Uri.EscapeDataString(user.Id.ToString())}"
                 + $"&programVersion={Uri.EscapeDataString(args.ProgramVersion ?? "")}"
                 + $"&locale={Uri.EscapeDataString(args.Locale ?? "")}";
@@ -172,11 +174,6 @@ namespace Coflnet.Sky.Api.Controller
                 ReceivedHours = (int)receivedHours,
                 ReferCount = referedUsers.Count
             };
-        }
-
-        private int GetId(string referer)
-        {
-            return hashids.Decode(referer)[0];
         }
 
         private async Task<GoogleUser?> GetUserOrDefault()
