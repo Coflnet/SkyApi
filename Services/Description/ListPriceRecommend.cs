@@ -105,6 +105,12 @@ public class ListPriceRecommend : ICustomModifier
             suggestedPrice = (long)(priceEst.Lbin.Price * 0.995);
             priceSource = "matching lbin";
         }
+        else if (priceSource == "median" && SniperClient.InstaSellPrice(priceEst).Item1 > suggestedPrice)
+        {
+            // the median lags behind when prices rise, don't suggest less than what it should sell for quickly
+            suggestedPrice = baseline = (long)SniperClient.InstaSellPrice(priceEst).Item1;
+            priceSource = "instasell (lbin)";
+        }
 
         var generalSellTime = TimeSpan.FromMinutes(priceEst.AvgSellTime);
         if (suggestedPrice > baseline)
