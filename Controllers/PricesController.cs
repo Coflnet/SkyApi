@@ -114,14 +114,13 @@ public class PricesController : ControllerBase
     /// Gets the current (latest known) price for an item and available quantity, supports items from bazaar and ah
     /// </summary>
     /// <param name="itemTag">The tag of the item</param>
-    /// <param name="count">How many items to include in the price, from 1 to 71,680</param>
+    /// <param name="count">How many items to search for (and include in cost)</param>
     /// <param name="minAgeSeconds">Ignore auction house listings younger than this many seconds (0 to 3600, default 0), freshly listed underpriced auctions are sniped within seconds. Ignored for bazaar items</param>
     /// <returns>The current buy and cost (for how much given count could be sold) and how many items are available for purchase</returns>
     [Route("item/price/{itemTag}/current")]
     [HttpGet]
     [ResponseCache(Duration = 180, Location = ResponseCacheLocation.Any, NoStore = false, VaryByQueryKeys = new string[] { "count", "minAgeSeconds" })]
-    public async Task<CurrentPrice> GetCurrentPrice(string itemTag,
-        [System.ComponentModel.DataAnnotations.Range(1, 71_680)] int count = 1, int minAgeSeconds = 0)
+    public async Task<CurrentPrice> GetCurrentPrice(string itemTag, int count = 1, int minAgeSeconds = 0)
     {
         return await priceService.GetCurrentPrice(itemTag, count, ClampMinAge(minAgeSeconds));
     }
@@ -466,12 +465,12 @@ public class PricesController : ControllerBase
 
                 var newItems = listedItems.Where(a => !activeUids.Contains(a.uid)).ToList();
                 newItemCount = newItems.Count;
-                ahListChecker.CheckItems(newItems.Take(24)
+                ahListChecker.CheckItems(newItems
                     .Select(a => new Item
                     {
                         Description = string.Join("\n", a.item.desc),
                         ItemName = a.item.auction.ItemName
-                    }), "sender: nbt", false);
+                    }), "sender: " + inventoryData.SenderContactId, false);
             }
             if (!string.IsNullOrWhiteSpace(inventoryData.SenderContactId))
                 logger.LogInformation("NBT request from {SenderId} contained {UuidItemCount} items with a UUID and {NewItemCount} new items",

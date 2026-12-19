@@ -18,18 +18,6 @@ namespace Coflnet.Sky.Api.Controller;
 #pragma warning disable CS1591
 public class PricesControllerTests
 {
-    [TestCase(0, false)]
-    [TestCase(1, true)]
-    [TestCase(71_680, true)]
-    [TestCase(71_681, false)]
-    public void CurrentPriceValidatesTheRequestedQuantity(int count, bool accepted)
-    {
-        var quantity = typeof(PricesController).GetMethod(nameof(PricesController.GetCurrentPrice)).GetParameters()
-            .Single(p => p.Name == "count");
-        var range = quantity.GetCustomAttributes(false).OfType<System.ComponentModel.DataAnnotations.RangeAttribute>().Single();
-        Assert.That(range.IsValid(count), Is.EqualTo(accepted));
-    }
-
     [TestCase("569774104c85", "569774104c85")]
     [TestCase("3b49ada2-3f4a-4aea-874b-e308b5733897", "e308b5733897")]
     public void TryGetItemUid_ExtractsLastTwelveHexCharacters(string itemUuid, string expectedUid)

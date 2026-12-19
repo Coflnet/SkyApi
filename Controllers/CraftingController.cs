@@ -56,13 +56,11 @@ public class CraftingController : ControllerBase
     public async Task<IEnumerable<ProfitableCraft>> GetProfitable(string player = null, string profile = null)
     {
         var crafts = await craftsApi.GetProfitableAsync();
-        // Keep the unfiltered result for missing or invalid profile selectors.
-        if (string.IsNullOrEmpty(profile) || !System.Guid.TryParse(player, out var playerId)
-            || !profile.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_'))
+        if (profile == null)
             return crafts;
         try
         {
-            return await profileClient.FilterProfitableCrafts(Task.FromResult(crafts), playerId.ToString("N"), profile);
+            return await profileClient.FilterProfitableCrafts(Task.FromResult(crafts), player, profile);
         }
         catch (System.Exception e)
         {
