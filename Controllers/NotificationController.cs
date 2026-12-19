@@ -87,14 +87,17 @@ public class NotificationController : ControllerBase
     [Microsoft.AspNetCore.Authorization.Authorize]
     public async Task<PublicSubscription> AddSubscription(PublicSubscription subscription, [FromServices] PremiumTierService premiumTierService)
     {
-        var userId = await googletokenService.GetUserId(this);
-        int? limit = 3;
-        if (await premiumTierService.HasStarterPremium(this))
-            limit = await premiumTierService.HasPremium(this) ? null : 10;
+        var user = await googletokenService.GetUserWithToken(this);
+        int? limit = (await premiumTierService.GetTier(user)) switch
+        {
+            "premium_plus" or "premium" => null,
+            "starter_premium" => 10,
+            _ => 3
+        };
 
         try
         {
-            return await subscriptionsApi.SubscriptionsPostAsync(userId: userId, publicSubscription: subscription, limit: limit);
+            return await subscriptionsApi.SubscriptionsPostAsync(userId: user.Id.ToString(), publicSubscription: subscription, limit: limit);
         }
         catch (ApiException error) when (limit.HasValue && error.ErrorCode == StatusCodes.Status409Conflict)
         {
