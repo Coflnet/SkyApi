@@ -66,7 +66,8 @@ public class DataController : ControllerBase
             Console.WriteLine($"Failed to get uuid for {name} {e}");
             return (0, 0);
         }
-        var auctionsRequest = new RestRequest($"Base/ah/{uuid}?hintSource={source}", Method.Post);
+        // Keep the legacy source parameter for callers. Public hints always use the anonymous queue.
+        var auctionsRequest = new RestRequest($"Base/ah/{uuid}?hintSource=anonym", Method.Post);
         var response = await proxyClient.ExecuteAsync(auctionsRequest);
         if (response.StatusCode != System.Net.HttpStatusCode.OK)
         {
