@@ -48,6 +48,26 @@ public class CraftingControllerTests
         controller = new CraftingController(Mock.Of<IConfiguration>(), pricesService, Mock.Of<IProfileClient>(), auctionApi.Object, craftsApi.Object);
     }
 
+    [TestCase("current", true)]
+    [TestCase("Pineapple", true)]
+    [TestCase("not a profile", false)]
+    [TestCase(null, false)]
+    public async Task OnlyValidSelectorsReachTheProfileService(string profile, bool filtered)
+    {
+        const string player = "569774104c854aea874be308b5733897";
+        var profiles = new Mock<IProfileClient>();
+        var crafts = new List<ProfitableCraft>();
+        craftsApi.Setup(c => c.GetProfitableAsync(It.IsAny<int>(), It.IsAny<CancellationToken>())).ReturnsAsync(crafts);
+        var api = new CraftingController(Mock.Of<IConfiguration>(), null, profiles.Object, null, craftsApi.Object);
+
+        var result = await api.GetProfitable(player, profile);
+
+        profiles.Verify(p => p.FilterProfitableCrafts(It.IsAny<Task<List<ProfitableCraft>>>(), player, profile),
+            filtered ? Times.Once() : Times.Never());
+        if (!filtered)
+            Assert.That(result, Is.SameAs(crafts));
+    }
+
     private static Recipe MakeRecipe(params string[] ingredients)
     {
         string Get(int i) => i < ingredients.Length ? ingredients[i] : null;
