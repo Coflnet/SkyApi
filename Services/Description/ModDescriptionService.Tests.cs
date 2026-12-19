@@ -909,6 +909,14 @@ public class ModDescriptionServiceTests
     }
 
     [Test]
+    public void BreakdownHiddenWithoutRecipe()
+    {
+        service.DeserializedCache.Crafts = new() { { "WITH_RECIPE", new() { CraftCost = 100_000 } } };
+        service.GetItemValueBreakdown(new SaveAuction() { Tag = "NO_RECIPE" }).Should().BeEmpty();
+        service.GetItemValueBreakdown(new SaveAuction() { Tag = "WITH_RECIPE" }).Should().NotBeEmpty();
+    }
+
+    [Test]
     public void GetPetCraftCost()
     {
         var targetPrice = Random.Shared.Next(10_000, 20_000);

@@ -1702,6 +1702,10 @@ public partial class ModDescriptionService : IDisposable
             allCrafts = deserializedCache.Crafts,
             modService = this
         };
+        // without a recipe the "craft cost" would only be the item priced against itself, hide it
+        // (the craft cost itself stays, other crafts need it)
+        if (!data.allCrafts.ContainsKey(auction.Tag))
+            yield break;
         yield return new CraftPrice()
         {
             ItemTag = auction.Tag,
