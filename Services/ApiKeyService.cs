@@ -15,9 +15,11 @@ public class ApiKeyService
         this.keyApi = keyApi;
     }
     /// <summary>Gets key info.</summary>
-    public virtual async Task<ModCommands.Client.Model.ApiKeyInfoResponse> GetKeyInfo(ControllerBase controller)
+    public virtual Task<ModCommands.Client.Model.ApiKeyInfoResponse> GetKeyInfo(ControllerBase controller) => GetKeyInfo(controller.Request);
+
+    /// <summary>Gets key info.</summary>
+    public virtual async Task<ModCommands.Client.Model.ApiKeyInfoResponse> GetKeyInfo(Microsoft.AspNetCore.Http.HttpRequest Request)
     {
-        var Request = controller.Request;
         var apiKey = Request.Headers.TryGetValue("X-Api-Key", out Microsoft.Extensions.Primitives.StringValues value) ? value.ToString() :
                                  Request.Headers.TryGetValue("x-api-key", out value) ? value.ToString() :
                                  Request.Query.ContainsKey("apiKey") ? Request.Query["apiKey"].ToString() :

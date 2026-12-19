@@ -152,6 +152,7 @@ namespace Coflnet.Sky.Api
             services.AddSingleton<IAccountDeletionClient, IndexerAccountDeletionClient>();
             services.AddSingleton<AccountDeletionService>();
             services.AddSingleton<ApiKeyService>();
+            services.AddMcpServer().WithHttpTransport(o => o.Stateless = true).WithTools<McpTools>();
             services.AddMemoryCache();
             services.AddSingleton<Services.Mod.IModUserResolver, Services.Mod.ModUserResolver>();
             services.AddSingleton<Services.Mod.IModUserPublisher, Services.Mod.ModUserPublisher>();
@@ -528,6 +529,7 @@ namespace Coflnet.Sky.Api
             {
                 endpoints.MapMetrics();
                 endpoints.MapControllers();
+                endpoints.MapMcp("/api/mcp");
             });
         }
     }
