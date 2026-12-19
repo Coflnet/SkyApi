@@ -11,12 +11,20 @@ namespace Coflnet.Sky.Api.Helper;
 /// <summary>Expose only a recorded trace reference for internal failures, including upstream errors.</summary>
 public sealed class PublicErrorHandler(ActivitySource source, ILogger<PublicErrorHandler> logger) : IExceptionHandler
 {
+    // Same names and help text as the shared ErrorHandler: prometheus-net returns the existing
+    // instance, so the canary's sky_api_error gate keeps counting what it counted before this handler.
+    private static readonly Prometheus.Counter ErrorCount =
+        Prometheus.Metrics.CreateCounter("sky_api_error", "Counts the amount of error responses handed out");
+    private static readonly Prometheus.Counter ForwardCount =
+        Prometheus.Metrics.CreateCounter("sky_api_error_forward", "Counts the responses for invalid requests");
+
     /// <inheritdoc/>
     public async ValueTask<bool> TryHandleAsync(HttpContext context, System.Exception error, CancellationToken cancellationToken)
     {
         if (error is CoflnetException)
             return false; // The shared handler formats user-facing validation errors.
 
+        CountError(error);
         Activity.Current?.SetStatus(ActivityStatusCode.Error);
         using var span = source.StartActivity("error", ActivityKind.Producer);
         span?.SetStatus(ActivityStatusCode.Error);
@@ -35,5 +43,12 @@ public sealed class PublicErrorHandler(ActivitySource source, ILogger<PublicErro
             Trace = trace
         }, cancellationToken);
         return true;
+    }
+
+    /// <summary>Mirrors the shared handler: forwarded upstream errors are counted separately from internal ones.</summary>
+    private static void CountError(System.Exception error)
+    {
+        var forwarded = error.Message.StartsWith("Error calling ") && error.Message.Contains("trace\":");
+        (forwarded ? ForwardCount : ErrorCount).Inc();
     }
 }

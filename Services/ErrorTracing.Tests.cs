@@ -136,8 +136,65 @@ public class ErrorTracingTests
         Assert.That(response["slug"].Value<string>(), Is.EqualTo("internal_error"));
     }
 
+    /// <summary>
+    /// The registered exception handler runs before the shared handler's pipeline, so it must keep
+    /// incrementing the sky_api_error counter that the sky-api canary analysis gates on.
+    /// </summary>
+    [Test]
+    public async Task UnhandledExceptionThroughStartupPipelineIncrementsErrorCounter()
+    {
+        using var host = FlipControllerCacheTests.CreateHost(out _);
+        using var client = host.GetTestClient();
+        client.DefaultRequestHeaders.Add("X-ClientId", "cache-regression-test"); // skips the redis rate limit
+        var errors = ErrorCounter();
+        var before = errors.Value;
+
+        using var response = await client.GetAsync("/api/errorprobe/unhandled");
+
+        Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.InternalServerError));
+        var body = JObject.Parse(await response.Content.ReadAsStringAsync());
+        Assert.That(body["slug"].Value<string>(), Is.EqualTo("internal_error"));
+        Assert.That(errors.Value, Is.EqualTo(before + 1));
+    }
+
+    /// <summary>User-facing validation errors keep their 400 response and are not counted as errors.</summary>
+    [Test]
+    public async Task CoflnetExceptionThroughStartupPipelineIsBadRequestWithoutErrorCount()
+    {
+        using var host = FlipControllerCacheTests.CreateHost(out _);
+        using var client = host.GetTestClient();
+        client.DefaultRequestHeaders.Add("X-ClientId", "cache-regression-test"); // skips the redis rate limit
+        var errors = ErrorCounter();
+        var before = errors.Value;
+
+        using var response = await client.GetAsync("/api/errorprobe/validation");
+
+        Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest));
+        var body = JObject.Parse(await response.Content.ReadAsStringAsync());
+        Assert.That(body["slug"].Value<string>(), Is.EqualTo("probe_invalid"));
+        Assert.That(errors.Value, Is.EqualTo(before));
+    }
+
+    // Registering the shared metric again returns the instance the shared ErrorHandler increments.
+    private static Prometheus.Counter ErrorCounter() =>
+        Prometheus.Metrics.CreateCounter("sky_api_error", "Counts the amount of error responses handed out");
+
     private sealed class CaptureProcessor(List<Activity> spans) : BaseProcessor<Activity>
     {
         public override void OnEnd(Activity activity) => spans.Add(activity);
     }
+}
+
+/// <summary>Throws on demand so the real Startup pipeline can be exercised.</summary>
+[Microsoft.AspNetCore.Mvc.ApiController]
+[Microsoft.AspNetCore.Mvc.Route("api/errorprobe")]
+public class ErrorProbeController : Microsoft.AspNetCore.Mvc.ControllerBase
+{
+    /// <summary>Throws a non-Coflnet exception.</summary>
+    [Microsoft.AspNetCore.Mvc.HttpGet("unhandled")]
+    public string Unhandled() => throw new InvalidOperationException("probe failure");
+
+    /// <summary>Throws a user-facing validation exception.</summary>
+    [Microsoft.AspNetCore.Mvc.HttpGet("validation")]
+    public string Validation() => throw new CoflnetException("probe_invalid", "probe message");
 }
