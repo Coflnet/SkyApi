@@ -59,6 +59,8 @@ public class GoogletokenService
             return await UserService.Instance.GetUserByEmail(email);
         }
         var tokenData = await ValidateToken(token);
+        if (tokenData.EmailVerified != true || string.IsNullOrWhiteSpace(tokenData.Email))
+            throw new CoflnetException("invalid_token", "Sign in with a Google account that has a verified email address.");
         try
         {
             return UserService.Instance.GetOrCreateUser(tokenData.Subject, tokenData.Email);
