@@ -465,12 +465,12 @@ public class PricesController : ControllerBase
 
                 var newItems = listedItems.Where(a => !activeUids.Contains(a.uid)).ToList();
                 newItemCount = newItems.Count;
-                ahListChecker.CheckItems(newItems.Take(24)
+                ahListChecker.CheckItems(newItems
                     .Select(a => new Item
                     {
                         Description = string.Join("\n", a.item.desc),
                         ItemName = a.item.auction.ItemName
-                    }), "sender: nbt", false);
+                    }), "sender: " + inventoryData.SenderContactId, false);
             }
             if (!string.IsNullOrWhiteSpace(inventoryData.SenderContactId))
                 logger.LogInformation("NBT request from {SenderId} contained {UuidItemCount} items with a UUID and {NewItemCount} new items",
