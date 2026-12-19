@@ -129,6 +129,13 @@ public class ResponseCacheLeakTests
         });
     }
 
+    [Test]
+    public void Mod_item_descriptions_vary_by_count()
+    {
+        var action = typeof(ModController).GetMethod(nameof(ModController.ItemDescription), [typeof(string), typeof(int)]);
+        Assert.That(action.GetCustomAttribute<ResponseCacheAttribute>().VaryByQueryKeys, Does.Contain("count"));
+    }
+
     /// <summary>The forge flips depend on the uuid, the cache key has to include it.</summary>
     [Test]
     public void Forge_flips_vary_by_uuid()
