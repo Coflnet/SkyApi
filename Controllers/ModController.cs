@@ -175,6 +175,7 @@ namespace Coflnet.Sky.Api.Controller
         /// Returns extra information for an item
         /// </summary>
         [Route("item/{uuid}")]
+        [ResponseCache(Duration = 1800, VaryByQueryKeys = new[] { "count" })]
         [Obsolete("Use /api/mod/description/modifications instead")]
         [HttpGet]
         public async Task<string> ItemDescription(string uuid, int count = 1)

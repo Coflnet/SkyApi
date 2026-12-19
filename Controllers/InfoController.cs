@@ -60,12 +60,11 @@ public class InfoController : ControllerBase
 
         try
         {
+            // Completed inference consumes quota even if the answer is withheld for review.
             var result = await chatService.ChatAsync(request, owner, quota?.Tier ?? "anonymous", traceId, cancellationToken);
             Activity.Current?.SetTag("ai.conversation_id", result.ConversationId);
             Activity.Current?.SetTag("ai.transcript_bytes", result.TranscriptBytes);
             Activity.Current?.SetTag("ai.requires_bug_report", result.RequiresBugReport);
-            if (result.RequiresBugReport)
-                HttpContext.Items[AiRateLimitFilter.RefundItemKey] = true;
             return Ok(new AiChatResponse
             {
                 Answer = result.Answer,
@@ -178,8 +177,6 @@ public class InfoController : ControllerBase
         {
             Message = prompt
         }, owner, quota?.Tier ?? "anonymous", traceId, cancellationToken);
-        if (result.RequiresBugReport)
-            HttpContext.Items[AiRateLimitFilter.RefundItemKey] = true;
         return result.Answer;
     }
 }
