@@ -4,10 +4,12 @@ using Coflnet.Sky.Api.Models.Notifications;
 using Coflnet.Sky.Api.Services;
 using Coflnet.Sky.Core;
 using Coflnet.Sky.EventBroker.Client.Api;
+using Coflnet.Sky.EventBroker.Client.Client;
 using Coflnet.Sky.EventBroker.Client.Model;
 using Coflnet.Sky.Sniper.Client.Model;
 using Coflnet.Sky.Subscriptions.Client.Api;
 using Coflnet.Sky.Subscriptions.Client.Model;
+using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Logging;
 
@@ -85,18 +87,23 @@ public class NotificationController : ControllerBase
     [Microsoft.AspNetCore.Authorization.Authorize]
     public async Task<PublicSubscription> AddSubscription(PublicSubscription subscription, [FromServices] PremiumTierService premiumTierService)
     {
-        var userId = await googletokenService.GetUserId(this);
-        var existing = await subscriptionsApi.SubscriptionsGetAsync(userId);
-        var count = existing.Count;
-        if (count >= 10 && !await premiumTierService.HasPremium(this))
+        var user = await googletokenService.GetUserWithToken(this);
+        int? limit = (await premiumTierService.GetTier(user)) switch
         {
-            throw new CoflnetException("subscription_limit_reached", "You have reached the limit of 10 subscriptions. Please upgrade to Premium to add more.");
-        }
-        if (count >= 3 && !await premiumTierService.HasStarterPremium(this))
+            "premium_plus" or "premium" => null,
+            "starter_premium" => 10,
+            _ => 3
+        };
+
+        try
         {
-            throw new CoflnetException("subscription_limit_reached", "You have reached the limit of 3 subscriptions. Please upgrade to (starter) Premium to add more.");
+            return await subscriptionsApi.SubscriptionsPostAsync(userId: user.Id.ToString(), publicSubscription: subscription, limit: limit);
         }
-        return await subscriptionsApi.SubscriptionsPostAsync(userId, subscription);
+        catch (ApiException error) when (limit.HasValue && error.ErrorCode == StatusCodes.Status409Conflict)
+        {
+            var upgrade = limit == 3 ? "(starter) Premium" : "Premium";
+            throw new CoflnetException("subscription_limit_reached", $"You have reached the limit of {limit} subscriptions. Please upgrade to {upgrade} to add more.");
+        }
     }
 
     /// <summary>
