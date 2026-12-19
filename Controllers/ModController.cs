@@ -5,8 +5,6 @@ using System.Threading.Tasks;
 using Coflnet.Sky.Core;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.EntityFrameworkCore;
-using Coflnet.Sky.PlayerName.Client.Api;
 using Coflnet.Sky.Commands.Shared;
 using Coflnet.Sky.Api.Models;
 using Coflnet.Sky.Api.Services;
@@ -27,51 +25,31 @@ namespace Coflnet.Sky.Api.Controller
     [ResponseCache(Duration = 1800, Location = ResponseCacheLocation.Any, NoStore = false)]
     public class ModController : ControllerBase
     {
-        private readonly HypixelContext db;
-        private readonly PricesService priceService;
-        private readonly IPlayerNameApi playerNamService;
         private readonly ModDescriptionService descriptionService;
-        private readonly FlipperService flipperService;
         private readonly SettingsService settingsService;
         private readonly GoogletokenService tokenService;
         private readonly AuctionConverter auctionConverter;
         private readonly ILogger<ModController> logger;
-        private readonly ItemDetails itemDetails;
 
         /// <summary>
         /// Creates a new instance of <see cref="ModController"/>
         /// </summary>
-        /// <param name="db"></param>
-        /// <param name="pricesService"></param>
-        /// <param name="flipperService"></param>
-        /// <param name="playerName"></param>
-        /// <param name="sniperApi"></param>
-    /// <param name="settingsService"></param>
+        /// <param name="descriptionService"></param>
+        /// <param name="settingsService"></param>
         /// <param name="tokenService"></param>
         /// <param name="logger"></param>
         /// <param name="auctionConverter"></param>
-        /// <param name="itemDetails"></param>
-        public ModController(HypixelContext db,
-                             PricesService pricesService,
-                             FlipperService flipperService,
-                             IPlayerNameApi playerName,
-                             ModDescriptionService sniperApi,
+        public ModController(ModDescriptionService descriptionService,
                              SettingsService settingsService,
                              GoogletokenService tokenService,
                              ILogger<ModController> logger,
-                             AuctionConverter auctionConverter,
-                             ItemDetails itemDetails)
+                             AuctionConverter auctionConverter)
         {
-            this.db = db;
-            priceService = pricesService;
-            playerNamService = playerName;
-            descriptionService = sniperApi;
-            this.flipperService = flipperService;
+            this.descriptionService = descriptionService;
             this.settingsService = settingsService;
             this.tokenService = tokenService;
             this.logger = logger;
             this.auctionConverter = auctionConverter;
-            this.itemDetails = itemDetails;
         }
 
         /// <summary>
@@ -172,35 +150,6 @@ namespace Coflnet.Sky.Api.Controller
         }
 
         /// <summary>
-        /// Returns extra information for an item
-        /// </summary>
-        [Route("item/{uuid}")]
-        [ResponseCache(Duration = 1800, VaryByQueryKeys = new[] { "count" })]
-        [Obsolete("Use /api/mod/description/modifications instead")]
-        [HttpGet]
-        public async Task<string> ItemDescription(string uuid, int count = 1)
-        {
-            if (uuid.Length < 32 && uuid.Length != 12)
-            {
-                if (itemDetails.GetItemIdForTag(uuid) == 0)
-                    throw new CoflnetException("invalid_id", "the passed id does not map to an item");
-                var median = await priceService.GetSumary(uuid, new Dictionary<string, string>());
-                return $"Median sell for {count} is {FormatPrice(median.Med)}";
-            }
-
-            var lookupId = NBT.UidToLong(uuid.Length == 12 ? uuid : uuid.Substring(24));
-            var key = DiHandler.GetService<NBT>().GetKeyId("uId");
-            var auctions = await db.Auctions.Where(a => a.NBTLookup.Where(l => l.KeyId == key && l.Value == lookupId).Any()).Include(a => a.Bids).OrderByDescending(a => a.End).ToListAsync();
-            var lastSell = auctions.Where(a => a.End < System.DateTime.Now).FirstOrDefault();
-            long med = await GetMedian(lastSell);
-            var playerName = await playerNamService.PlayerNameNameUuidGetAsync(lastSell.Bids.FirstOrDefault()?.Bidder);
-            if (lastSell == null)
-                return "Item has no recorded sell";
-            return $"Sold {auctions.Count} times\n"
-                + (lastSell == null ? "" : $"last sold for {FormatPrice(lastSell.HighestBidAmount)} to {playerName?.Trim('"')}")
-                + (auctions.Count == 0 ? "" : $"Median {FormatPrice(med)}");
-        }
-        /// <summary>
         /// Returns new descriptions for an array of items
         /// </summary>
         /// <param name="inventory">Inventory data. The nbt encoded, ziped, base64 encoded fullInventoryNbt</param>
@@ -217,8 +166,6 @@ namespace Coflnet.Sky.Api.Controller
             [FromHeader] string conId,
             [FromHeader] string uuid)
         {
-            //var name = await db.Players.Where(p => p.UuId == uuid).Select(p => p.Name).FirstOrDefaultAsync();
-
             SetDefaultIfNonePassed(inventory);
             return await descriptionService.GetDescriptions(inventory);
         }
@@ -328,19 +275,6 @@ namespace Coflnet.Sky.Api.Controller
                                             + "JZY3friqwDN9C4PjTdjDOZrMllv39fZhU6/b3U0bGq82dOf12A7EAJLSYzQJt9sOuHm53jso6/Xqa0sIFdGH3M/nJEFROckXXC7v+Dkuj/K8gBzXd2TnauWc37+snGPaxtIadkSr1D82G9vKOfuRZQ8gidsfWXYIn3XeHBqLWqUjmiVjYQ7LJ91SfWjah8edxUvLOYITd0Mnro+9iJQzTuDzYVbm2F+itjfvHJFks9XoHu0KpPTTpSWNAu/GrTDrdz65JW05uh7su8nP9u1g7RnpD/Md0/O+StJr2WXerJi8GXWHplg+6UTlRTdqQsJr8lbbUKxlK+rYfalrD0hJa2C2jZNayVx2IlOyoqZoLk2lMwTZDDsLcwlyK4GsillpZo+H/wWtGPPb8t93aADZBduhWS5kr0sSH1pJCLiWrArDhQktxxLMA+cn4dfrY4KZuaws8wVNdccrXNswDSyTB/v/E5JlNJJ56NAls4eElp9ipl2vHex12F2jsbfyE8iAtXSuwE2TdD+YDp4/I1sI6RzVQr1mdctbPeiTVq1a1C2j2KMpIJm8lw3ZkIe9ij+54Eai4kkcEnIyJ3mSzzmaqnI53seSJAPj4rWr+dO3Ly2Plg4lc+kKNXskW8FWfxqBvwlWe3/QaYOtDMG+hiOh096POsNC2B3uBp22segsC0CQXupPTUcUxuAzg//X5VGxG4FMFIgTi+7wcGGWOseddvPYsjvLztI9toiP2F7YWR6SsjFfqzQlswKksmScmBWIM3ZhZA7NY0ss89ayD37XGpqRGaQ+Dv4TkNLmWNvmRB/9iCTy5xtIJLmtCvwAWORnl1gkYUhjkgiuOBN1j0RPK1pTcA1YgvUDcL6ElC1/kbb7WQSArAqnaT2auGg6TfP6B2mnygBNZ49YAygaxtGUDYMR7bxgcTxMFmQ50g2x0xjRyitEBwgZyTxLeCEB/SLtcpxMQo/1J0nEkvSSXgPB/+ye6OyAW+jvBxfJrqhcjSHepgzROEcRT8PORooIFFoz8QyDkhoDNNmcrZP4cscs2+VavdfY02nCn2bYCDuyiniZEx1Z4WTkIg6pmscpbl4WVVWVZWFL9UfYkfktJLH7mknih5dJoihQntPAwH5gMhKjLlQBgO2TasIuniQu5W4pvYLpPiEsJ+6HgA92rdbbA+"
                                             + "LWs5pmoVynJdYVeVzxRtC8i2buAEwK0YqJmy24qgCQtTKymF1zVoKnVMHaNCOxhPhhat+wA5LNOiiYpU73kPTz6NlIrzEpA/O0MkIQBJaeQ5aa1WfdtHaxosbsLwWFXNB+TQ6X48nusx6prKD9fAdSQ/5q/YYXViAGOCVcMz2NllMeXIlEfnGxqE8Qy7AqbLusH6xRIbUxALYEOeT3ZZJ3CH9s7NXLJcgtL5HItxHVIWzWO2OM2HNUNYd9TvNEHuw5z3MIazyXcxxPcnns5HLaJcaoEXtWd4T8lmrmb18lw/9+jPFdeFhHx2wdOU6wnaK9XdcLBeMCO1tt8y9fI2e8CQ+LaDJJXkIXi3q9XrN7RGmvK+Xnsc/nfBlSflVCnJSXSc3Ky3N8zkWeIHs5x/WuVgP+lx+rBtwhqS+kvJCijDptgOPIkDrL/aDb3g0InAOdULolSI2Hh3xn2RpZ7Y5i2n2xEwGUi6Zg2t2BRaC/DSmAeMh37UPBbNAa8B8CvR9sLAED+qbQlvk7LefSlx2yu6YsIJ3vehUUFFQY9/65cWmJlZRlK6clsAfs2RUYPhk/olGVNpN3LRD/SKA9zsIzKeTRTiCNLEaQcEbZPqmcJRNaCUTU92jNLYLFf5ySLRxOWR1Oj5wtQY9WFmC8YZVLPZ1Az2kEy+"
                                             + "c8RZN5kZOQL3Cy6jtcHnuQpcuS4GmaqyB3e9n24jXYCpE/e82IfIcIYg2RtW80jf5B63ugYJKMjGMM+VmVAt65CjoOMWZTxGM9ckVACq/vpoVXVVmHUu/LWkwNM5niMzum9+OgedLJo3CMU+6XZm0Eq44DDJ9oRgca9JwQefjRl1dCtg/X79/WKqTk6q0Bq3hrt26sRu72vie6pTdydPYeGX8J4G5OVzIkZegzjFNcrGLX1TjRk0VOFn1AO0ETubziy66YyyFHWb8ofR8AToBfVhB3FOESyP2AeK0JruIKDuYEjdRp+HyOy7t5iVMF2KGPeV7M8X/gO7vucLQ029ag1m7y5M2T7pDEYFOwKt0BKd0ATV10ozJQK2to2WHQtZvH3agb1EqFsNauj2qV3cgqjYDSmlKtYkW1Ujiy0ni99Q2SN6n1ZvcMU/JmCEQhB4fJcfZuBFg6EALyj77vBsEmTtgwiUnNAgyqj2ekAErc4KNzBEAvFsuNRq3eWVkjYQdGDIoOPEQqo6xOWAlyN4P2S2zxJ+QVCtMo6bZRs3p63TZ29aJ9Vod3fBESOIfzJE3jgBK4nOOpiBN4Jy8KvOQpeP2Nivdyj2VicBte8MpCEvPxD33J8i3qyvp8lkRweBeFECc8iC0QC8gVBrAzlzIA4uRA8WIKXXOAEyCsmNZ+OXdVLXaT2A/687SO/MnFzHaT3NUD0GwSo5AtkTVBv7ltMeCDcda15ybRGLTT49fqpS/XzEG53qhZerVXKlfLNhA4ss6523uUl5AEhE0mt/eyIHNIQjzwNwFLno80T5WvMR9fmgS0a7TK19aBRHks0TCh7EjypcuT1U8aLB6+hvcq7m2+7v3ppltd8SWXuh9cuGoWgGN9eCnz0PiL183Slptl8MzVVWP+xT/+bXbVCKmCugvhj22Ac6YvSLGNOag2AN0XwiTxMqefzk5vOdJ7YgTcNMjgL+2U8kYKdfQGg1wxnr92I1mZml78pneG2etXBC1pnqJQxkkPRG4/MjS92ls8n14077OXQq4zb7lJmEyY//6Peytb/5wQuNU5s8vos5dPtmY3nzaaYHQGmFp2N73h1RNVpS+I8pyGNJ/cUEtc3pd8DjIcVxWEnKaI29/4ufzqCf35X8k8oLnOLQAA";
-        }
-
-
-        private async Task<long> GetMedian(SaveAuction lastSell)
-        {
-            var references = await flipperService.GetReferences(lastSell.Uuid);
-            var med = references.OrderByDescending(r => r.HighestBidAmount).Skip(references.Count / 2).FirstOrDefault()?.HighestBidAmount ?? 0;
-            return med;
-        }
-
-        private static string FormatPrice(long price)
-        {
-            return string.Format("{0:n0}", price);
         }
     }
 }
