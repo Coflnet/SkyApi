@@ -2,10 +2,9 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Net.Http;
-using System.Net.Http.Json;
 using System.Threading;
 using System.Threading.Tasks;
+using Coflnet.Sky.Bazaar.Client.Api;
 using Coflnet.Sky.Commands.Shared;
 using MinionProduction = Coflnet.Sky.Core.MinionProduction;
 using Coflnet.Sky.Core.Services;
@@ -30,7 +29,7 @@ public class MinionMarketService
     public static readonly TimeSpan WaitTimeout = TimeSpan.FromSeconds(5);
 
     private readonly Func<IEnumerable<MinionService.Minion>> minions;
-    private readonly IHttpClientFactory clients;
+    private readonly IBazaarApi bazaar;
     private readonly ISniperApi sniper;
     private readonly IHypixelItemStore items;
     private readonly MinionCompactionService compaction;
@@ -40,18 +39,18 @@ public class MinionMarketService
     private readonly TimeSpan waitTimeout;
 
     /// <summary>Creates a new instance of <see cref="MinionMarketService"/></summary>
-    public MinionMarketService(MinionService minions, IHttpClientFactory clients, ISniperApi sniper, IHypixelItemStore items,
+    public MinionMarketService(MinionService minions, IBazaarApi bazaar, ISniperApi sniper, IHypixelItemStore items,
         MinionCompactionService compaction, TimeProvider time)
-        : this(() => minions.MinionData.Values, clients, sniper, items, compaction, time, null)
+        : this(() => minions.MinionData.Values, bazaar, sniper, items, compaction, time, null)
     {
     }
 
-    internal MinionMarketService(Func<IEnumerable<MinionService.Minion>> minions, IHttpClientFactory clients, ISniperApi sniper, IHypixelItemStore items,
+    internal MinionMarketService(Func<IEnumerable<MinionService.Minion>> minions, IBazaarApi bazaar, ISniperApi sniper, IHypixelItemStore items,
         MinionCompactionService compaction, TimeProvider time, TimeSpan? waitTimeout)
     {
         this.waitTimeout = waitTimeout ?? WaitTimeout;
         this.minions = minions;
-        this.clients = clients;
+        this.bazaar = bazaar;
         this.sniper = sniper;
         this.items = items;
         this.compaction = compaction;
@@ -114,10 +113,10 @@ public class MinionMarketService
 
     private async Task<MinionMarket> Load()
     {
-        using var bazaar = clients.CreateClient("BazaarOrders");
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
         var sniped = sniper.ApiSniperPricesCleanGetAsync();
         var itemList = items.GetItemsAsync();
-        var quotes = await bazaar.GetFromJsonAsync<List<BazaarQuote>>("api/Bazaar/prices/live");
+        var quotes = await bazaar.GetLivePricesAsync(cancellationToken: timeout.Token);
         if (quotes is not { Count: > 0 })
             throw new InvalidOperationException("the Bazaar live price snapshot is empty");
         var prices = new Dictionary<string, MinionItemPrice>();
@@ -168,6 +167,4 @@ public class MinionMarketService
     private record State(Snapshot? Snapshot, DateTimeOffset FailedUntil, Exception? Failure);
 
     private record Snapshot(MinionMarket Market, MinionSetupEvaluator Evaluator, DateTimeOffset ReadAt);
-
-    private record BazaarQuote(string ProductId, double BuyPrice, double SellPrice);
 }

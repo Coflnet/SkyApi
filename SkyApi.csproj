@@ -10,6 +10,7 @@
   </PropertyGroup>
 
   <ItemGroup>
+    <PackageReference Include="Coflnet.Sky.Bazaar.Client" Version="0.12.0" />
     <PackageReference Include="Coflnet.Core" Version="0.7.9" />
     <ProjectReference Include="../dev/hypixel.csproj" />
     <ProjectReference Include="../SkyBackendForFrontend/SkyBackendForFrontend.csproj" />

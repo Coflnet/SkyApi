@@ -2,11 +2,11 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
-using System.Net;
-using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using AwesomeAssertions;
+using Coflnet.Sky.Bazaar.Client.Api;
+using Coflnet.Sky.Bazaar.Client.Model;
 using Coflnet.Sky.Commands.Shared;
 using Coflnet.Sky.Core.Services;
 using Coflnet.Sky.Crafts.Client.Api;
@@ -25,15 +25,14 @@ public class MinionMarketServiceTests
         public override DateTimeOffset GetUtcNow() => Now;
     }
 
-    private IHttpClientFactory clients = null!;
+    private Mock<IBazaarApi> bazaar = null!;
     private Mock<ISniperApi> sniper = null!;
     private ManualTime time = null!;
     private MinionMarketService service = null!;
     private int bazaarCalls;
     private bool bazaarFails;
     private TaskCompletionSource? bazaarGate;
-    private string? bazaarRequestPath;
-    private string bazaarPrices = null!;
+    private List<ItemPrice> bazaarPrices = null!;
 
     [SetUp]
     public void Setup()
@@ -41,16 +40,16 @@ public class MinionMarketServiceTests
         bazaarCalls = 0;
         bazaarFails = false;
         bazaarGate = null;
-        bazaarPrices = """[{"productId":"COAL","buyPrice":5,"sellPrice":4}]""";
-        clients = BazaarClient(async request =>
+        bazaarPrices = [new() { ProductId = "COAL", BuyPrice = 5, SellPrice = 4 }];
+        bazaar = new Mock<IBazaarApi>();
+        bazaar.Setup(b => b.GetLivePricesAsync(It.IsAny<int>(), It.IsAny<CancellationToken>())).Returns(async () =>
         {
             Interlocked.Increment(ref bazaarCalls);
-            bazaarRequestPath = request.RequestUri!.PathAndQuery;
             if (bazaarGate != null)
                 await bazaarGate.Task;
-            return bazaarFails
-                ? new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)
-                : new HttpResponseMessage(HttpStatusCode.OK) { Content = new StringContent(bazaarPrices) };
+            if (bazaarFails)
+                throw new InvalidOperationException("bazaar down");
+            return bazaarPrices;
         });
         sniper = new Mock<ISniperApi>();
         sniper.Setup(s => s.ApiSniperPricesCleanGetAsync(It.IsAny<int>(), It.IsAny<CancellationToken>())).ReturnsAsync(new Dictionary<string, long>());
@@ -63,45 +62,37 @@ public class MinionMarketServiceTests
         var items = new Mock<IHypixelItemStore>();
         items.Setup(i => i.GetItemsAsync()).ReturnsAsync(catalog ?? new Dictionary<string, Item>());
         var compaction = new MinionCompactionService(new Mock<ICraftsApi>().Object, NullLogger<MinionCompactionService>.Instance);
-        return new MinionMarketService(() => [], clients, sniper.Object, items.Object, compaction, time, waitTimeout);
+        return new MinionMarketService(() => [], bazaar.Object, sniper.Object, items.Object, compaction, time, waitTimeout);
     }
 
     internal static MinionMarketService Failing()
     {
-        var clients = BazaarClient(_ => Task.FromResult(new HttpResponseMessage(HttpStatusCode.ServiceUnavailable)));
+        var bazaar = new Mock<IBazaarApi>();
+        bazaar.Setup(b => b.GetLivePricesAsync(It.IsAny<int>(), It.IsAny<CancellationToken>())).ThrowsAsync(new InvalidOperationException("bazaar down"));
         var sniper = new Mock<ISniperApi>();
         sniper.Setup(s => s.ApiSniperPricesCleanGetAsync(It.IsAny<int>(), It.IsAny<CancellationToken>())).ReturnsAsync(new Dictionary<string, long>());
         var items = new Mock<IHypixelItemStore>();
         items.Setup(i => i.GetItemsAsync()).ReturnsAsync(new Dictionary<string, Coflnet.Sky.Core.Services.Item>());
         var compaction = new MinionCompactionService(new Mock<ICraftsApi>().Object, NullLogger<MinionCompactionService>.Instance);
-        return new MinionMarketService(() => [], clients, sniper.Object, items.Object, compaction, TimeProvider.System, null);
+        return new MinionMarketService(() => [], bazaar.Object, sniper.Object, items.Object, compaction, TimeProvider.System, null);
     }
 
-    private static IHttpClientFactory BazaarClient(Func<HttpRequestMessage, Task<HttpResponseMessage>> send)
+    [Test]
+    public void EmptyLiveBookIsUnavailable()
     {
-        var factory = new Mock<IHttpClientFactory>();
-        factory.Setup(f => f.CreateClient("BazaarOrders")).Returns(() =>
-            new HttpClient(new BazaarHandler(send)) { BaseAddress = new Uri("http://bazaar.test/") });
-        return factory.Object;
-    }
-
-    private sealed class BazaarHandler(Func<HttpRequestMessage, Task<HttpResponseMessage>> send) : HttpMessageHandler
-    {
-        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken) => send(request);
+        bazaarPrices.Clear();
+        Assert.ThrowsAsync<MinionMarketUnavailableException>(() => service.Get());
     }
 
     [Test]
     public async Task LiveBulkPricesKeepEmptyAskAndCoverUpgradeOutputs()
     {
-        bazaarPrices = """
-            [{"productId":"ENCHANTED_EGG","buyPrice":0,"sellPrice":4}, {"productId":"DIAMOND","buyPrice":5,"sellPrice":4}]
-            """;
+        bazaarPrices = [new() { ProductId = "ENCHANTED_EGG", SellPrice = 4 }, new() { ProductId = "DIAMOND", BuyPrice = 5, SellPrice = 4 }];
         sniper.Setup(s => s.ApiSniperPricesCleanGetAsync(It.IsAny<int>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new Dictionary<string, long> { ["ENCHANTED_EGG"] = 6, ["SUPER_COMPACTOR_3000"] = 8, ["EVERBURNING_FLAME"] = 9 });
 
         var prices = (await service.Get()).Market.Prices;
 
-        bazaarRequestPath.Should().Be("/api/Bazaar/prices/live");
         bazaarCalls.Should().Be(1);
         prices["ENCHANTED_EGG"].Should().Be(new MinionItemPrice(0, 4));
         prices["DIAMOND"].Should().Be(new MinionItemPrice(5, 4));
