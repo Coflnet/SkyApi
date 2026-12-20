@@ -37,7 +37,7 @@ public class ErrorTracingTests
         using var host = FlipControllerCacheTests.CreateHost(out _, builder => builder.ConfigureTestServices(services =>
         {
             services.AddControllers().AddControllersAsServices();
-            services.AddSingleton(new ModController(null, null, null, null, null, null, null, null, null, null));
+            services.AddSingleton(ModControllerTests.CreateController());
         }));
         using var client = host.GetTestClient();
         client.DefaultRequestHeaders.Add("X-ClientId", "cache-regression-test");

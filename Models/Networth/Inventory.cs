@@ -75,10 +75,51 @@ public class Member
     /// <summary>Gets or sets the inventory.</summary>
     [JsonPropertyName("inventory")]
     public Inventory inventory { get; set; }
+    /// <summary>Shared storage such as the carnival mask inventory.</summary>
+    [JsonPropertyName("shared_inventory")]
+    public SharedInventory shared_inventory { get; set; }
+    /// <summary>Stored armor and equipment sets.</summary>
+    [JsonPropertyName("loadout")]
+    public ProfileLoadout loadout { get; set; }
+    /// <summary>Hunting shards held by the player.</summary>
+    [JsonPropertyName("shards")]
+    public ShardInventory shards { get; set; }
     /// <summary>Gets or sets the currencies.</summary>
     [JsonPropertyName("currencies")]
     public Currencies currencies { get; set; }
 
+}
+
+/// <summary>Storage shared between profiles.</summary>
+public class SharedInventory
+{
+    /// <summary>Stored carnival masks.</summary>
+    public InventoryElem carnival_mask_inventory_contents { get; set; }
+}
+
+/// <summary>Numbered gear sets mixed with the numeric equipped_set marker.</summary>
+public class ProfileLoadout
+{
+    /// <summary>Armor sets.</summary>
+    public Dictionary<string, object> armor { get; set; }
+    /// <summary>Equipment sets.</summary>
+    public Dictionary<string, object> equipment { get; set; }
+}
+
+/// <summary>Hunting shard inventory.</summary>
+public class ShardInventory
+{
+    /// <summary>Current holdings by shard type.</summary>
+    public List<OwnedShard> owned { get; set; }
+}
+
+/// <summary>A shard balance, excluding lifetime captures.</summary>
+public class OwnedShard
+{
+    /// <summary>Bazaar product suffix.</summary>
+    public string type { get; set; }
+    /// <summary>Available quantity.</summary>
+    public int amount_owned { get; set; }
 }
 
 /// <summary>Represents currency balances.</summary>
@@ -167,6 +208,10 @@ public class Inventory
 /// <summary>Represents a bag contents.</summary>
 public class BagContents
 {
+    /// <summary>The sacks themselves, separate from the items stored in them.</summary>
+    [JsonPropertyName("sacks_bag")]
+    public InventoryElem sacks_bag { get; set; }
+
     /// <summary>Gets or sets the potion bag.</summary>
     [JsonPropertyName("potion_bag")]
     public InventoryElem potion_bag { get; set; }
