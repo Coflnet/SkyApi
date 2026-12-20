@@ -1,14 +1,21 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Net;
+using System.Threading;
 using System.Threading.Tasks;
 using Coflnet.Sky.Api.Services;
 using Coflnet.Sky.Commands.Shared;
 using Coflnet.Sky.Core;
 using Coflnet.Sky.Items.Client.Api;
+using Microsoft.AspNetCore.Builder;
+using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.TestHost;
 using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Hosting;
 using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
 using NUnit.Framework;
@@ -18,6 +25,51 @@ namespace Coflnet.Sky.Api.Controller;
 #pragma warning disable CS1591
 public class PricesControllerTests
 {
+    [TestCase(null, 1)]
+    [TestCase("1", 1)]
+    [TestCase("71681", 71_681)]
+    [TestCase("2147483647", int.MaxValue)]
+    [TestCase("2147483648", null)]
+    [TestCase("0", 0)]
+    [TestCase("-1", null)]
+    public async Task CurrentPriceBindsAndValidatesQuantity(string count, int? expectedCount)
+    {
+        var items = new Mock<IItemsApi>();
+        items.Setup(api => api.ItemsBazaarTagsGetAsync(0, It.IsAny<CancellationToken>())).ReturnsAsync([]);
+        var prices = new QuantityPricesService(items.Object);
+        using var host = await new HostBuilder().ConfigureWebHost(web => web.UseTestServer()
+            .ConfigureServices(services =>
+            {
+                services.AddResponseCaching();
+                services.AddControllers().AddApplicationPart(typeof(PricesController).Assembly).AddControllersAsServices();
+                services.AddTransient(_ => new PricesController(prices, null, null, null, null, null, null, null, null, null));
+            })
+            .Configure(app =>
+            {
+                app.UseRouting();
+                app.UseResponseCaching();
+                app.UseEndpoints(endpoints => endpoints.MapControllers());
+            })).StartAsync();
+        using var client = host.GetTestClient();
+        using var response = await client.GetAsync("/api/item/price/PAPER/current" + (count == null ? "" : $"?count={count}"));
+
+        Assert.That(response.StatusCode, Is.EqualTo(expectedCount.HasValue ? HttpStatusCode.OK : HttpStatusCode.BadRequest));
+        Assert.That(prices.RequestedCount, Is.EqualTo(expectedCount));
+    }
+
+    private sealed class QuantityPricesService(IItemsApi items) : PricesService(null, null, items, null)
+    {
+        public int? RequestedCount { get; private set; }
+
+        protected override int ResolveItemId(string itemTag, bool forceget = true) => 1;
+
+        protected override Task<List<SaveAuction>> LoadLowestBins(int itemId, int count, TimeSpan? minListedFor)
+        {
+            RequestedCount = count;
+            return Task.FromResult(new List<SaveAuction> { new() { StartingBid = 1, Count = 1 } });
+        }
+    }
+
     [TestCase("569774104c85", "569774104c85")]
     [TestCase("3b49ada2-3f4a-4aea-874b-e308b5733897", "e308b5733897")]
     public void TryGetItemUid_ExtractsLastTwelveHexCharacters(string itemUuid, string expectedUid)

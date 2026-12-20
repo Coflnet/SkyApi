@@ -10,7 +10,6 @@ using Coflnet.Sky.PlayerName;
 using Coflnet.Sky.Core;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.EntityFrameworkCore;
 using Newtonsoft.Json;
 
 namespace Coflnet.Sky.Api.Controller;
@@ -50,14 +49,11 @@ public class TierSlotsController(GoogletokenService tokens, ITierSlotsApi slots,
     {
         var response = await slots.ApiTierSlotsOwnerOwnerIdGetWithHttpInfoAsync(await tokens.GetUserId(this));
         var owned = ParseOwnedSlots(response.RawContent);
-        var recipientIds = owned.Select(s => int.TryParse(s.AssignedUserId, out var id) ? id : 0).ToList();
-        using var context = new HypixelContext();
-        var emails = await context.Users.Where(u => recipientIds.Contains(u.Id)).ToDictionaryAsync(u => u.Id.ToString(), u => u.Email);
         var uuids = owned.Select(s => s.MinecraftUuid).Where(uuid => !string.IsNullOrEmpty(uuid)).Distinct().ToList();
         var minecraftNames = uuids.Count == 0 ? new Dictionary<string, string>() : await names.GetNames(uuids);
-        return owned.Select(slot => slot with {
-            RecipientEmail = emails.GetValueOrDefault(slot.AssignedUserId ?? ""),
-            MinecraftName = minecraftNames.GetValueOrDefault(slot.MinecraftUuid ?? "") }).ToList();
+        return owned.Select(slot => slot.MinecraftUuid is { Length: > 0 } uuid
+            ? slot with { MinecraftName = minecraftNames.GetValueOrDefault(uuid) }
+            : slot).ToList();
     }
 
     // Comparing an email with a Minecraft account would reveal whether both belong to the same account.
@@ -83,7 +79,13 @@ public class TierSlotsController(GoogletokenService tokens, ITierSlotsApi slots,
     }
 
     // The Payments client model does not yet include the owner's subscription ID.
-    internal static List<OwnedTierSlot> ParseOwnedSlots(string json) => JsonConvert.DeserializeObject<List<OwnedTierSlot>>(json);
+    private record PaymentSlot(string Id, string Tier, DateTime Expires, string AssignedUserId,
+        string MinecraftUuid, long Version, string SubscriptionId);
+
+    internal static List<OwnedTierSlot> ParseOwnedSlots(string json) => JsonConvert.DeserializeObject<List<PaymentSlot>>(json)
+        .Select(slot => new OwnedTierSlot(slot.Id, slot.Tier, slot.Expires,
+            !string.IsNullOrWhiteSpace(slot.AssignedUserId) || !string.IsNullOrWhiteSpace(slot.MinecraftUuid),
+            slot.MinecraftUuid, slot.Version, null, slot.SubscriptionId)).ToList();
 
     [HttpGet("assigned")]
     public async Task<List<TierSlotAccess>> GetAssigned() => await slots.ApiTierSlotsAccessGetAsync(await tokens.GetUserId(this));
@@ -137,8 +139,13 @@ public class TierSlotsController(GoogletokenService tokens, ITierSlotsApi slots,
 }
 
 // CockroachDB slot IDs can exceed JavaScript's safe integer range.
-public record OwnedTierSlot(string Id, string Tier, DateTime Expires, string AssignedUserId,
-    string MinecraftUuid, long Version, string RecipientEmail, string MinecraftName, string SubscriptionId);
+public record OwnedTierSlot(string Id, string Tier, DateTime Expires, [property: Required] bool Assigned,
+    string MinecraftUuid, long Version, string MinecraftName, string SubscriptionId)
+{
+    // Keep the response fields for older clients without exposing private recipient details.
+    public string AssignedUserId => null;
+    public string RecipientEmail => null;
+}
 
 public class SlotRecipient
 {
