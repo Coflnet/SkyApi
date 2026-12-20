@@ -138,6 +138,16 @@ public class MinionSetupEvaluatorTests
         Evaluate(new MinionSetupEvaluator([coal], Market(("COAL", 5, 4))), setup).Options.Should().NotContain(o => o.Kind == "tier");
     }
 
+    [TestCase("FISHING_GENERATOR_2")]
+    [TestCase("COD_GENERATOR_2")]
+    public void CodTierUpgradeUsesTheCurrentTag(string generatorTag)
+    {
+        var cod = Minion("Cod Minion", "Fishing", "RAW_FISH", 1, tiers: 3) with { Storage = [64, 64, 192] };
+        var evaluator = new MinionSetupEvaluator([cod], Market(("RAW_FISH", 5, 4)));
+
+        Evaluate(evaluator, Setup(generatorTag)).Options.Single(o => o.Kind == "tier").Tag.Should().Be("COD_GENERATOR_3");
+    }
+
     [TestCase(64, 64 * 28 / 10800d)]
     [TestCase(1600, 3 + (1600 * 28 - 3 * 10800) / 3600d)]
     public void FillTimeAccountsForCatalystBurningFirst(int storage, double hours)
