@@ -22,14 +22,8 @@ public class InfoControllerTests
     [TestCase(false)]
     public async Task CompletedAnswerStillUsesQuotaWhenMarkedForReview(bool legacy)
     {
-        var config = new ConfigurationManager { ["DEEPSEEK_API_KEY"] = "test" };
-        var db = new Mock<IDatabase>();
-        db.Setup(d => d.LockTakeAsync(It.IsAny<RedisKey>(), It.IsAny<RedisValue>(), It.IsAny<TimeSpan>(), CommandFlags.None)).ReturnsAsync(true);
-        var redis = Mock.Of<IConnectionMultiplexer>(r => r.GetDatabase(-1, null) == db.Object);
         using var http = new HttpClient(new ReviewResponse());
-        var factory = Mock.Of<IHttpClientFactory>(f => f.CreateClient("") == http);
-        var service = new DeepSeekChatService(config, factory, null, null, null,
-            new AiConversationStore(redis, config), NullLogger<DeepSeekChatService>.Instance);
+        var service = ChatService(http, canStart: true);
         var controller = new InfoController { ControllerContext = new() { HttpContext = new DefaultHttpContext() } };
 
 #pragma warning disable CS0618
@@ -44,10 +38,33 @@ public class InfoControllerTests
         Assert.That(controller.HttpContext.Items.ContainsKey(AiRateLimitFilter.RefundItemKey), Is.False);
     }
 
+    [Test]
+    public async Task BusyConversationRefundsQuotaBeforeInference()
+    {
+        using var http = new HttpClient(new ReviewResponse());
+        var controller = new InfoController { ControllerContext = new() { HttpContext = new DefaultHttpContext() } };
+
+        var response = await controller.Chat(new AiChatRequest { Message = "hello" }, ChatService(http, canStart: false), default);
+
+        Assert.That(response.Result, Is.TypeOf<ConflictObjectResult>());
+        Assert.That(controller.HttpContext.Items[AiRateLimitFilter.RefundItemKey], Is.True);
+    }
+
+    private static DeepSeekChatService ChatService(HttpClient http, bool canStart)
+    {
+        var config = new ConfigurationManager { ["DEEPSEEK_API_KEY"] = "test" };
+        var db = new Mock<IDatabase>();
+        db.Setup(d => d.LockTakeAsync(It.IsAny<RedisKey>(), It.IsAny<RedisValue>(), It.IsAny<TimeSpan>(), CommandFlags.None)).ReturnsAsync(canStart);
+        var redis = Mock.Of<IConnectionMultiplexer>(r => r.GetDatabase(-1, null) == db.Object);
+        var factory = Mock.Of<IHttpClientFactory>(f => f.CreateClient("") == http);
+        return new DeepSeekChatService(config, factory, null, null, null,
+            new AiConversationStore(redis, config), NullLogger<DeepSeekChatService>.Instance);
+    }
+
     private sealed class ReviewResponse : HttpMessageHandler
     {
         protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) =>
-            Task.FromResult(new HttpResponseMessage { Content = new StringContent("""{"choices":[{"message":{"role":"assistant","content":"?"}}]}""") });
+            Task.FromResult(new HttpResponseMessage { Content = new StringContent("""{"choices":[{"message":{"role":"assistant","content":"..."}}]}""") });
     }
 }
 #pragma warning restore CS1591
