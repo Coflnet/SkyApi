@@ -30,7 +30,7 @@ public class PricesControllerTests
     [TestCase("71681", 71_681)]
     [TestCase("2147483647", int.MaxValue)]
     [TestCase("2147483648", null)]
-    [TestCase("0", null)]
+    [TestCase("0", 0)]
     [TestCase("-1", null)]
     public async Task CurrentPriceBindsAndValidatesQuantity(string count, int? expectedCount)
     {

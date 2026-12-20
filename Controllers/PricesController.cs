@@ -115,14 +115,14 @@ public class PricesController : ControllerBase
     /// Gets the current (latest known) price for an item and available quantity, supports items from bazaar and ah
     /// </summary>
     /// <param name="itemTag">The tag of the item</param>
-    /// <param name="count">How many items to include in the price (minimum 1, default 1)</param>
+    /// <param name="count">How many items to include in the price (minimum 0, default 1)</param>
     /// <param name="minAgeSeconds">Ignore auction house listings younger than this many seconds (0 to 3600, default 0), freshly listed underpriced auctions are sniped within seconds. Ignored for bazaar items</param>
     /// <returns>The current buy and cost (for how much given count could be sold) and how many items are available for purchase</returns>
     [Route("item/price/{itemTag}/current")]
     [HttpGet]
     [ResponseCache(Duration = 180, Location = ResponseCacheLocation.Any, NoStore = false, VaryByQueryKeys = new string[] { "count", "minAgeSeconds" })]
     public async Task<CurrentPrice> GetCurrentPrice(string itemTag,
-        [Range(1, int.MaxValue)] int count = 1, int minAgeSeconds = 0)
+        [Range(0, int.MaxValue)] int count = 1, int minAgeSeconds = 0)
     {
         return await priceService.GetCurrentPrice(itemTag, count, ClampMinAge(minAgeSeconds));
     }
