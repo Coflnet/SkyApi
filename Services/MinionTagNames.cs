@@ -32,6 +32,8 @@ public static partial class MinionTagNames
         if (match == null || !match.Success)
             return false;
         type = match.Groups["type"].Value.ToUpperInvariant();
+        if (type == "FISHING")
+            type = "COD";
         if (match.Groups["tier"].Success)
             tier = int.Parse(match.Groups["tier"].Value, CultureInfo.InvariantCulture); // at most two digits
         return true;

@@ -32,6 +32,7 @@ public class MinionMarketServiceTests
     private int bazaarCalls;
     private bool bazaarFails;
     private TaskCompletionSource? bazaarGate;
+    private List<ItemPrice> bazaarPrices = null!;
 
     [SetUp]
     public void Setup()
@@ -39,15 +40,16 @@ public class MinionMarketServiceTests
         bazaarCalls = 0;
         bazaarFails = false;
         bazaarGate = null;
+        bazaarPrices = [new() { ProductId = "COAL", BuyPrice = 5, SellPrice = 4 }];
         bazaar = new Mock<IBazaarApi>();
-        bazaar.Setup(b => b.GetAllPricesAsync(It.IsAny<int>(), It.IsAny<CancellationToken>())).Returns(() =>
+        bazaar.Setup(b => b.GetLivePricesAsync(It.IsAny<int>(), It.IsAny<CancellationToken>())).Returns(async () =>
         {
             Interlocked.Increment(ref bazaarCalls);
             if (bazaarGate != null)
-                return bazaarGate.Task.ContinueWith(_ => new List<ItemPrice> { new() { ProductId = "COAL", BuyPrice = 5, SellPrice = 4 } });
-            return bazaarFails
-                ? Task.FromException<List<ItemPrice>>(new InvalidOperationException("bazaar down"))
-                : Task.FromResult(new List<ItemPrice> { new() { ProductId = "COAL", BuyPrice = 5, SellPrice = 4 } });
+                await bazaarGate.Task;
+            if (bazaarFails)
+                throw new InvalidOperationException("bazaar down");
+            return bazaarPrices;
         });
         sniper = new Mock<ISniperApi>();
         sniper.Setup(s => s.ApiSniperPricesCleanGetAsync(It.IsAny<int>(), It.IsAny<CancellationToken>())).ReturnsAsync(new Dictionary<string, long>());
@@ -66,7 +68,7 @@ public class MinionMarketServiceTests
     internal static MinionMarketService Failing()
     {
         var bazaar = new Mock<IBazaarApi>();
-        bazaar.Setup(b => b.GetAllPricesAsync(It.IsAny<int>(), It.IsAny<CancellationToken>())).ThrowsAsync(new InvalidOperationException("bazaar down"));
+        bazaar.Setup(b => b.GetLivePricesAsync(It.IsAny<int>(), It.IsAny<CancellationToken>())).ThrowsAsync(new InvalidOperationException("bazaar down"));
         var sniper = new Mock<ISniperApi>();
         sniper.Setup(s => s.ApiSniperPricesCleanGetAsync(It.IsAny<int>(), It.IsAny<CancellationToken>())).ReturnsAsync(new Dictionary<string, long>());
         var items = new Mock<IHypixelItemStore>();
@@ -76,21 +78,65 @@ public class MinionMarketServiceTests
     }
 
     [Test]
+    public void EmptyLiveBookIsUnavailable()
+    {
+        bazaarPrices.Clear();
+        Assert.ThrowsAsync<MinionMarketUnavailableException>(() => service.Get());
+    }
+
+    [Test]
+    public async Task LiveBulkPricesKeepEmptyAskAndCoverUpgradeOutputs()
+    {
+        bazaarPrices = [new() { ProductId = "ENCHANTED_EGG", SellPrice = 4 }, new() { ProductId = "DIAMOND", BuyPrice = 5, SellPrice = 4 }];
+        sniper.Setup(s => s.ApiSniperPricesCleanGetAsync(It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Dictionary<string, long> { ["ENCHANTED_EGG"] = 6, ["SUPER_COMPACTOR_3000"] = 8, ["EVERBURNING_FLAME"] = 9 });
+
+        var prices = (await service.Get()).Market.Prices;
+
+        bazaarCalls.Should().Be(1);
+        prices["ENCHANTED_EGG"].Should().Be(new MinionItemPrice(0, 4));
+        prices["DIAMOND"].Should().Be(new MinionItemPrice(5, 4));
+        prices.Should().NotContainKey("SUPER_COMPACTOR_3000");
+        prices["EVERBURNING_FLAME"].Should().Be(new MinionItemPrice(9, 9));
+    }
+
+    [Test]
     public async Task CompactionIncludesNpcOnlyOutputsWithoutInventingMarketOffers()
     {
         var item = System.Text.Json.JsonSerializer.Deserialize<Item>("""{"npc_sell_price":1}""")!;
-        var source = Create(null, new() { ["VERY_CRUDE_GABAGOOL"] = item, ["OTHER"] = item });
+        var source = Create(null, new() { ["VERY_CRUDE_GABAGOOL"] = item, ["DIAMOND"] = item, ["OTHER"] = item });
         var prices = (await source.Get()).Market.Prices;
         prices["VERY_CRUDE_GABAGOOL"].Should().Be(new MinionItemPrice(0, 0, 1));
+        prices["DIAMOND"].Should().Be(new MinionItemPrice(0, 0, 1));
         prices.Should().NotContainKey("OTHER");
+    }
+
+    [Test]
+    public async Task CompactionConvertsTheSnowBlockRecipeToTheActualHarvestedUnit()
+    {
+        var crafts = new Mock<ICraftsApi>();
+        const string stack = "SNOW_BLOCK:32";
+        crafts.Setup(c => c.GetRecipeAsync("ENCHANTED_SNOW_BLOCK", It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Coflnet.Sky.Crafts.Client.Model.Recipe(a2: stack, b1: stack, b2: stack, b3: stack, c2: stack));
+        var compact = new MinionCompactionService(crafts.Object, NullLogger<MinionCompactionService>.Instance);
+        var steps = await compact.GetAsync(["SNOW_BALL"], ["ENCHANTED_SNOW_BLOCK"]);
+        steps["SNOW_BALL"].Should().Be(new MinionCompaction("ENCHANTED_SNOW_BLOCK", 640));
     }
 
     [TestCase("ENCHANTED_WATER_LILY", true)]
     [TestCase("CONDENSED_WATER_LILY", true)]
     [TestCase("COMPACTED_MOONFLOWER", true)]
+    [TestCase("COMPACTED_WILD_ROSE", true)]
     [TestCase("COMPACTED_SUNFLOWER", true)]
     [TestCase("CONCENTRATED_STONE", true)]
     [TestCase("VERY_CRUDE_GABAGOOL", true)]
+    [TestCase("HEMOGLASS", true)]
+    [TestCase("SOULFLOW", true)]
+    [TestCase("ABSOLUTE_ENDER_PEARL", true)]
+    [TestCase("SUPER_EGG", true)]
+    [TestCase("WHIPPED_MAGMA_CREAM", true)]
+    [TestCase("BOX_OF_SEEDS", true)]
+    [TestCase("POLISHED_PUMPKIN", true)]
     [TestCase("FUEL_GABAGOOL", false)]
     public void CompactionCandidatesIncludeKnownOutputs(string tag, bool expected)
         => MinionMarketService.IsCompactionCandidate(tag).Should().Be(expected);

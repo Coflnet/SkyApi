@@ -6,6 +6,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Coflnet.Sky.Bazaar.Client.Api;
 using Coflnet.Sky.Commands.Shared;
+using MinionProduction = Coflnet.Sky.Core.MinionProduction;
 using Coflnet.Sky.Core.Services;
 using Coflnet.Sky.Sniper.Client.Api;
 
@@ -112,15 +113,22 @@ public class MinionMarketService
 
     private async Task<MinionMarket> Load()
     {
+        using var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(3));
         var sniped = sniper.ApiSniperPricesCleanGetAsync();
         var itemList = items.GetItemsAsync();
+        var quotes = await bazaar.GetLivePricesAsync(cancellationToken: timeout.Token);
+        if (quotes is not { Count: > 0 })
+            throw new InvalidOperationException("the Bazaar live price snapshot is empty");
         var prices = new Dictionary<string, MinionItemPrice>();
-        foreach (var entry in await bazaar.GetAllPricesAsync())
+        foreach (var entry in quotes)
             prices[entry.ProductId] = new MinionItemPrice(entry.BuyPrice, entry.SellPrice);
-        // Auction items have one price rather than two sides, so both sides are that price.
-        foreach (var entry in await sniped)
-            if (!prices.ContainsKey(entry.Key))
-                prices[entry.Key] = new MinionItemPrice(entry.Value, entry.Value);
+        // Sniper also carries historical Bazaar values. A missing book is never a live offer.
+        foreach (var (tag, value) in await sniped)
+            if (tag is "EVERBURNING_FLAME" or "FLINT_SHOVEL" or "ENCHANTED_SHEARS" or "KRAMPUS_HELMET"
+                or "SUPER_JACOB_SYSTEM" or "HUNTER_KNIFE" or "BAT_PERSON_HELMET" or "CHARCOAL" or "COAL_BLOCK")
+                prices.TryAdd(tag, new MinionItemPrice(value, value));
+        var productTags = minions().SelectMany(m => m.Products).Select(p => p.Tag).OfType<string>()
+            .Concat(MinionProduction.ExtraOutputs).ToHashSet(StringComparer.Ordinal);
         var catalog = await itemList;
         foreach (var (tag, item) in catalog)
         {
@@ -128,18 +136,19 @@ public class MinionMarketService
                 continue;
             if (prices.TryGetValue(tag, out var price))
                 prices[tag] = price with { NpcSell = item.NpcSellPrice };
-            else if (IsCompactionCandidate(tag))
+            else if (productTags.Contains(tag) || IsCompactionCandidate(tag))
                 prices[tag] = new MinionItemPrice(0, 0, item.NpcSellPrice);
         }
-        var productTags = minions().SelectMany(m => m.Products).Where(p => p.Tag != null).Select(p => p.Tag);
         var steps = await compaction.GetAsync(productTags, prices.Keys.Where(IsCompactionCandidate));
         return new MinionMarket(prices, ExperienceOf(catalog), steps);
     }
 
     // Only include known Super Compactor outputs. A single-ingredient craft alone is insufficient.
     internal static bool IsCompactionCandidate(string tag) => tag.StartsWith("ENCHANTED_", StringComparison.Ordinal)
-        || tag is "CONDENSED_WATER_LILY" or "COMPACTED_MOONFLOWER" or "COMPACTED_SUNFLOWER"
-            or "CONCENTRATED_STONE" or "VERY_CRUDE_GABAGOOL";
+        || tag is "CONDENSED_WATER_LILY" or "COMPACTED_WILD_ROSE" or "COMPACTED_MOONFLOWER" or "COMPACTED_SUNFLOWER"
+            or "CONCENTRATED_STONE" or "VERY_CRUDE_GABAGOOL" or "SOULFLOW" or "ABSOLUTE_ENDER_PEARL"
+            or "SUPER_EGG" or "OMEGA_EGG" or "WHIPPED_MAGMA_CREAM" or "BOX_OF_SEEDS" or "POLISHED_PUMPKIN"
+            or "MUTANT_NETHER_STALK" or "HEMOGLASS";
 
     private static Dictionary<string, double> ExperienceOf(Dictionary<string, Item> itemList)
     {
