@@ -17,7 +17,7 @@ public static partial class MinionTagNames
     /// <summary>Tag types whose name in the data differs from the title cased tag. UNVERIFIED against the live item tags.</summary>
     private static readonly System.Collections.Generic.Dictionary<string, string> Aliases = new(StringComparer.OrdinalIgnoreCase)
     {
-        ["CAVESPIDER"] = "Cave Spider", ["ENDER_STONE"] = "End Stone", ["NETHER_WARTS"] = "Nether Wart", ["COCOA"] = "Cocoa Beans",
+        ["FISHING"] = "Cod", ["CAVESPIDER"] = "Cave Spider", ["ENDER_STONE"] = "End Stone", ["NETHER_WARTS"] = "Nether Wart", ["COCOA"] = "Cocoa Beans",
     };
 
     [GeneratedRegex(@"^(?<type>[A-Z0-9_]+?)_GENERATOR(?:_(?<tier>\d{1,2}))?$", RegexOptions.IgnoreCase)]

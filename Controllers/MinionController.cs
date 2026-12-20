@@ -93,7 +93,7 @@ public class MinionController : ControllerBase
             return PricesUnavailable();
         }
         var calculator = new MinionCalculator(snapshot.Prices, snapshot.Experience, snapshot.Compaction);
-        var ranked = calculator.Rank(minions.MinionData.Values.Where(m => m.Name != "Fishing Minion"), query)
+        var ranked = calculator.Rank(minions.MinionData.Values, query)
             .Take(Math.Clamp(limit, 1, 100))
             .Select(Describe)
             .ToList();
