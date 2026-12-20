@@ -121,6 +121,24 @@ public class ListPriceRecommendTests
         data.mods.Last().Select(m => m.Value).Should().ContainSingle(v => v.StartsWith("Based on")).Which.Should().Contain("lbin (as configured)");
     }
 
+    /// <summary>
+    /// Regression: golden jerry artifact sold within half an hour for 420m, the lagging median of 389.48m was suggested
+    /// while the instasell price above it was already 409.18m
+    /// </summary>
+    [TestCase(499_000_000, "starting bid: 409179999", "instasell (lbin)")]
+    [TestCase(400_000_000, "starting bid: 389.48m", "median")]
+    public void SuggestsAtLeastInstasellPrice(long lbin, string expectedBid, string expectedSource)
+    {
+        var data = CreateData(new PriceEstimate { Median = 389_480_000, Volume = 2, ItemKey = "a", MedianKey = "a", LbinKey = "a", Lbin = new() { Price = lbin } });
+        data.modService = new Coflnet.Sky.Api.Services.ModDescriptionService(null, null, null, null, null, null, null, null, null, null, null, null, null, new(null, null), null, null, null);
+
+        new ListPriceRecommend().Apply(data);
+
+        var display = data.mods.Last();
+        display.Single(m => m.Type == DescModification.ModType.SUGGEST).Value.Should().Be(expectedBid);
+        display.Select(m => m.Value).Should().ContainSingle(v => v.StartsWith("Based on")).Which.Should().Contain(expectedSource);
+    }
+
     [Test]
     public void AiValuesAreRequestedForListPriceInventory()
     {
