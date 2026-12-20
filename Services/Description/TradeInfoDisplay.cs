@@ -237,6 +237,7 @@ public class TradeInfoDisplay(IConnectionMultiplexer eventsRedis = null) : ICust
         var quotes = items.Select(b => new
         {
             b.Slot, data.Items[b.Slot].Tag, data.Items[b.Slot].Count, data.PriceEst[b.Slot].ItemKey,
+            data.PriceEst[b.Slot].MedianKey, data.PriceEst[b.Slot].LbinKey, LbinAuctionId = data.PriceEst[b.Slot].Lbin?.AuctionId,
             b.Volume, Median = b.Median.InputValue, Lbin = b.Lbin.InputValue, b.AiEstimate,
             b.SelectedSource, b.Selected.Recommended, b.Selected.AppliedUndercut, b.Selected.ExactMatch
         });
@@ -275,16 +276,12 @@ public class TradeInfoDisplay(IConnectionMultiplexer eventsRedis = null) : ICust
         if (showWorstCase && worstCaseLowballPrice < lowballPrice)
             hover.AppendLine($"{McColorCodes.GRAY}Worst-case:  {McColorCodes.YELLOW}{ModDescriptionService.FormatPriceShort(worstCaseLowballPrice)}");
         if (aiReceiveSum > 0)
-        {
             hover.AppendLine($"{McColorCodes.GRAY}AI estimate: {McColorCodes.AQUA}{ModDescriptionService.FormatPriceShort(aiReceiveSum)}");
-            var nonExactCount = itemBreakdown.Count(b => !b.Selected.ExactMatch);
-            if (nonExactCount > 0)
-                hover.AppendLine($"{McColorCodes.DARK_GRAY}{nonExactCount} item(s) used AI due to no exact price match");
-        }
-        else if (itemBreakdown.Any(b => !b.Selected.ExactMatch))
+        if (itemBreakdown.Any(b => !b.Selected.ExactMatch))
         {
-            hover.AppendLine($"{McColorCodes.DARK_GRAY}Some items have no exact price match");
-            hover.AppendLine($"{McColorCodes.DARK_GRAY}Enable AI estimate: /cofl lore add AiEstimate");
+            hover.AppendLine($"{McColorCodes.DARK_GRAY}Some prices use similar items. Check their modifiers.");
+            if (aiReceiveSum == 0)
+                hover.AppendLine($"{McColorCodes.DARK_GRAY}Enable AI estimate: /cofl lore add AiEstimate");
         }
         hover.AppendLine();
 
@@ -354,7 +351,7 @@ public class TradeInfoDisplay(IConnectionMultiplexer eventsRedis = null) : ICust
             volumeAdjustment += 2;
         }
         var nonExactAdjustment = (!exactMatch && nonExactPct > 0) ? nonExactPct : 0;
-        appliedUndercut += nonExactAdjustment;
+        appliedUndercut = Math.Max(0, appliedUndercut + nonExactAdjustment);
 
         var recommended = medLowballValue <= 0 ? 0L : (long)(medLowballValue * (100 - appliedUndercut) / 100.0);
         // worst-case: simulate volume dropping below 0.4 threshold when currently above it
