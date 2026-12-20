@@ -67,6 +67,22 @@ public class ListPriceRecommendTests
         display.Should().ContainSingle(v => v.StartsWith("Based on")).Which.Should().Contain(expectedSource);
     }
 
+    [TestCase("RING", false, false, 0.2f, "a")]
+    [TestCase(null, false, false, 5f, "other")]
+    [TestCase("ARTIFACT", true, false, 0.2f, "a")]
+    [TestCase("ARTIFACT", false, true, 5f, "other")]
+    public void UnusableFlipDoesNotOverrideMedianChecks(string tag, bool changed, bool relisted, float volume, string medianKey)
+    {
+        var info = new ListPriceRecommend.PriceInfo { PurchasedTag = tag, Recommended = 1_000_000, WasChanged = changed, WasListedBefore = relisted };
+        var data = CreateData(new PriceEstimate { Median = 3_000_000, Volume = volume, ItemKey = "a", MedianKey = medianKey, Lbin = new() },
+            JsonConvert.SerializeObject(info));
+        data.auctionRepresent[13].auction.Tag = "ARTIFACT";
+
+        new ListPriceRecommend().Apply(data);
+
+        data.mods.Last().Should().NotContain(m => m.Type == DescModification.ModType.SUGGEST);
+    }
+
     [Test]
     public void AiValueIsSuggestedAndNamedAsSource()
     {
@@ -119,6 +135,7 @@ public class ListPriceRecommendTests
         new ListPriceRecommend().Apply(data);
 
         data.mods.Last().Select(m => m.Value).Should().ContainSingle(v => v.StartsWith("Based on")).Which.Should().Contain("lbin (as configured)");
+        data.mods.Last().Single(m => m.Type == DescModification.ModType.SUGGEST).Value.Should().Be("starting bid: 2999999");
     }
 
     /// <summary>
@@ -127,6 +144,7 @@ public class ListPriceRecommendTests
     /// </summary>
     [TestCase(499_000_000, "starting bid: 409179999", "instasell (lbin)")]
     [TestCase(400_000_000, "starting bid: 389.48m", "median")]
+    [TestCase(474_975_610, "starting bid: 389.48m", "median")]
     public void SuggestsAtLeastInstasellPrice(long lbin, string expectedBid, string expectedSource)
     {
         var data = CreateData(new PriceEstimate { Median = 389_480_000, Volume = 2, ItemKey = "a", MedianKey = "a", LbinKey = "a", Lbin = new() { Price = lbin } });
