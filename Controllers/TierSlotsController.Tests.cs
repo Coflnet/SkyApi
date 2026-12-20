@@ -1,15 +1,68 @@
+using System.Collections.Generic;
 using System.Linq;
+using System.Net;
 using System.Threading;
 using System.Threading.Tasks;
 using Coflnet.Payments.Client.Api;
+using Coflnet.Payments.Client.Client;
 using Coflnet.Payments.Client.Model;
+using Coflnet.Sky.Core;
+using Coflnet.Sky.PlayerName;
+using Coflnet.Sky.PlayerName.Client.Api;
+using Microsoft.AspNetCore.Http;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Logging.Abstractions;
 using Moq;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using Newtonsoft.Json.Serialization;
 using NUnit.Framework;
 
 namespace Coflnet.Sky.Api.Controller;
 
 public class TierSlotsControllerTests
 {
+    [Test]
+    public async Task OwnedSlotsReturnAssignmentStateWithoutPrivateRecipientDetails()
+    {
+        const string uuid = "0123456789abcdef0123456789abcdef";
+        var json = $$"""
+            [{"id":9223372036854775807,"tier":"premium","assignedUserId":"75126",
+              "recipientEmail":"private@example.test","version":4,"subscriptionId":"sub_example"},
+             {"id":2,"tier":"premium","minecraftUuid":"{{uuid}}","version":2},
+             {"id":3,"tier":"premium","version":1}]
+            """;
+        var slots = new Mock<ITierSlotsApi>(MockBehavior.Strict);
+        slots.Setup(api => api.ApiTierSlotsOwnerOwnerIdGetWithHttpInfoAsync("42", It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new ApiResponse<List<TierSlotAccess>>(HttpStatusCode.OK, null, json));
+        var tokens = new Mock<GoogletokenService>(null, NullLogger<GoogletokenService>.Instance, null);
+        tokens.Setup(service => service.GetUserWithToken("owner", false)).ReturnsAsync(new GoogleUser { Id = 42 });
+        var names = new Mock<IPlayerNameApi>(MockBehavior.Strict);
+        names.Setup(api => api.PlayerNameNamesBatchPostAsync(It.Is<List<string>>(uuids => uuids.SequenceEqual(new[] { uuid })),
+            It.IsAny<int>(), It.IsAny<CancellationToken>())).ReturnsAsync(new Dictionary<string, string> { [uuid] = "LegacyPlayer" });
+        var controller = new TierSlotsController(tokens.Object, slots.Object, new PlayerNameService(names.Object, null), null, null, null)
+        {
+            ControllerContext = new ControllerContext { HttpContext = new DefaultHttpContext() }
+        };
+        controller.Request.Headers["GoogleToken"] = "owner";
+
+        var owned = await controller.GetOwned();
+        var response = JArray.Parse(JsonConvert.SerializeObject(owned,
+            new JsonSerializerSettings { ContractResolver = new CamelCasePropertyNamesContractResolver() }));
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(response.Select(slot => slot.Value<bool>("assigned")), Is.EqualTo(new[] { true, true, false }));
+            Assert.That(response.Select(slot => slot["assignedUserId"].Type), Is.All.EqualTo(JTokenType.Null));
+            Assert.That(response.Select(slot => slot["recipientEmail"].Type), Is.All.EqualTo(JTokenType.Null));
+            Assert.That(response[0]["id"].Value<string>(), Is.EqualTo("9223372036854775807"));
+            Assert.That(response[0]["subscriptionId"].Value<string>(), Is.EqualTo("sub_example"));
+            Assert.That(response[0]["version"].Value<long>(), Is.EqualTo(4));
+            Assert.That(response.Select(slot => slot.Value<string>("minecraftUuid")), Is.EqualTo(new[] { null, uuid, null }));
+            Assert.That(response.Select(slot => slot.Value<string>("minecraftName")), Is.EqualTo(new[] { null, "LegacyPlayer", null }));
+        });
+    }
+
     [Test]
     public async Task CatalogIncludesPrepaidAndRecurringSlotsFromTheirSeparateStores()
     {
