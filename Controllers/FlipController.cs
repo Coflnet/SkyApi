@@ -383,46 +383,6 @@ namespace Coflnet.Sky.Api.Controller
 
 
         /// <summary>
-        /// Callback for external flip finders to be included in tracking
-        /// </summary>
-        /// <param name="auctionId">Id of found and purchased auction</param>
-        /// <param name="finder">Identifier of finder</param>
-        /// <param name="playerId">The uuid of the player</param>
-        /// <param name="price">Sugested target price</param>
-        /// <param name="timeStamp">Unix millisecond timestamp when the flip was found</param>
-        /// <returns></returns>
-        [Route("track/purchase/{auctionId}")]
-        [HttpPost]
-        public async Task TrackExternalFlip(string auctionId, string finder, string playerId, int price = -1, long timeStamp = 0)
-        {
-            var received = GetTime(timeStamp);
-
-            var finderType = finder.ToLower() switch
-            {
-                "tfm" => LowPricedAuction.FinderType.TFM,
-                "stonks" => LowPricedAuction.FinderType.LEIKO,
-                "binmaster" => LowPricedAuction.FinderType.BINMASTER,
-                _ => LowPricedAuction.FinderType.EXTERNAL,
-            };
-
-            if (finderType == LowPricedAuction.FinderType.TFM)
-            {
-                // from cloudflare header
-                var clientIp = Request.Headers["CF-Connecting-IP"].FirstOrDefault() ?? Request.HttpContext.Connection.RemoteIpAddress.ToString();
-                logger.LogInformation($"TFM found {auctionId} at {received} from {clientIp}");
-            }
-
-            await flipService.NewFlip(new LowPricedAuction()
-            {
-                Auction = new SaveAuction() { Uuid = auctionId },
-                Finder = finderType,
-                TargetPrice = price
-            }, received);
-            await flipService.ReceiveFlip(auctionId, playerId, received);
-            await flipService.ClickFlip(auctionId, playerId);
-        }
-
-        /// <summary>
         /// Callback for external flip finders to be included in tracking. 
         /// </summary>
         /// <param name="finder">Identifier of finder</param>
