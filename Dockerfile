@@ -6,10 +6,10 @@ ENV MSBUILDDISABLENODEREUSE=1 \
     UseSharedCompilation=false
 WORKDIR /build
 ARG CACHEBUST=16
-RUN git init dev && git -C dev remote add origin https://github.com/Coflnet/HypixelSkyblock.git && git -C dev fetch --depth=1 origin 6c86871d154e6cf930414d19e8510dc839dfca7e && git -C dev checkout --detach FETCH_HEAD \
+RUN git init dev && git -C dev remote add origin https://github.com/Coflnet/HypixelSkyblock.git && git -C dev fetch --depth=1 origin ec399e2aabd84f695ee52536580658ea1106d7c5 && git -C dev checkout --detach FETCH_HEAD \
     && git clone --depth=1 https://github.com/Coflnet/SkyBackendForFrontend.git \
     && git clone --depth=1 https://github.com/Coflnet/SkyFilter.git
-ARG SHARED_GOALS_REVISION=deef74111c5344ddca1c317b331816c7844d3218
+ARG SHARED_GOALS_REVISION=0fdf579aac0bcd1e0c6ed4971794b0bb0948f617
 RUN git -C /build/SkyBackendForFrontend fetch --depth=1 origin "$SHARED_GOALS_REVISION" \
     && git -C /build/SkyBackendForFrontend checkout --detach FETCH_HEAD
 WORKDIR /build/sky

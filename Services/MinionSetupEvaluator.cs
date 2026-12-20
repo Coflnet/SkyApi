@@ -16,9 +16,8 @@ public record MinionMarket(
 /// <summary>
 /// Evaluates placed minion setups with <see cref="MinionCalculator"/> and looks for single changes that raise the coins per hour:
 /// another fuel, an upgrade in a free or the weakest known slot, a hopper, or another minion type at the same tier. Pure, no I/O.
-/// Modelling decisions (all UNVERIFIED against the game, see <see cref="MinionSetupData"/>):
-/// the player collects every <c>awayHours</c> and refuels then, so a fuel burning shorter than that only boosts the share
-/// <c>duration / awayHours</c> of the time and costs one item per <c>max(duration, awayHours)</c>; a worn compactor always compacts,
+/// The player collects every <c>awayHours</c> and refuels then. A temporary fuel boosts the first part of the visit
+/// and costs one item per <c>max(duration, awayHours)</c>. A worn compactor always compacts,
 /// so the minion sells compacted batches and the remainder (a block is worth its parts, the Super Compactor sells complete enchanted
 /// forms at their market price like the ranking endpoint). A worn fuel the data does not know is never swapped (no fuel options),
 /// a worn Inferno fuel makes the figure unreliable.
@@ -236,15 +235,15 @@ public class MinionSetupEvaluator
     {
         var fuel = MinionSetupData.Fuel(setup.Fuel);
         var upgrades = setup.Upgrades.Select(MinionSetupData.Upgrade).OfType<MinionUpgradeEffect>().ToList();
-        var duty = fuel?.DurationHours is { } hours ? Math.Min(1, hours / away) : 1;
+        var upgradeSpeed = upgrades.Sum(u => u.SpeedBoost);
         var fuelPrice = fuel == null || fuel.Permanent ? 0 : Price(fuel.Tag);
         var query = new MinionQuery
         {
             OfflineSeconds = away * 3600,
             Tier = tier,
             Sell = MinionSellMode.SellOffer,
-            SpeedBoost = (fuel?.SpeedFor(minion.Type) ?? 0) * duty + upgrades.Sum(u => u.SpeedBoost),
-            OutputMultiplier = 1 + ((fuel?.OutputMultiplier ?? 1) - 1) * duty,
+            SpeedBoost = (fuel?.SpeedFor(minion.Type) ?? 0) + upgradeSpeed,
+            OutputMultiplier = fuel?.OutputMultiplier ?? 1,
             FuelCostPerDay = FuelCostPerDay(fuel, fuelPrice, away),
             HopperNpcShare = MinionSetupData.Hopper(setup.Shipping)?.NpcShare,
             AllowCompaction = false,
@@ -256,20 +255,26 @@ public class MinionSetupEvaluator
             MinionCompactionKind.Blocks => blockSteps,
             _ => null
         };
-        var produced = WithProducts(minion, setup, tier, query);
-        var outlook = calculator.EvaluateSetup(produced, tier, query, steps);
-        if (outlook == null)
-            return null;
-        var fillHours = outlook.SecondsToFill / 3600;
-        // The average rate gives the total over a visit, but fuel burns at the start of it.
-        if (fuel?.DurationHours is { } duration)
+        // A plain Compactor supplies the intermediate snow blocks for the enchanted recipe.
+        if (kind == MinionCompactionKind.Enchanted && setup.Upgrades.Contains("COMPACTOR") && minion.Name == "Snow Minion")
         {
-            var baseSpeed = 1 + upgrades.Sum(u => u.SpeedBoost);
-            var activeRate = (baseSpeed + fuel.SpeedFor(minion.Type)) * fuel.OutputMultiplier;
-            var work = fillHours * (1 + query.SpeedBoost) * query.OutputMultiplier;
-            fillHours = work <= duration * activeRate ? work / activeRate : duration + (work - duration * activeRate) / baseSpeed;
+            var block = blockSteps["SNOW_BALL"];
+            steps = new Dictionary<string, MinionCompaction>(market.Compaction)
+            {
+                ["SNOW_BALL"] = market.Compaction.TryGetValue("SNOW_BALL", out var snow) ? snow with { Previous = block } : block
+            };
         }
-        return new Outcome(outlook.CoinsPerDay / 24, fillHours, outlook.StorageLimited, fuelPrice == null);
+        var produced = WithProducts(minion, setup, tier, query);
+        Dictionary<string, double>? unfueled = null;
+        if (fuel?.DurationHours != null)
+        {
+            var after = query with { SpeedBoost = upgradeSpeed, OutputMultiplier = 1 };
+            var seconds = minion.TierDelay[tier - 1] * MinionCalculator.ActionsPerHarvest / (1 + upgradeSpeed);
+            unfueled = WithProducts(minion, setup with { Fuel = null }, tier, after).Products
+                .ToDictionary(p => p.Tag, p => p.PerTime / seconds);
+        }
+        var outlook = calculator.EvaluateSetup(produced, tier, query, steps, fuel?.DurationHours * 3600 ?? double.PositiveInfinity, unfueled);
+        return outlook == null ? null : new Outcome(outlook.CoinsPerDay / 24, outlook.SecondsToFill / 3600, outlook.StorageLimited, fuelPrice == null);
     }
 
     /// <summary>One item per visit, and an item that burns longer than the away time is not replaced at the next visit: <c>max(duration, away)</c>.</summary>

@@ -97,7 +97,7 @@ public class MinionMarketServiceTests
             [{"productId":"ENCHANTED_EGG","buyPrice":0,"sellPrice":4}, {"productId":"DIAMOND","buyPrice":5,"sellPrice":4}]
             """;
         sniper.Setup(s => s.ApiSniperPricesCleanGetAsync(It.IsAny<int>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new Dictionary<string, long> { ["ENCHANTED_EGG"] = 6, ["SUPER_COMPACTOR_3000"] = 8 });
+            .ReturnsAsync(new Dictionary<string, long> { ["ENCHANTED_EGG"] = 6, ["SUPER_COMPACTOR_3000"] = 8, ["EVERBURNING_FLAME"] = 9 });
 
         var prices = (await service.Get()).Market.Prices;
 
@@ -105,7 +105,8 @@ public class MinionMarketServiceTests
         bazaarCalls.Should().Be(1);
         prices["ENCHANTED_EGG"].Should().Be(new MinionItemPrice(0, 4));
         prices["DIAMOND"].Should().Be(new MinionItemPrice(5, 4));
-        prices["SUPER_COMPACTOR_3000"].Should().Be(new MinionItemPrice(8, 8));
+        prices.Should().NotContainKey("SUPER_COMPACTOR_3000");
+        prices["EVERBURNING_FLAME"].Should().Be(new MinionItemPrice(9, 9));
     }
 
     [Test]

@@ -148,6 +148,59 @@ public class MinionSetupEvaluatorTests
         Evaluate(evaluator, Setup(generatorTag)).Options.Single(o => o.Kind == "tier").Tag.Should().Be("COD_GENERATOR_3");
     }
 
+    [Test]
+    public void SmelterCannotTransferFromIronToDiamond()
+    {
+        var iron = Minion("Iron Minion", "Mining", "IRON_ORE", 1);
+        var diamond = Minion("Diamond Minion", "Mining", "DIAMOND", 100);
+        var evaluator = new MinionSetupEvaluator([iron, diamond], Market(("DIAMOND", 100, 90)));
+        Evaluate(evaluator, Setup("IRON_GENERATOR_1")).Replacements.Should().ContainSingle();
+        Evaluate(evaluator, Setup("IRON_GENERATOR_1", upgrades: ["AUTO_SMELTER"])).Replacements.Should().BeEmpty();
+    }
+
+    [Test]
+    public void TimedDropsStopWhenStorageFillsDuringTheBurn()
+    {
+        var coal = Minion("Coal Minion", "Mining", "COAL", 0, delay: 15);
+        var evaluator = new MinionSetupEvaluator([coal], Market(("RAW_SOULFLOW", 100, 90)));
+        var setup = Setup("COAL_GENERATOR_1", "FOUL_FLESH", upgrades: ["SOULFLOW_ENGINE"]);
+        var soulflowPerHour = 3600d / 105;
+        var expected = 64 * soulflowPerHour / (114 + soulflowPerHour);
+        Evaluate(evaluator, setup, 12).CoinsPerHour.Should().BeApproximately(expected * 100 / 12, 0.01);
+    }
+
+    [Test]
+    public void ExpiringFuelsKeepTheSameProductsOnBothSidesOfTheBurn()
+    {
+        // Exclusive flower fuels change the output set but never expire.
+        MinionSetupData.Fuels.Where(f => !f.Permanent).Should().OnlyContain(f => f.OnlyFor == null);
+    }
+
+    [Test]
+    public void HopperSellsOnlyTheDropsProducedAfterStorageFills()
+    {
+        var coal = Minion("Coal Minion", "Mining", "COAL", 0, delay: 15, storage: 960);
+        var market = Market() with { Prices = new Dictionary<string, MinionItemPrice> { ["RAW_SOULFLOW"] = new(100, 90, 20) } };
+        var evaluator = new MinionSetupEvaluator([coal], market);
+        var setup = Setup("COAL_GENERATOR_1", "FOUL_FLESH", "BUDGET_HOPPER", "SOULFLOW_ENGINE");
+        var soulflow = 3600d / 105;
+        var fillHours = 5 + (960 - 5 * (114 + soulflow)) / (60 + soulflow);
+        var result = Evaluate(evaluator, setup, 12);
+        result.HoursToFill.Should().BeApproximately(fillHours, 0.01);
+        result.CoinsPerHour.Should().BeApproximately(soulflow * (fillHours * 100 + (12 - fillHours) * 10) / 12, 0.01);
+    }
+
+    [Test]
+    public void DualCompactorsMakeSnowBlocksBeforeEnchanting()
+    {
+        var snow = Minion("Snow Minion", "Mining", "SNOW_BALL", 1, storage: 576);
+        var market = Market() with { Compaction = new Dictionary<string, MinionCompaction> { ["SNOW_BALL"] = new("ENCHANTED_SNOW_BLOCK", 640) } };
+        var evaluator = new MinionSetupEvaluator([snow], market);
+        var both = Evaluate(evaluator, Setup("SNOW_GENERATOR_1", upgrades: ["COMPACTOR", "SUPER_COMPACTOR_3000"]));
+        var plain = Evaluate(evaluator, Setup("SNOW_GENERATOR_1", upgrades: ["COMPACTOR"]));
+        both.HoursToFill.Should().BeGreaterThan(plain.HoursToFill.Value);
+    }
+
     [TestCase(64, 64 * 28 / 10800d)]
     [TestCase(1600, 3 + (1600 * 28 - 3 * 10800) / 3600d)]
     public void FillTimeAccountsForCatalystBurningFirst(int storage, double hours)
@@ -546,7 +599,7 @@ public class MinionSetupEvaluatorTests
             Prices = new Dictionary<string, MinionItemPrice> { ["COAL"] = new(12, 9, 10) }
         });
         var plain = Evaluate(evaluator, Setup("COAL_GENERATOR_1", null, "BUDGET_HOPPER"));
-        var smelter = Evaluate(evaluator, Setup("COAL_GENERATOR_1", null, "BUDGET_HOPPER", "AUTO_SMELTER"));
+        var smelter = Evaluate(evaluator, Setup("COAL_GENERATOR_1", null, "BUDGET_HOPPER", "DWARVEN_COMPACTOR"));
         smelter.CoinsPerHour.Should().Be(plain.CoinsPerHour);
         plain.CoinsPerHour.Should().BeApproximately((64 * 12 + (12 * 3600d / 28 - 64) * 5) / 12, 0.01);
     }

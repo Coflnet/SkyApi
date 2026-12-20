@@ -123,10 +123,11 @@ public class MinionMarketService
         var prices = new Dictionary<string, MinionItemPrice>();
         foreach (var entry in quotes)
             prices[entry.ProductId] = new MinionItemPrice(entry.BuyPrice, entry.SellPrice);
-        // Auction items have one price rather than two sides, so both sides are that price.
-        foreach (var entry in await sniped)
-            if (!prices.ContainsKey(entry.Key))
-                prices[entry.Key] = new MinionItemPrice(entry.Value, entry.Value);
+        // Sniper also carries historical Bazaar values. A missing book is never a live offer.
+        foreach (var (tag, value) in await sniped)
+            if (tag is "EVERBURNING_FLAME" or "FLINT_SHOVEL" or "ENCHANTED_SHEARS" or "KRAMPUS_HELMET"
+                or "SUPER_JACOB_SYSTEM" or "HUNTER_KNIFE" or "BAT_PERSON_HELMET" or "CHARCOAL" or "COAL_BLOCK")
+                prices.TryAdd(tag, new MinionItemPrice(value, value));
         var productTags = minions().SelectMany(m => m.Products).Select(p => p.Tag).OfType<string>()
             .Concat(MinionProduction.ExtraOutputs).ToHashSet(StringComparer.Ordinal);
         var catalog = await itemList;
