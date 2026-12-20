@@ -3,6 +3,7 @@ using System.Threading.Tasks;
 using Coflnet.Sky.Api.Models.Netowrth;
 using Coflnet.Sky.Commands.Shared;
 using Coflnet.Sky.Core;
+using Newtonsoft.Json.Linq;
 
 namespace Coflnet.Sky.Api.Services;
 /// <summary>Provides networth operations.</summary>
@@ -86,33 +87,17 @@ public class NetworthService
             var price = modDescriptionService.GetItemprice(item.Key);
             breakDownDict[item.Key] = current + price * item.Value;
         }
+        var shardValue = member.shards?.owned?.Where(s => s?.amount_owned > 0)
+            .Sum(s => (double)modDescriptionService.GetItemprice("SHARD_" + s.type) * s.amount_owned) ?? 0;
+        if (shardValue > 0)
+            breakDownDict["shards"] = shardValue;
         if (member.currencies != null)
             breakDownDict.Add("coin purse", member.currencies.coin_purse);
 
         networth.FullValue = (long)breakDownDict.Sum(v => v.Value);
         return networth;
     }
-    static void AddInventory(Dictionary<string, InventoryElem> inventories, Inventory inventory)
-    {
-        if (inventory == null)
-            return;
-        if (inventory.bag_contents != null)
-        {
-            inventories.Add("quiver", inventory.bag_contents.quiver);
-            inventories.Add("fishing bag", inventory.bag_contents.fishing_bag);
-            inventories.Add("talismans", inventory.bag_contents.talisman_bag);
-            inventories.Add("potion bag", inventory.bag_contents.potion_bag);
-        }
-        inventories.Add("enderchest", inventory.ender_chest_contents ?? new());
-        inventories.Add("armor", inventory.inv_armor ?? new());
-        inventories.Add("equipment", inventory.equipment_contents ?? new());
-        inventories.Add("personal vault", inventory.personal_vault_contents ?? new());
-        inventories.Add("wardrobe", inventory.wardrobe_contents ?? new());
-        foreach (var backpack in inventory.backpack_contents ?? new())
-        {
-            inventories.Add($"backpack {backpack.Key}", backpack.Value);
-        }
-    }
+
     /// <summary>Gets items in inventories.</summary>
     public List<(string Key, SaveAuction auction)> GetItemsInInventories(Member member)
     {
@@ -122,30 +107,59 @@ public class NetworthService
     /// <summary>Gets items in inventories, charging all decoded NBT (including nested backpacks) to <paramref name="budget"/>.</summary>
     public List<(string Key, SaveAuction auction)> GetItemsInInventories(Member member, NbtReadBudget budget)
     {
-        var inventories = new Dictionary<string, InventoryElem>();
-        AddInventory(inventories, member.inventory);
-        var riftInenvotry = new Dictionary<string, InventoryElem>();
-        AddInventory(riftInenvotry, member.rift?.inventory);
-        foreach (var item in riftInenvotry)
+        var flatten = new List<(string Key, SaveAuction auction)>();
+        void Add(string key, string data)
         {
-            inventories.Add($"rift {item.Key}", item.Value);
+            if (!string.IsNullOrEmpty(data))
+                flatten.AddRange(modDescriptionService.GetAuctionsFromNbt(data, budget)
+                    .Where(a => a.auction?.Tag != "SKYBLOCK_MENU").Select(a => (key, a.auction)));
         }
-        var flatten = inventories.Where(i => !string.IsNullOrEmpty(i.Value?.data))
-            .SelectMany(i => modDescriptionService.GetAuctionsFromNbt(i.Value.data, budget).Select(a => (i.Key, a.auction)))
-            .ToList();
+
+        void AddInventory(Inventory inventory, string prefix = "")
+        {
+            if (inventory == null)
+                return;
+            var bags = inventory.bag_contents;
+            Add(prefix + "inventory", inventory.inv_contents?.data);
+            Add(prefix + "quiver", bags?.quiver?.data);
+            Add(prefix + "fishing bag", bags?.fishing_bag?.data);
+            Add(prefix + "talismans", bags?.talisman_bag?.data);
+            Add(prefix + "potion bag", bags?.potion_bag?.data);
+            Add(prefix + "sacks bag", bags?.sacks_bag?.data);
+            Add(prefix + "enderchest", inventory.ender_chest_contents?.data);
+            Add(prefix + "armor", inventory.inv_armor?.data);
+            Add(prefix + "equipment", inventory.equipment_contents?.data);
+            Add(prefix + "personal vault", inventory.personal_vault_contents?.data);
+            Add(prefix + "wardrobe", inventory.wardrobe_contents?.data);
+            foreach (var backpack in inventory.backpack_contents ?? [])
+                Add(prefix + $"backpack {backpack.Key}", backpack.Value?.data);
+        }
+
+        void AddSets(string key, Dictionary<string, object> sets)
+        {
+            // Only object values contain gear. The equipped_set marker and set IDs are numbers.
+            foreach (var set in (sets ?? []).Values.OfType<JObject>())
+                foreach (var slot in set.Values().OfType<JObject>())
+                    Add(key, (string)slot["data"]);
+        }
+
+        AddInventory(member.inventory);
+        AddInventory(member.rift?.inventory, "rift ");
+        Add("carnival masks", member.shared_inventory?.carnival_mask_inventory_contents?.data);
+        AddSets("armor loadouts", member.loadout?.armor);
+        AddSets("equipment loadouts", member.loadout?.equipment);
         foreach (var item in flatten.ToList())
         {
             if (!(item.auction?.Tag?.EndsWith("_BACKPACK") ?? false))
                 continue;
-            var data = item.auction.FlatenedNBT.Where(f => f.Key.EndsWith("backpack_data")).FirstOrDefault();
-            if (data.Key == null)
-                continue;
-            var backpack = modDescriptionService.GetAuctionsFromNbt(data.Value, budget);
-            foreach (var backpackItem in backpack)
-            {
-                flatten.Add((item.Key + "->backpack", backpackItem.auction));
-            }
+            var data = item.auction.FlatenedNBT.FirstOrDefault(f => f.Key.EndsWith("backpack_data"));
+            Add(item.Key + "->backpack", data.Value);
         }
+        // The icons are the backpacks themselves. Their contents were already read from backpack_contents.
+        foreach (var icon in (member.inventory?.backpack_icons ?? []).Values)
+            Add("backpacks", icon?.data);
+        foreach (var icon in (member.rift?.inventory?.backpack_icons ?? []).Values)
+            Add("rift backpacks", icon?.data);
         foreach (var pet in member.pets_data?.pets ?? new())
         {
             var auction = new Core.SaveAuction()

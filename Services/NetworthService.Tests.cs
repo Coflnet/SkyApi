@@ -31,6 +31,7 @@ public class NetworthServiceTests
     private const long Unlimited = long.MaxValue / 4;
     private NetworthService service;
     private Mock<ISniperClient> sniper;
+    private ModDescriptionService descriptions;
 
     [SetUp]
     public void Setup()
@@ -42,7 +43,7 @@ public class NetworthServiceTests
         sniper = new Mock<ISniperClient>();
         sniper.Setup(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), It.IsAny<bool>()))
             .ReturnsAsync((IEnumerable<SaveAuction> auctions, bool _) => auctions.Select(_ => (Coflnet.Sky.Sniper.Client.Model.PriceEstimate)null).ToList());
-        var descriptions = new ModDescriptionService(new Mock<ICraftsApi>().Object, settingsService, Mock.Of<IdConverter>(), Mock.Of<IServiceScopeFactory>(),
+        descriptions = new ModDescriptionService(new Mock<ICraftsApi>().Object, settingsService, Mock.Of<IdConverter>(), Mock.Of<IServiceScopeFactory>(),
             Mock.Of<BazaarApi>(), playerNameService, Mock.Of<ILogger<ModDescriptionService>>(), Mock.Of<IConfiguration>(), new Mock<IStateUpdateService>().Object,
             sniper.Object, new ItemSkinHandler(new Mock<IItemsApi>().Object), new(null, null, null), null, null, null, null, null,
             instanceSettings: new Mock<IInstanceSettingsClient>().Object);
@@ -113,6 +114,65 @@ public class NetworthServiceTests
         using var stream = new MemoryStream();
         new NbtFile(new NbtCompound("") { items }).SaveToStream(stream, NbtCompression.GZip);
         return Convert.ToBase64String(stream.ToArray());
+    }
+
+    [Test]
+    public async Task CountsCurrentProfileStorageOnceAlongsideWornGear()
+    {
+        string Slot(string id, NbtTag extra = null) => Newtonsoft.Json.JsonConvert.SerializeObject(new { type = 0, data = Inventory(item: Item(id, extra)) });
+        var contents = new NbtByteArray("backpack_data", Convert.FromBase64String(Inventory(item: Item("DIAMOND"))));
+        var member = Newtonsoft.Json.JsonConvert.DeserializeObject<Member>($$$"""
+            {
+              "inventory": {
+                "inv_contents": {{{Slot("PICKAXE")}}},
+                "inv_armor": {{{Slot("HELMET")}}},
+                "equipment_contents": {{{Slot("BELT")}}},
+                "bag_contents": { "sacks_bag": {{{Slot("MINING_SACK")}}} },
+                "backpack_icons": { "0": {{{Slot("JUMBO_BACKPACK", contents)}}} },
+                "backpack_contents": { "0": {{{Slot("DIAMOND")}}} }
+              },
+              "rift": { "inventory": { "inv_contents": {{{Slot("RIFT_SWORD")}}} } },
+              "shards": { "owned": [{ "type": "PEST", "amount_owned": 3, "captured": 51 }] },
+              "shared_inventory": { "carnival_mask_inventory_contents": {{{Slot("MASK")}}} },
+              "loadout": {
+                "armor": { "1": { "id": 1 }, "2": { "id": 2, "BOOTS": {{{Slot("BOOTS")}}} }, "equipped_set": 1 },
+                "equipment": { "1": { "id": 1, "EQUIPMENT_SLOT_1": {{{Slot("NECKLACE")}}} }, "equipped_set": 2 },
+                "loadouts": { "1": { "armor_set_id": 2, "equipment_set_id": 1 } }
+              }
+            }
+            """);
+
+        var items = service.GetItemsInInventories(member);
+        items.Select(i => i.auction.Tag).Should().BeEquivalentTo(new[] { "PICKAXE", "HELMET", "BELT", "MINING_SACK",
+            "JUMBO_BACKPACK", "DIAMOND", "RIFT_SWORD", "MASK", "BOOTS", "NECKLACE" });
+        sniper.Setup(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), It.IsAny<bool>()))
+            .ReturnsAsync((IEnumerable<SaveAuction> auctions, bool _) => auctions.Select(_ => new Coflnet.Sky.Sniper.Client.Model.PriceEstimate { Median = 10 }).ToList());
+        var profile = new Profile { members = new() { ["player"] = member } };
+        var unpriced = await service.GetNetworth(profile);
+        unpriced.Member["player"].ValuePerCategory.Should().NotContainKey("shards");
+        descriptions.DeserializedCache.ItemPrices["SHARD_PEST"] = 20;
+        var result = await service.GetNetworth(profile);
+        result.Member["player"].ValuePerCategory["shards"].Should().Be(60);
+        result.FullValue.Should().Be(160);
+    }
+
+    [Test]
+    public void ExcludesTheSkyBlockMenuFromInventoryValue()
+    {
+        var member = new Member { inventory = new() { inv_contents = new() { data = Inventory(item: Item("SKYBLOCK_MENU")) } } };
+        service.GetItemsInInventories(member).Should().BeEmpty();
+    }
+
+    [Test]
+    public void LoadoutSlotsShareTheInventoryBudget()
+    {
+        var data = Inventory();
+        var member = Newtonsoft.Json.JsonConvert.DeserializeObject<Member>($$$"""
+            { "inventory": { "inv_contents": { "data": "{{{data}}}" } },
+              "loadout": { "armor": { "1": { "HELMET": { "data": "{{{data}}}" } } } } }
+            """);
+        var read = () => service.GetItemsInInventories(member, new NbtReadBudget(Unlimited, TagsOf(data)));
+        read.Should().Throw<CoflnetException>().Which.Slug.Should().Be("nbt_too_large");
     }
 
     [Test]
