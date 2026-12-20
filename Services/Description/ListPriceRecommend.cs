@@ -84,11 +84,12 @@ public class ListPriceRecommend : ICustomModifier
             return;
         }
 
-        var quickPrice = (long)SniperClient.InstaSellPrice(priceEst).Item1;
-        if (data.inventory.Settings.PreferLbinInSuggestions && priceEst.Lbin.Price > 0)
+        var lbin = priceEst.Lbin?.Price ?? 0;
+        var quickPrice = priceEst.Lbin == null ? 0 : (long)SniperClient.InstaSellPrice(priceEst).Item1;
+        if (data.inventory.Settings.PreferLbinInSuggestions && lbin > 0)
         {
             priceSource = "lbin (as configured)";
-            suggestedPrice = priceEst.Lbin.Price;
+            suggestedPrice = lbin;
         }
         if (hasFlipEstimate)
         {
@@ -100,11 +101,11 @@ public class ListPriceRecommend : ICustomModifier
             suggestedPrice = priceInfo.LastListings.First();
             priceSource = McColorCodes.GREEN + "last listings of item";
         }
-        else if (priceEst.Lbin.Price > baseline && priceEst.LbinKey == priceEst.ItemKey
+        else if (lbin > baseline && priceEst.LbinKey == priceEst.ItemKey
             && priceEst.Volume > 3 && (priceEst.Volatility < 10 || priceEst.Volatility < 30 && priceEst.Volume > 15)
             && !data.inventory.Settings.PreferLbinInSuggestions)
         {
-            suggestedPrice = (long)(priceEst.Lbin.Price * 0.995);
+            suggestedPrice = (long)(lbin * 0.995);
             priceSource = "matching lbin";
         }
         else if (priceSource == "median" && quickPrice > suggestedPrice)
@@ -178,7 +179,7 @@ public class ListPriceRecommend : ICustomModifier
     /// <summary>Gets recommend text.</summary>
     public static string GetRecommendText(PriceEstimate pricing, ModDescriptionService modService)
     {
-        if (pricing == null || pricing.Median <= 4_000_000 || pricing.Volume == 0)
+        if (pricing?.Lbin == null || pricing.Median <= 4_000_000 || pricing.Volume == 0)
         {
             return $"No recommended instasell from Coflnet";
         }

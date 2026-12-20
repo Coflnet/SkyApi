@@ -67,6 +67,19 @@ public class ListPriceRecommendTests
         display.Should().ContainSingle(v => v.StartsWith("Based on")).Which.Should().Contain(expectedSource);
     }
 
+    [Test]
+    public void MatchingFlipStillWorksWithoutAnyBinListings()
+    {
+        var info = new ListPriceRecommend.PriceInfo { PurchasedTag = "RING", Recommended = 5_000_000 };
+        var data = CreateData(new PriceEstimate { Median = 6_000_000, Volume = 0.2f, Lbin = null }, JsonConvert.SerializeObject(info));
+        data.auctionRepresent[13].auction.Tag = "RING";
+        data.inventory.Settings.PreferLbinInSuggestions = true;
+
+        new ListPriceRecommend().Apply(data);
+
+        data.mods.Last().Should().Contain(m => m.Type == DescModification.ModType.SUGGEST && m.Value == "starting bid: 5m");
+    }
+
     [TestCase("RING", false, false, 0.2f, "a")]
     [TestCase(null, false, false, 5f, "other")]
     [TestCase("ARTIFACT", true, false, 0.2f, "a")]
