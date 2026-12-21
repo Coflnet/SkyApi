@@ -87,6 +87,19 @@ public class NotificationController : ControllerBase
     [Microsoft.AspNetCore.Authorization.Authorize]
     public async Task<PublicSubscription> AddSubscription(PublicSubscription subscription, [FromServices] PremiumTierService premiumTierService)
     {
+        var (userId, limit) = await GetNotifierLimit(premiumTierService);
+        try
+        {
+            return await subscriptionsApi.SubscriptionsPostAsync(userId: userId, publicSubscription: subscription, limit: limit);
+        }
+        catch (ApiException error) when (limit.HasValue && error.ErrorCode == StatusCodes.Status409Conflict)
+        {
+            throw LimitReached(limit.Value);
+        }
+    }
+
+    private async Task<(string userId, int? limit)> GetNotifierLimit(PremiumTierService premiumTierService)
+    {
         var user = await googletokenService.GetUserWithToken(this);
         int? limit = (await premiumTierService.GetTier(user)) switch
         {
@@ -94,16 +107,13 @@ public class NotificationController : ControllerBase
             "starter_premium" => 10,
             _ => 3
         };
+        return (user.Id.ToString(), limit);
+    }
 
-        try
-        {
-            return await subscriptionsApi.SubscriptionsPostAsync(userId: user.Id.ToString(), publicSubscription: subscription, limit: limit);
-        }
-        catch (ApiException error) when (limit.HasValue && error.ErrorCode == StatusCodes.Status409Conflict)
-        {
-            var upgrade = limit == 3 ? "(starter) Premium" : "Premium";
-            throw new CoflnetException("subscription_limit_reached", $"You have reached the limit of {limit} subscriptions. Please upgrade to {upgrade} to add more.");
-        }
+    private static CoflnetException LimitReached(int limit)
+    {
+        var upgrade = limit == 3 ? "(starter) Premium" : "Premium";
+        return new CoflnetException("subscription_limit_reached", $"You have reached the limit of {limit} subscriptions. Please upgrade to {upgrade} to add more.");
     }
 
     /// <summary>
@@ -199,15 +209,23 @@ public class NotificationController : ControllerBase
     /// Adds a new listener
     /// </summary>
     /// <param name="listener"></param>
-    /// <returns></returns>
+    /// <param name="premiumTierService"></param>
     [Route("listeners")]
     [HttpPost]
     [Microsoft.AspNetCore.Authorization.Authorize]
-    public async Task<Listener> AddListener(Listener listener)
+    public async Task<Listener> AddListener(Listener listener, [FromServices] PremiumTierService premiumTierService)
     {
+        var (userId, limit) = await GetNotifierLimit(premiumTierService);
         var subscription = mapper.Map<Subscription>(listener);
-        var result = await listenerApi.SubscriptionUserIdSubPostAsync(await googletokenService.GetUserId(this), subscription);
-        return mapper.Map<Listener>(result);
+        try
+        {
+            var result = await listenerApi.SubscriptionUserIdSubPostAsync(userId, limit, subscription);
+            return mapper.Map<Listener>(result);
+        }
+        catch (Subscriptions.Client.Client.ApiException error) when (limit.HasValue && error.ErrorCode == StatusCodes.Status409Conflict)
+        {
+            throw LimitReached(limit.Value);
+        }
     }
 
     /// <summary>
