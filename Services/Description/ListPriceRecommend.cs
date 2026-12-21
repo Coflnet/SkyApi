@@ -51,7 +51,8 @@ public class ListPriceRecommend : ICustomModifier
         var suggestedPrice = baseline;
         var priceInfo = JsonConvert.DeserializeObject<PriceInfo>(data.Loaded[nameof(ListPriceRecommend)].Result);
         // Recommended is null whenever the item wasn't sent as flip to the player, which is the common case
-        var hasFlipEstimate = priceInfo.Recommended > 0;
+        var hasFlipEstimate = priceInfo.Recommended > 0 && !priceInfo.WasListedBefore
+            && !priceInfo.WasChanged && IsEstimateOfThisItem(priceInfo, data);
 
         if (priceEst.Volume <= 0.5 && !hasFlipEstimate && !hasAiValue)
         {
@@ -83,12 +84,14 @@ public class ListPriceRecommend : ICustomModifier
             return;
         }
 
-        if (data.inventory.Settings.PreferLbinInSuggestions && priceEst.Lbin.Price > 0)
+        var lbin = priceEst.Lbin?.Price ?? 0;
+        var quickPrice = priceEst.Lbin == null ? 0 : (long)SniperClient.InstaSellPrice(priceEst).Item1;
+        if (data.inventory.Settings.PreferLbinInSuggestions && lbin > 0)
         {
             priceSource = "lbin (as configured)";
-            suggestedPrice = priceEst.Lbin.Price - 1;
+            suggestedPrice = lbin;
         }
-        if (hasFlipEstimate && !priceInfo.WasListedBefore && !priceInfo.WasChanged && IsEstimateOfThisItem(priceInfo, data))
+        if (hasFlipEstimate)
         {
             suggestedPrice = priceInfo.Recommended.Value;
             priceSource = "Flip estimate";
@@ -98,19 +101,22 @@ public class ListPriceRecommend : ICustomModifier
             suggestedPrice = priceInfo.LastListings.First();
             priceSource = McColorCodes.GREEN + "last listings of item";
         }
-        else if (priceEst.Lbin.Price > baseline && priceEst.LbinKey == priceEst.ItemKey
+        else if (lbin > baseline && priceEst.LbinKey == priceEst.ItemKey
             && priceEst.Volume > 3 && (priceEst.Volatility < 10 || priceEst.Volatility < 30 && priceEst.Volume > 15)
             && !data.inventory.Settings.PreferLbinInSuggestions)
         {
-            suggestedPrice = (long)(priceEst.Lbin.Price * 0.995);
+            suggestedPrice = (long)(lbin * 0.995);
             priceSource = "matching lbin";
         }
-        else if (priceSource == "median" && SniperClient.InstaSellPrice(priceEst).Item1 > suggestedPrice)
+        else if (priceSource == "median" && quickPrice > suggestedPrice)
         {
             // the median lags behind when prices rise, don't suggest less than what it should sell for quickly
-            suggestedPrice = baseline = (long)SniperClient.InstaSellPrice(priceEst).Item1;
+            suggestedPrice = baseline = quickPrice;
             priceSource = "instasell (lbin)";
         }
+
+        if (data.inventory.Settings.SuggestQuicksell && quickPrice > 0)
+            suggestedPrice = Math.Min(suggestedPrice, quickPrice);
 
         var generalSellTime = TimeSpan.FromMinutes(priceEst.AvgSellTime);
         if (suggestedPrice > baseline)
@@ -124,11 +130,7 @@ public class ListPriceRecommend : ICustomModifier
         };
         if (data.inventory.Settings.SuggestQuicksell)
         {
-            var (quickPrice, fromMedian) = SniperClient.InstaSellPrice(priceEst);
-            // without a median there is no instasell price, an AI value then stays as it is
-            if (quickPrice > 0)
-                suggestedPrice = Math.Min(suggestedPrice, (long)quickPrice);
-            list.Add(new($"{McColorCodes.YELLOW}Quicksell enabled, reduced the recommendation"));
+            list.Add(new($"{McColorCodes.YELLOW}Quicksell enabled"));
             list.Add(new($"{McColorCodes.GRAY}/cofl set suggestQuicksell false, to disable"));
         }
         else if (priceInfo.WasListedBefore)
@@ -177,7 +179,7 @@ public class ListPriceRecommend : ICustomModifier
     /// <summary>Gets recommend text.</summary>
     public static string GetRecommendText(PriceEstimate pricing, ModDescriptionService modService)
     {
-        if (pricing == null || pricing.Median <= 4_000_000 || pricing.Volume == 0)
+        if (pricing?.Lbin == null || pricing.Median <= 4_000_000 || pricing.Volume == 0)
         {
             return $"No recommended instasell from Coflnet";
         }
