@@ -63,13 +63,19 @@ public class BazaarOrderAdjust : ICustomModifier
                 }
                 var isTop = isBuy ? topSellPrice <= price : topBuyPrice >= price;
                 var isOnlyOne = offerLookup[(isBuy, auction.Tag)].Count() == 1 || data.inventory.Version >= 2;
-                if (isTop)
+                var isFilled = description.Any(l => l.EndsWith("100%!"));
+                var isOpen = !isFilled && !description.Any(l => l.EndsWith("Expired!"));
+                if (isFilled)
+                {
+                    data.mods[i].Add(new(Models.Mod.DescModification.ModType.HIGHLIGHT, 0, "00ff00"));
+                }
+                else if (isOpen && isTop)
                 {
                     var color = isOnlyOne ? "50af50" : "508f50";
                     data.mods[i].Add(new(Models.Mod.DescModification.ModType.HIGHLIGHT, 0, color));
                     data.mods[i].Add(new(Models.Mod.DescModification.ModType.INSERT, 2, $"{McColorCodes.DARK_GREEN}You have best offer ({ModDescriptionService.FormatPriceShort(price)})"));
                 }
-                else
+                else if (isOpen)
                 {
                     var color = isOnlyOne ? "ff0000" : "af5050";
                     data.mods[i].Add(new(Models.Mod.DescModification.ModType.HIGHLIGHT, 0, color));
@@ -80,11 +86,7 @@ public class BazaarOrderAdjust : ICustomModifier
                     data.mods[i].Add(new(Models.Mod.DescModification.ModType.INSERT, 2, $"{McColorCodes.RED}{ModDescriptionService.FormatPriceShort(ahead)}{McColorCodes.GRAY} available for better price "));
                     AddFillEstimate(data, i, bazaar, isBuy, price, allPrices);
                 }
-                if (description.Any(l => l.EndsWith("100%!")))
-                {
-                    data.mods[i].Where(x => x.Type == Models.Mod.DescModification.ModType.HIGHLIGHT).First().Value = "00ff00";
-                }
-                if (!isOnlyOne)
+                if (isOpen && !isOnlyOne)
                 {
                     data.mods[i].Add(new($"{McColorCodes.RED}Multiple offers, best used ({ModDescriptionService.FormatPriceShort(price)})"));
                 }
