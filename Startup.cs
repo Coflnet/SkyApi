@@ -325,6 +325,12 @@ namespace Coflnet.Sky.Api
             services.AddPaymentSingleton<IGooglePlaySubscriptionApi>(url => new GooglePlaySubscriptionApi(url));
             services.AddSingleton<ItemFilterSearchService>();
             services.AddActiveAuctions();
+            services.AddSingleton<ActiveAuctionDetails>();
+            services.AddPlayerOptOut(required: false, fromIndexer: true, onLoaded: (sp, _) =>
+            {
+                sp.GetRequiredService<ActiveAuctionDetails>().OptOutLoaded();
+                return Task.CompletedTask;
+            });
             services.AddSingleton<ActiveAuctionHintService>();
             services.AddSingleton<Coflnet.Sky.Indexer.Client.Api.IUserApi>(
                 new Coflnet.Sky.Indexer.Client.Api.UserApi(Configuration["INDEXER_BASE_URL"]));
