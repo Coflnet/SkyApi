@@ -172,7 +172,8 @@ public class AuctionsControllerArchiveTests
     internal static ModDescriptionService CreateDescriptions() => new(null, null, null, null, null, null,
         NullLogger<ModDescriptionService>.Instance, null, null, null, null, null, null, null, null, null, null);
 
-    internal static AuctionsController CreateController(HypixelContext context, IAuctionApi api, ModDescriptionService descriptions = null)
+    internal static AuctionsController CreateController(HypixelContext context, IAuctionApi api, ModDescriptionService descriptions = null,
+        ActiveAuctionDetails activeDetails = null)
         => new(new AuctionService(), context, NullLogger<AuctionsController>.Instance, null, null, null, null, null, null,
-            null, descriptions, api, null, null, null, null, null, null, null, null, TimeProvider.System);
+            null, descriptions, api, null, null, null, null, null, null, null, null, TimeProvider.System, activeDetails);
 }

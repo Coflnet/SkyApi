@@ -29,6 +29,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Coflnet.Sky.Auctions.Client.Api;
 using AutoMapper;
 using System.Diagnostics;
+using Prometheus;
 using static Coflnet.Sky.Filter.Controllers.FilterController;
 
 namespace Coflnet.Sky.Api.Controller
@@ -60,7 +61,11 @@ namespace Coflnet.Sky.Api.Controller
         ActiveAuctionQueryService activeQueryService;
         ActiveSearchQueryResolver activeSearchResolver;
         ActiveAuctionHintService hintService;
+        ActiveAuctionDetails activeDetails;
         private readonly TimeProvider time;
+
+        internal static readonly Counter DetailsSource = Metrics.CreateCounter("sky_api_auction_details_source",
+            "Auction detail requests by the source that answered them", "source");
 
         /// <summary>How far back the archive is available with premium, premium plus has no limit</summary>
         private const int PremiumArchiveDays = 30;
@@ -95,6 +100,7 @@ namespace Coflnet.Sky.Api.Controller
         /// <param name="activeSearchResolver"></param>
         /// <param name="hintService"></param>
         /// <param name="time">Clock for the archive date limit</param>
+        /// <param name="activeDetails"></param>
         public AuctionsController(AuctionService auctionService,
                                   HypixelContext context,
                                   ILogger<AuctionsController> logger,
@@ -115,8 +121,10 @@ namespace Coflnet.Sky.Api.Controller
                                   ActiveAuctionQueryService activeQueryService,
                                   ActiveSearchQueryResolver activeSearchResolver,
                                   ActiveAuctionHintService hintService,
-                                  TimeProvider time)
+                                  TimeProvider time,
+                                  ActiveAuctionDetails activeDetails)
         {
+            this.activeDetails = activeDetails;
             this.time = time;
             this.activeReplica = activeReplica;
             this.activeQueryService = activeQueryService;
@@ -204,28 +212,8 @@ namespace Coflnet.Sky.Api.Controller
         {
             if (!TryResolveAuctionId(auctionUuid, out var normalizedUuid, out var uid, out var isFullGuid))
                 return BadRequest(new ErrorResponse { Slug = "invalid_auction_uuid", Message = "The auction UUID is invalid" });
-            var result = await context.Auctions.Where(a => a.UId == uid)
-                        .Include(a => a.Enchantments)
-                        .Include(a => a.NbtData)
-                        .Include(a => a.Bids).FirstOrDefaultAsync();
-            if (result == null && isFullGuid)
-            {
-                try
-                {
-                    var archived = await auctionApi.ApiAuctionUuidGetWithHttpInfoAsync(normalizedUuid);
-                    if (archived.StatusCode == System.Net.HttpStatusCode.OK)
-                    {
-                        result = JsonConvert.DeserializeObject<ApiSaveAuction>(archived.RawContent);
-                        logger.LogInformation("Got auction {AuctionUuid} from archive", auctionUuid);
-                    }
-                    else if (archived.StatusCode != System.Net.HttpStatusCode.NotFound)
-                        throw new Coflnet.Sky.Auctions.Client.Client.ApiException((int)archived.StatusCode, "Unexpected status from the auction archive");
-                }
-                catch (Coflnet.Sky.Auctions.Client.Client.ApiException e) when (e.ErrorCode == StatusCodes.Status404NotFound)
-                {
-                    // The generated client throws for a missing archive entry.
-                }
-            }
+            var (result, source) = await FindAuctionDetails(uid, isFullGuid ? normalizedUuid : null);
+            DetailsSource.WithLabels(source).Inc();
             if (result == null)
                 return NotFound(new ErrorResponse { Slug = "auction_not_found", Message = $"The auction {auctionUuid} could not be found" });
             if (string.IsNullOrEmpty(result.ItemName))
@@ -245,6 +233,45 @@ namespace Coflnet.Sky.Api.Controller
             colored.Enchantments = colored.Enchantments.OrderByDescending(e => e.Value).ToList();
             return colored;
         }
+
+        /// <summary>
+        /// Asks MariaDB, the running auctions in memory (not committed by the indexer yet) and the archive.
+        /// The archive needs the full uuid, <paramref name="uuid"/> is null for a request by shortened id.
+        /// </summary>
+        private async Task<(SaveAuction auction, string source)> FindAuctionDetails(long uid, string uuid)
+        {
+            var stored = await context.Auctions.Where(a => a.UId == uid)
+                        .Include(a => a.Enchantments)
+                        .Include(a => a.NbtData)
+                        .Include(a => a.Bids).FirstOrDefaultAsync();
+            if (stored != null)
+                return (stored, "mariadb");
+            var running = activeDetails?.Find(uid, uuid);
+            if (running != null)
+                return (running, "replica");
+            var archived = uuid == null ? null : await FindArchivedDetails(uuid);
+            return (archived, archived == null ? "miss" : "archive");
+        }
+
+        private async Task<SaveAuction> FindArchivedDetails(string uuid)
+        {
+            try
+            {
+                var archived = await auctionApi.ApiAuctionUuidGetWithHttpInfoAsync(uuid);
+                if (archived.StatusCode == System.Net.HttpStatusCode.NotFound)
+                    return null;
+                if (archived.StatusCode != System.Net.HttpStatusCode.OK)
+                    throw new Coflnet.Sky.Auctions.Client.Client.ApiException((int)archived.StatusCode, "Unexpected status from the auction archive");
+                logger.LogInformation("Got auction {AuctionUuid} from archive", uuid);
+                return JsonConvert.DeserializeObject<ApiSaveAuction>(archived.RawContent);
+            }
+            catch (Coflnet.Sky.Auctions.Client.Client.ApiException e) when (e.ErrorCode == StatusCodes.Status404NotFound)
+            {
+                // The generated client throws for a missing archive entry.
+                return null;
+            }
+        }
+
         /// <summary>
         /// Retrieve the uid of an auction (mainly a helper to get the lookup id for another service)
         /// </summary>
