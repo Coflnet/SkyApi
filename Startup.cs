@@ -326,7 +326,7 @@ namespace Coflnet.Sky.Api
             services.AddSingleton<ItemFilterSearchService>();
             services.AddActiveAuctions();
             services.AddSingleton<ActiveAuctionDetails>();
-            services.AddPlayerOptOut(required: false, fromIndexer: true, onLoaded: (sp, _) =>
+            services.AddPlayerOptOut(required: false, onLoaded: (sp, _) =>
             {
                 sp.GetRequiredService<ActiveAuctionDetails>().OptOutLoaded();
                 return Task.CompletedTask;
