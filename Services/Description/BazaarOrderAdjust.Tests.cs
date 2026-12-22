@@ -112,6 +112,19 @@ public class BazaarOrderAdjustTests
         mods[0].Should().NotContain(m => m.Value.Contains("to fill at this price") || m.Value.Contains("Suggested"));
     }
 
+    [TestCase("BUY", "§7Order amount: §a1,024§7x", "§7Filled: §a1k§7/1k §a§l100%!")]
+    [TestCase("SELL", "§7Offer amount: §a300§7x", "§8Expired!")]
+    public void Apply_ClosedOrder_AddsNoQueueOrRelistHints(string side, string amount, string status)
+    {
+        var (auction, description) = Order(side, "100", status);
+        description[2] = amount;
+        var mods = ApplyOrders(new() { DailySellVolume = 24, DailyBuyVolume = 24 },
+            [Entry(20, 101)], [Entry(20, 99)], (auction, description));
+
+        mods[0].Should().NotContain(m => m.Value.Contains("available for better price")
+            || m.Value.Contains("to fill at this price") || m.Value.Contains("Suggested"));
+    }
+
     [TestCase("§7Order amount: §a30,000§7x", "§7Filled: §629k§7/30k §8(96.7%)", 1000)]
     [TestCase("§7Offer amount: §a1,548§7x", "", 1548)]
     [TestCase("§7Order amount: §a1,000§7x", "§7Filled: §61.2k§7/1k", 0)]
