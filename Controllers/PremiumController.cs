@@ -2,6 +2,7 @@ using System.Linq;
 using Coflnet.Sky.Commands.Shared;
 using System.Threading.Tasks;
 using Coflnet.Payments.Client.Api;
+using PaymentApiException = Coflnet.Payments.Client.Client.ApiException;
 using Coflnet.Sky.Core;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
@@ -22,8 +23,8 @@ using StackExchange.Redis;
 
 #nullable enable annotations
 
-namespace Coflnet.Sky.Api.Controller
-{
+namespace Coflnet.Sky.Api.Controller;
+
     /// <summary>
     /// Endpoints for related to paid services
     /// </summary>
@@ -110,16 +111,11 @@ namespace Coflnet.Sky.Api.Controller
         [Microsoft.AspNetCore.Authorization.Authorize]
         public async Task<ActionResult<TopUpIdResponse>> StartTopUp(string productSlug, [FromBody] TopUpArguments args)
         {
-            foreach (var item in Request.Headers)
-            {
-                Console.WriteLine(item.Key + ": " + String.Join(", ", item.Value));
-            }
-
             var user = await GetUserOrDefault();
             if (user == default)
                 return Unauthorized("no googletoken header");
-            if (await MustRejectNewContract(user.Id, configuration))
-                return TermsAcceptanceRequired();
+            if (await CheckTerms(user.Id, legalManifest?.Current) is { } rejection)
+                return rejection;
 
             TopUpOptions options = GetOptions(args, user);
             try
@@ -143,12 +139,12 @@ namespace Coflnet.Sky.Api.Controller
                 throw new CoflnetException("payment_error", message);
         }
 
-        /// <summary>The user facing message from a Payments error body, falling back to the exception message.</summary>
-        internal static string PaymentErrorMessage(Exception ex) => UpstreamPaymentMessage(ex) ?? ex.Message;
+        /// <summary>Only forward user-facing validation messages from Payments.</summary>
+        internal static string PaymentErrorMessage(Exception ex) => UpstreamPaymentMessage(ex) ?? "Payments could not process the request. Please try again later.";
 
         private static string? UpstreamPaymentMessage(Exception ex)
         {
-            if (ex is not Coflnet.Payments.Client.Client.ApiException { ErrorContent: string errorContent })
+            if (ex is not PaymentApiException { ErrorCode: >= 400 and < 500, ErrorContent: string errorContent })
                 return null;
             try
             {
@@ -157,17 +153,15 @@ namespace Coflnet.Sky.Api.Controller
             }
             catch (JsonException)
             {
-                // The upstream body is not an error object; keep the original exception message.
+                // The upstream body is not an error object.
                 return null;
             }
         }
 
         private TopUpOptions GetOptions(TopUpArguments args, GoogleUser user)
         {
-            var realIp = (Request.Headers.Where(h => h.Key.ToLower() == "x-original-forwarded-for" || h.Key.ToLower() == "cf-connecting-ip").Select(h => h.Value).First()).ToString();
-            Console.WriteLine("RealIp: " + realIp);
+            var realIp = BillingIp(HttpContext);
             var fingerprint = GetBrowserFingerprint();
-            Console.WriteLine("Fingerprint: " + fingerprint);
             string locale = GetLocale();
             var options = new TopUpOptions()
             {
@@ -182,6 +176,15 @@ namespace Coflnet.Sky.Api.Controller
                 DiscountCode = args.Discountcode
             };
             return options;
+        }
+
+        // Both public checkout hosts use the Cloudflare-only gateway. Direct requests use the peer.
+        internal static string BillingIp(HttpContext context)
+        {
+            if (context.Request.Headers.TryGetValue("CF-Connecting-IP", out var value)
+                && System.Net.IPAddress.TryParse(value.ToString(), out var address))
+                return Helper.RequestIpUtility.NormalizeIp(address);
+            return Helper.RequestIpUtility.NormalizeIp(context.Connection.RemoteIpAddress);
         }
 
         private string GetLocale()
@@ -211,8 +214,8 @@ namespace Coflnet.Sky.Api.Controller
             var user = await GetUserOrDefault();
             if (user == default)
                 return Unauthorized("no googletoken header");
-            if (await MustRejectNewContract(user.Id, configuration))
-                return TermsAcceptanceRequired();
+            if (await CheckTerms(user.Id, legalManifest?.Current) is { } rejection)
+                return rejection;
 
             try
             {
@@ -226,7 +229,6 @@ namespace Coflnet.Sky.Api.Controller
             }
         }
 
-
         /// <summary>Starts a Google Play top-up.</summary>
         [Route("topup/playstore")]
         [HttpPost]
@@ -236,8 +238,8 @@ namespace Coflnet.Sky.Api.Controller
             var user = await GetUserOrDefault();
             if (user == default)
                 return Unauthorized("no googletoken header");
-            if (await MustRejectNewContract(user.Id, configuration))
-                return TermsAcceptanceRequired();
+            if (await CheckTerms(user.Id, legalManifest?.Current) is { } rejection)
+                return rejection;
             return new PlaystorTopup()
             {
                 UserId = user.Id.ToString()
@@ -317,8 +319,8 @@ namespace Coflnet.Sky.Api.Controller
             var user = await GetUserOrDefault();
             if (user == default)
                 return Unauthorized("no googletoken header");
-            if (await MustRejectNewContract(user.Id, configuration))
-                return TermsAcceptanceRequired();
+            if (await CheckTerms(user.Id, legalManifest?.Current) is { } rejection)
+                return rejection;
 
             try
             {
@@ -383,10 +385,7 @@ namespace Coflnet.Sky.Api.Controller
                         state?.Length ?? 0);
                     return Redirect("https://sky.coflnet.com/linkvertise/fail?reason=invalid-callback");
                 }
-                var result = await WaitForAdResult(database, GetAdResultKey(provider, state));
-                return Redirect(result
-                    ? "https://sky.coflnet.com/linkvertise/success"
-                    : "https://sky.coflnet.com/linkvertise/fail?reason=unconfirmed");
+                return await RedirectAfterLootlabsPostback(database, state);
             }
             if (string.IsNullOrEmpty(hash))
             {
@@ -437,24 +436,36 @@ namespace Coflnet.Sky.Api.Controller
                 var response = await httpClient.PostAsync(url, new StringContent(""));
                 var responseString = await response.Content.ReadAsStringAsync();
                 completed = response.IsSuccessStatusCode && IsSuccessfulLinkvertiseResponse(responseString);
-                logger.LogInformation("Linkvertise callback has valid result {result}", completed);
+                logger.LogInformation(
+                    "Linkvertise callback has valid result {result} (status {status}, response {response})",
+                    completed,
+                    (int)response.StatusCode,
+                    TruncateForLog(responseString));
             }
+            var credited = false;
             var granted = await TryCompleteAdSession(
                 completed,
                 database,
                 provider,
                 state,
                 hash,
-                userId => GrantAdReward(userId, hash));
-            if (granted)
-                return Redirect("https://sky.coflnet.com/linkvertise/success");
-            logger.LogWarning(
-                "Ad callback did not claim a session for provider {provider}; providerConfirmed={providerConfirmed}",
-                provider,
-                completed);
-            return Redirect(completed
-                ? "https://sky.coflnet.com/linkvertise/fail?reason=expired"
-                : "https://sky.coflnet.com/linkvertise/fail?reason=unconfirmed");
+                async userId => credited = await GrantAdReward(userId, hash));
+            if (!granted)
+                logger.LogWarning(
+                    "Ad callback did not claim a session for provider {provider}; providerConfirmed={providerConfirmed}",
+                    provider,
+                    completed);
+            return Redirect(GetAdCallbackRedirectUrl(completed, granted, credited));
+        }
+
+        internal static string GetAdCallbackRedirectUrl(bool providerConfirmed, bool sessionClaimed, bool credited)
+        {
+            const string failBase = "https://sky.coflnet.com/linkvertise/fail?reason=";
+            if (sessionClaimed)
+                return credited
+                    ? "https://sky.coflnet.com/linkvertise/success"
+                    : failBase + "cooldown";
+            return failBase + (providerConfirmed ? "expired" : "unconfirmed");
         }
 
         /// <summary>
@@ -487,7 +498,7 @@ namespace Coflnet.Sky.Api.Controller
 
             var database = redis.GetDatabase();
             var resultKey = GetAdResultKey("lootlabs", state);
-            if (await database.StringGetAsync(resultKey) == "success")
+            if (IsFinalAdResult(await database.StringGetAsync(resultKey)))
                 return Ok();
 
             var granted = await TryCompleteLootlabsPostback(
@@ -498,12 +509,15 @@ namespace Coflnet.Sky.Api.Controller
                 uniqueId,
                 async (userId, hash) =>
                 {
-                    await GrantAdReward(userId, hash);
-                    await database.StringSetAsync(resultKey, "success", TimeSpan.FromHours(4));
+                    var credited = await GrantAdReward(userId, hash);
+                    await database.StringSetAsync(
+                        resultKey,
+                        credited ? AdResultSuccess : AdResultCooldown,
+                        TimeSpan.FromHours(4));
                 });
             if (!granted)
             {
-                if (await database.StringGetAsync(resultKey) == "success")
+                if (IsFinalAdResult(await database.StringGetAsync(resultKey)))
                     return Ok();
                 logger.LogWarning("Lootlabs postback did not claim a pending session");
                 return BadRequest();
@@ -581,6 +595,14 @@ namespace Coflnet.Sky.Api.Controller
             }
         }
 
+        internal static string TruncateForLog(string value, int maxLength = 200)
+        {
+            if (string.IsNullOrEmpty(value))
+                return "";
+            var singleLine = value.ReplaceLineEndings(" ");
+            return singleLine.Length <= maxLength ? singleLine : singleLine[..maxLength] + "...";
+        }
+
         internal static string CreateLinkvertiseRedirect(string callback, string nonce)
         {
             const int encryptedPrefixLength = 67;
@@ -603,21 +625,98 @@ namespace Coflnet.Sky.Api.Controller
                 || reference?.StartsWith("ap-", StringComparison.Ordinal) == true)
             && timestamp > now.AddMinutes(-50);
 
+        /// <summary>
+        /// Looks at the newest transactions (a reward writes a top-up and a purchase).
+        /// The second client parameter is the offset, not the limit: passing 2 there skipped
+        /// exactly the last reward and let one user be rewarded twice within minutes.
+        /// </summary>
+        internal static async Task<bool> HasRecentAdReward(
+            ITransactionApi transactionApi,
+            string userId,
+            DateTime now)
+        {
+            var transactions = await transactionApi.TransactionUUserIdGetAsync(userId, offset: 0, limit: 10);
+            return transactions.Any(t => IsRecentAdReward(t.ProductId, t.Reference, t.TimeStamp, now));
+        }
+
         internal static RedisKey GetAdStateKey(string provider, string state) =>
             $"ad-link:state:{provider}:{state}";
 
         internal static RedisKey GetAdResultKey(string provider, string state) =>
             $"ad-link:result:{provider}:{state}";
 
-        private static async Task<bool> WaitForAdResult(IDatabase database, RedisKey resultKey)
+        /// <summary>
+        /// How long the browser return waits for the LootLabs postback. The postback can arrive a few
+        /// seconds after the browser and only marks the result once the reward is granted, which takes
+        /// several Payments calls (2-8s in production), so a short window showed legit users the fail page.
+        /// </summary>
+        internal static readonly TimeSpan AdResultWaitTime = TimeSpan.FromSeconds(25);
+        internal static readonly TimeSpan AdResultPollInterval = TimeSpan.FromMilliseconds(500);
+
+        private async Task<IActionResult> RedirectAfterLootlabsPostback(IDatabase database, string state)
         {
-            for (var attempt = 0; attempt < 10; attempt++)
+            var aborted = HttpContext.RequestAborted;
+            var result = await WaitForAdResult(
+                database,
+                GetAdResultKey("lootlabs", state),
+                interval => Task.Delay(interval, aborted),
+                aborted);
+            logger.LogInformation("Lootlabs browser return result {result}", result);
+            if (result == AdResultSuccess)
+                return Redirect("https://sky.coflnet.com/linkvertise/success");
+            if (result == AdResultCooldown)
+                return Redirect("https://sky.coflnet.com/linkvertise/fail?reason=cooldown");
+            // still open = the postback never claimed the session; otherwise unknown state or a slow grant
+            var sessionStillOpen = await database.KeyExistsAsync(GetAdStateKey("lootlabs", state));
+            logger.LogWarning(
+                "Lootlabs browser return not confirmed within {seconds}s; sessionStillOpen={sessionStillOpen}",
+                AdResultWaitTime.TotalSeconds,
+                sessionStillOpen);
+            return Redirect("https://sky.coflnet.com/linkvertise/fail?reason=unconfirmed");
+        }
+
+        internal const string AdResultSuccess = "success";
+        internal const string AdResultCooldown = "cooldown";
+
+        internal static bool IsFinalAdResult(RedisValue value) =>
+            value == AdResultSuccess || value == AdResultCooldown;
+
+        /// <summary>
+        /// Polls for the postback result; returns "success", "cooldown" or null when nothing arrived
+        /// in time or the client disconnected.
+        /// </summary>
+        internal static async Task<string> WaitForAdResult(
+            IDatabase database,
+            RedisKey resultKey,
+            Func<TimeSpan, Task> delay,
+            CancellationToken cancellationToken = default)
+        {
+            var attempts = (int)(AdResultWaitTime / AdResultPollInterval);
+            for (var attempt = 0; attempt < attempts; attempt++)
             {
-                if (await database.StringGetAsync(resultKey) == "success")
-                    return true;
-                await Task.Delay(500);
+                var result = await database.StringGetAsync(resultKey);
+                if (IsFinalAdResult(result))
+                    return result.ToString();
+                if (!await TryDelay(delay, cancellationToken))
+                    return null;
             }
-            return false;
+            var last = await database.StringGetAsync(resultKey);
+            return IsFinalAdResult(last) ? last.ToString() : null;
+        }
+
+        private static async Task<bool> TryDelay(Func<TimeSpan, Task> delay, CancellationToken cancellationToken)
+        {
+            if (cancellationToken.IsCancellationRequested)
+                return false;
+            try
+            {
+                await delay(AdResultPollInterval);
+                return true;
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+                return false;
+            }
         }
 
         internal static async Task<bool> TryCompleteAdSession(
@@ -706,15 +805,14 @@ namespace Coflnet.Sky.Api.Controller
             return request;
         }
 
-        private async Task GrantAdReward(string userId, string hash)
+        /// <summary>Returns false when nothing was credited because of the ad reward cooldown.</summary>
+        private async Task<bool> GrantAdReward(string userId, string hash)
         {
-            var transactions = await transactionApi.TransactionUUserIdGetAsync(userId, 2);
-            if (transactions.Any(t => IsRecentAdReward(
-                    t.ProductId,
-                    t.Reference,
-                    t.TimeStamp,
-                    DateTime.UtcNow)))
-                return;
+            if (await HasRecentAdReward(transactionApi, userId, DateTime.UtcNow))
+            {
+                logger.LogInformation("Skipping ad reward for {userId}, one was granted recently", userId);
+                return false;
+            }
 
             logger.LogInformation("Granting ad reward to session user {userId}", userId);
             await topUpApi.TopUpCustomPostAsync(userId, new CustomTopUp()
@@ -728,6 +826,7 @@ namespace Coflnet.Sky.Api.Controller
                 "starter_premium-hour",
                 "ap-" + hash,
                 1);
+            return true;
         }
 
         /// <summary>
@@ -770,15 +869,17 @@ namespace Coflnet.Sky.Api.Controller
             var user = await GetUserOrDefault(true);
             if (user == default)
                 return Unauthorized("no googletoken header");
-            if (await MustRejectNewContract(user.Id, configuration))
-                return TermsAcceptanceRequired();
+            var manifest = legalManifest.Current;
+            var declared = UsesDeclaredPurchase(args);
+            if (await CheckTerms(user.Id, manifest, declared) is { } rejection)
+                return rejection;
             try
             {
                 var reference = args.reference;
                 var count = args.count == 0 ? 1 : args.count;
                 if (string.IsNullOrEmpty(reference))
                     reference = "apiautofill" + DateTime.UtcNow;
-                if (!UsesDeclaredPurchase(args))
+                if (!declared)
                 {
                     if (args.slotIds != null)
                         return BadRequest("Slot extensions require the service declaration.");
@@ -789,25 +890,22 @@ namespace Coflnet.Sky.Api.Controller
                         count);
                     return Ok();
                 }
-                if (MustRejectDeclaredPurchase(
-                        await HasCurrentAgreement(user.Id)))
-                    return TermsAcceptanceRequired();
                 var legalLocale = SubscriptionDeclarationMapper.ResolveLegalLocale(
                     args.legalLocale, GetLocale());
-                var declaration = legalManifest.PremiumEarlyStart
+                var declaration = manifest.PremiumEarlyStart
                     ?? throw new InvalidOperationException(
                         "The Premium declaration is unavailable.");
-                var agreement = legalManifest.Agreement
+                var agreement = manifest.Agreement
                     ?? throw new InvalidOperationException(
                         "The SkyCofl agreement identity is unavailable.");
-                var withdrawal = legalManifest.Withdrawal
+                var withdrawal = manifest.Withdrawal
                     ?? throw new InvalidOperationException(
                         "The withdrawal identity is unavailable.");
                 if (!string.Equals(
                         args.declarationVersion,
                         declaration.Version,
                         StringComparison.Ordinal))
-                    throw new InvalidOperationException(
+                    throw new CoflnetException(SubscriptionDeclarationMapper.InvalidDeclarationSlug,
                         "The Premium declaration changed. Review it and try again.");
                 var purchaseRequest = new ServicePurchaseRequest(
                     reference: reference,
@@ -830,17 +928,14 @@ namespace Coflnet.Sky.Api.Controller
                     user.Id.ToString(), args.slug, purchaseRequest);
                 return Ok();
             }
-            catch (Exception e)
+            catch (PaymentApiException e) when (e.ErrorCode is >= 400 and < 500)
             {
-                throw new CoflnetException("payment_error", e.Message);
+                throw new CoflnetException("payment_error", PaymentErrorMessage(e));
             }
         }
 
         internal static bool UsesDeclaredPurchase(PurchaseArgs args) =>
             !string.IsNullOrWhiteSpace(args?.declarationRequestId);
-
-        internal static bool MustRejectDeclaredPurchase(bool hasCurrentAgreement) =>
-            !TermsAcceptancePolicy.IsCurrent(hasCurrentAgreement);
 
         /// <summary>
         /// Get adjusted prices
@@ -862,9 +957,9 @@ namespace Coflnet.Sky.Api.Controller
                     return NotFound();
                 return Ok(adjusted);
             }
-            catch (Exception e)
+            catch (PaymentApiException e) when (e.ErrorCode is >= 400 and < 500)
             {
-                throw new CoflnetException("payment_error", e.Message);
+                throw new CoflnetException("payment_error", PaymentErrorMessage(e));
             }
         }
         /// <summary>
@@ -895,8 +990,7 @@ namespace Coflnet.Sky.Api.Controller
         }
 
         /// <summary>
-        /// Get transaction history for the signed-in user. Third-party spending apps are intended
-        /// to use this read-only endpoint with a Google ID token issued to their own OAuth client.
+        /// Get transaction history for the signed-in user. Third-party apps must use a user-approved SkyCofl OAuth access token.
         /// </summary>
         /// <returns></returns>
         [Route("premium/transactions")]
@@ -916,9 +1010,9 @@ namespace Coflnet.Sky.Api.Controller
                     return NotFound();
                 return Ok(transactions);
             }
-            catch (Exception e)
+            catch (PaymentApiException e) when (e.ErrorCode is >= 400 and < 500)
             {
-                throw new CoflnetException("payment_error", e.Message);
+                throw new CoflnetException("payment_error", PaymentErrorMessage(e));
             }
         }
         /// <summary>
@@ -930,20 +1024,22 @@ namespace Coflnet.Sky.Api.Controller
         /// <param name="assignSlots">Return to the slot management page after checkout</param>
         /// <param name="provider">stripe, paypal or lemonsqueezy; defaults to lemonsqueezy</param>
         /// <param name="country">Optional ISO country the buyer selected; defaults to the request country</param>
+        /// <param name="northernIreland">True for a GB billing postcode starting with BT. The postcode stays in the browser.</param>
         /// <param name="declaration">Optional early performance declaration (withdrawal right); required by Payments once its enforcement is on</param>
         /// <returns></returns>
         [Route("premium/subscription/{subscriptionSlug}")]
         [HttpPost]
         [Microsoft.AspNetCore.Authorization.Authorize]
-        public async Task<ActionResult<TopUpIdResponse>> PurchaseServiceSubscription(string subscriptionSlug, string creatorCode = null, string discountcode = null, bool assignSlots = false, string provider = null, string country = null, [FromBody] SubscriptionDeclarationArgs declaration = null)
+        public async Task<ActionResult<TopUpIdResponse>> PurchaseServiceSubscription(string subscriptionSlug, string creatorCode = null, string discountcode = null, bool assignSlots = false, string provider = null, string country = null, [FromBody] SubscriptionDeclarationArgs declaration = null, bool northernIreland = false)
         {
             if (!SubscriptionCheckoutRouter.TryNormalize(provider, out var normalizedProvider))
                 return BadRequest("Unknown subscription provider");
             var user = await GetUserOrDefault();
             if (user == default)
                 return Unauthorized("no googletoken header");
-            if (await MustRejectNewContract(user.Id, configuration))
-                return TermsAcceptanceRequired();
+            var manifest = legalManifest.Current;
+            if (await CheckTerms(user.Id, manifest) is { } rejection)
+                return rejection;
             try
             {
                 TopUpOptions options = GetOptions(new(), user);
@@ -953,13 +1049,13 @@ namespace Coflnet.Sky.Api.Controller
                 if (assignSlots)
                     options.SuccessUrl = "https://sky.coflnet.com/account?slots=checkout#purchased-slots";
                 options.Country = NormalizeCountry(country);
-                options.Region = RequestBuyerRegion(country);
+                options.Region = RequestBuyerRegion(country, northernIreland);
                 options.ServicePerformanceDeclaration = SubscriptionDeclarationMapper.ToDeclaration(
-                    declaration, GetLocale(), legalManifest.PremiumEarlyStart, legalManifest.Agreement, legalManifest.Withdrawal);
+                    declaration, GetLocale(), manifest?.PremiumEarlyStart, manifest?.Agreement, manifest?.Withdrawal);
                 var link = await SubscriptionCheckoutRouter.Subscribe(topUpApi, normalizedProvider, user.Id.ToString(), subscriptionSlug, options);
                 return Ok(link);
             }
-            catch (Exception e)
+            catch (PaymentApiException e) when (e.ErrorCode is >= 400 and < 500)
             {
                 // Payments explains country mismatches and unavailable providers in the error body.
                 var message = PaymentErrorMessage(e);
@@ -989,13 +1085,14 @@ namespace Coflnet.Sky.Api.Controller
 
         /// <summary>Gets the subscription providers the buyer can choose for a plan.</summary>
         /// <param name="country">ISO country of the buyer</param>
+        /// <param name="northernIreland">True for a GB billing postcode starting with BT. The postcode stays in the browser.</param>
         /// <param name="productSlug">Optional plan slug; PayPal is only offered for plans it supports</param>
         [HttpGet]
         [Route("premium/subscription/providers")]
-        public async Task<IEnumerable<SubscriptionProviderOption>> GetSubscriptionProviders(string country = null, string productSlug = null)
+        public async Task<IEnumerable<SubscriptionProviderOption>> GetSubscriptionProviders(string country = null, string productSlug = null, bool northernIreland = false)
         {
             var buyerCountry = RequestBuyerCountry(country);
-            var region = RequestBuyerRegion(country);
+            var region = RequestBuyerRegion(country, northernIreland);
             return await FallbackWhenPaymentsLacksEndpoint(
                 () => topUpApi.TopUpSubscribeProvidersGetAsync(buyerCountry, productSlug, region),
                 new List<SubscriptionProviderOption>());
@@ -1018,16 +1115,17 @@ namespace Coflnet.Sky.Api.Controller
         }
 
         /// <summary>Gets the promotion applied automatically to new subscriptions.</summary>
+        /// <param name="northernIreland">True for a GB billing postcode starting with BT. The postcode stays in the browser.</param>
         /// <param name="country">ISO country of the buyer</param>
         /// <returns>The discount, or 204 when there is none</returns>
         [HttpGet]
         [Route("premium/discount/auto")]
         [ProducesResponseType(typeof(AutoDiscount), 200)]
         [ProducesResponseType(204)]
-        public async Task<ActionResult<AutoDiscount>> GetAutoDiscount(string country = null, [FromServices] IMemoryCache cache = null)
+        public async Task<ActionResult<AutoDiscount>> GetAutoDiscount(string country = null, [FromServices] IMemoryCache cache = null, bool northernIreland = false)
         {
             var normalizedCountry = RequestBuyerCountry(country);
-            var region = RequestBuyerRegion(country);
+            var region = RequestBuyerRegion(country, northernIreland);
             var discount = await cache.GetOrCreateAsync(AutoDiscountCacheKey(normalizedCountry, region), entry =>
             {
                 entry.AbsoluteExpirationRelativeToNow = TimeSpan.FromSeconds(60);
@@ -1041,8 +1139,10 @@ namespace Coflnet.Sky.Api.Controller
         internal static string AutoDiscountCacheKey(string country, string region = null)
             => "premium-auto-discount-" + country + (region == null ? "" : "-" + region);
 
-        internal string RequestBuyerRegion(string country)
+        internal string RequestBuyerRegion(string country, bool northernIreland = false)
         {
+            if (northernIreland && RequestBuyerCountry(country) == "GB")
+                return "NIR";
             Request.Headers.TryGetValue("cf-ipcountry", out StringValues ipCountry);
             Request.Headers.TryGetValue("cf-region-code", out StringValues regionCode);
             return BuyerRegion(country, ipCountry.ToString(), regionCode.ToString());
@@ -1163,15 +1263,15 @@ namespace Coflnet.Sky.Api.Controller
             var user = await GetUserOrDefault();
             if (user == default)
                 return Unauthorized("no googletoken header");
-            if (await MustRejectNewContract(user.Id, configuration))
-                return TermsAcceptanceRequired();
+            if (await CheckTerms(user.Id, legalManifest?.Current) is { } rejection)
+                return rejection;
             try
             {
                 await subscriptionApi.ApiSubscriptionResumeSubscriptionIdPostAsync(externalId, user.Id.ToString());
             }
-            catch (Exception e)
+            catch (PaymentApiException e) when (e.ErrorCode is >= 400 and < 500)
             {
-                throw new CoflnetException("reactivate_failed", e.Message);
+                throw new CoflnetException("reactivate_failed", PaymentErrorMessage(e));
             }
             return Ok();
         }
@@ -1194,17 +1294,17 @@ namespace Coflnet.Sky.Api.Controller
             var user = await GetUserOrDefault();
             if (user == default)
                 return Unauthorized("no googletoken header");
-            if (await MustRejectNewContract(user.Id, configuration))
-                return TermsAcceptanceRequired();
+            var manifest = legalManifest.Current;
+            if (await CheckTerms(user.Id, manifest) is { } rejection)
+                return rejection;
             SubscriptionExtensionRequest request;
             try
             {
                 request = BuildExtensionRequest(
-                    externalId, declaration, GetLocale(), legalManifest.PremiumEarlyStart, legalManifest.Agreement, legalManifest.Withdrawal);
+                    externalId, declaration, GetLocale(), manifest?.PremiumEarlyStart, manifest?.Agreement, manifest?.Withdrawal);
             }
             catch (InvalidOperationException e)
             {
-                // the manifest changed while the page was open, same answer as the checkout
                 throw new CoflnetException("payment_error", e.Message);
             }
             return await RequestExtension(subscriptionApi, user.Id.ToString(), externalId, request, logger);
@@ -1311,17 +1411,17 @@ namespace Coflnet.Sky.Api.Controller
             var user = await GetUserOrDefault();
             if (user == default)
                 return Unauthorized("no googletoken header");
-            if (await MustRejectNewContract(user.Id, configuration))
-                return TermsAcceptanceRequired();
+            var manifest = legalManifest.Current;
+            if (await CheckTerms(user.Id, manifest) is { } rejection)
+                return rejection;
             SubscriptionTermSwitchRequest request;
             try
             {
                 request = BuildTermSwitchRequest(
-                    externalId, args, GetLocale(), legalManifest.PremiumEarlyStart, legalManifest.Agreement, legalManifest.Withdrawal);
+                    externalId, args, GetLocale(), manifest?.PremiumEarlyStart, manifest?.Agreement, manifest?.Withdrawal);
             }
             catch (InvalidOperationException e)
             {
-                // the manifest changed while the page was open, same answer as the checkout
                 throw new CoflnetException("payment_error", e.Message);
             }
             return await RequestTermSwitch(subscriptionApi, user.Id.ToString(), externalId, request, logger);
@@ -1477,47 +1577,31 @@ namespace Coflnet.Sky.Api.Controller
             return new CoflnetException(slug, message);
         }
 
-        private ObjectResult TermsAcceptanceRequired()
+        internal static bool RequiresAcceptance(IConfiguration configuration, bool declared) =>
+            declared || configuration?.GetValue<bool>("LEGAL:ENFORCE_CURRENT_TERMS") == true;
+
+        private async Task<ObjectResult?> CheckTerms(int userId, LegalManifestSnapshot? manifest, bool declared = false)
         {
-            if (!TermsAcceptancePolicy.IsEffective())
+            if (!RequiresAcceptance(configuration, declared))
+                return null;
+            var agreement = manifest?.Agreement;
+            if (agreement == null)
                 return StatusCode(StatusCodes.Status503ServiceUnavailable, new
                 {
                     slug = "terms_publication_unavailable",
                     message = "New purchases and subscription changes are temporarily unavailable because the Terms publication time is not configured."
                 });
+            if (await legalManifest.GetAcceptance(userId, agreement) != null)
+                return null;
             return StatusCode(StatusCodes.Status428PreconditionRequired, new
             {
                 slug = "terms_acceptance_required",
                 message = "Accept the current SkyCofl Agreement at https://sky.coflnet.com/premium before starting a new purchase, top-up, upgrade, subscription reactivation or subscription renewal.",
-                agreementId = TermsAcceptancePolicy.CurrentAgreementId,
-                version = TermsAcceptancePolicy.CurrentVersion,
-                hash = TermsAcceptancePolicy.CurrentHash,
-                agreementUrl = TermsAcceptancePolicy.CurrentAgreementUrl
+                agreementId = agreement.Id,
+                version = agreement.Version,
+                hash = agreement.Hash,
+                agreementUrl = agreement.Url
             });
-        }
-
-        private static async Task<bool> MustRejectNewContract(
-            int userId,
-            IConfiguration configuration) =>
-            MustRejectNewContract(
-                await HasCurrentAgreement(userId),
-                configuration);
-
-        internal static bool MustRejectNewContract(
-            bool hasCurrentAgreement,
-            IConfiguration configuration) =>
-            configuration?.GetValue<bool>(
-                "LEGAL:ENFORCE_CURRENT_TERMS") == true
-            && !TermsAcceptancePolicy.CanStartNewContract(hasCurrentAgreement);
-
-        private static async Task<bool> HasCurrentAgreement(int userId)
-        {
-            if (string.IsNullOrEmpty(TermsAcceptancePolicy.CurrentHash))
-                return false;
-            return await UserService.Instance.GetAgreementAcceptance(
-                userId,
-                TermsAcceptancePolicy.CurrentAgreementId,
-                TermsAcceptancePolicy.CurrentHash) != null;
         }
 
         /// <summary>Switches a subscription to another tier.</summary>
@@ -1529,8 +1613,8 @@ namespace Coflnet.Sky.Api.Controller
             var user = await GetUserOrDefault();
             if (user == default)
                 return Unauthorized("no googletoken header");
-            if (await MustRejectNewContract(user.Id, configuration))
-                return TermsAcceptanceRequired();
+            if (await CheckTerms(user.Id, legalManifest?.Current) is { } rejection)
+                return rejection;
             if (string.IsNullOrWhiteSpace(targetProductSlug))
                 return BadRequest("Select a subscription plan.");
             return await ForwardSubscriptionResponse(subscriptionApi.ApiSubscriptionSubscriptionIdSwitchPutAsync(
@@ -1555,7 +1639,7 @@ namespace Coflnet.Sky.Api.Controller
             {
                 return await request;
             }
-            catch (Coflnet.Payments.Client.Client.ApiException ex) when (ex.ErrorCode is >= 400 and <= 599)
+            catch (PaymentApiException ex) when (ex.ErrorCode is >= 400 and < 500)
             {
                 return new ContentResult { StatusCode = ex.ErrorCode, ContentType = "application/json",
                     Content = ex.ErrorContent as string };
@@ -1614,4 +1698,3 @@ namespace Coflnet.Sky.Api.Controller
             return HttpContext.Connection.RemoteIpAddress?.ToString();
         }
     }
-}

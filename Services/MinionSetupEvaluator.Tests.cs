@@ -4,6 +4,7 @@ using System.Collections.Generic;
 using System.Linq;
 using AwesomeAssertions;
 using Coflnet.Sky.Commands.Shared;
+using Coflnet.Sky.Core;
 using NUnit.Framework;
 
 namespace Coflnet.Sky.Api.Services;
@@ -117,6 +118,95 @@ public class MinionSetupEvaluatorTests
         fuel.PaybackHours.Should().BeNull();
         var expectedGain = baseline * 0.9 * 5 / 12 - 2 / 12.0;
         fuel.DeltaCoinsPerHour.Should().BeApproximately(expectedGain, 0.6);
+    }
+
+    [Test]
+    public void TierUpgradeChargesOnlyTheNextRecipeAndRequiresItsFullPrice()
+    {
+        var coal = Minion("Coal Minion", "Mining", "COAL", 1) with
+        {
+            Storage = [64, 192],
+            Upgrade = [[Cost("COAL", 80)], [Cost("ENCHANTED_COAL", 8)]]
+        };
+        var setup = Setup("COAL_GENERATOR_1");
+        var evaluator = new MinionSetupEvaluator([coal], Market(("COAL", 5, 4), ("ENCHANTED_COAL", 50, 40)));
+        var option = Evaluate(evaluator, setup).Options.Single(o => o.Kind == "tier");
+        option.Tag.Should().Be("COAL_GENERATOR_2");
+        option.ItemCost.Should().Be(400);
+        option.DeltaCoinsPerHour.Should().BeApproximately(128 * 5 / 12d, 0.01);
+        Evaluate(evaluator, Setup("COAL_GENERATOR_2")).Options.Should().NotContain(o => o.Kind == "tier");
+        Evaluate(new MinionSetupEvaluator([coal], Market(("COAL", 5, 4))), setup).Options.Should().NotContain(o => o.Kind == "tier");
+    }
+
+    [TestCase("FISHING_GENERATOR_2")]
+    [TestCase("COD_GENERATOR_2")]
+    public void CodTierUpgradeUsesTheCurrentTag(string generatorTag)
+    {
+        var cod = Minion("Cod Minion", "Fishing", "RAW_FISH", 1, tiers: 3) with { Storage = [64, 64, 192] };
+        var evaluator = new MinionSetupEvaluator([cod], Market(("RAW_FISH", 5, 4)));
+
+        Evaluate(evaluator, Setup(generatorTag)).Options.Single(o => o.Kind == "tier").Tag.Should().Be("COD_GENERATOR_3");
+    }
+
+    [Test]
+    public void SmelterCannotTransferFromIronToDiamond()
+    {
+        var iron = Minion("Iron Minion", "Mining", "IRON_ORE", 1);
+        var diamond = Minion("Diamond Minion", "Mining", "DIAMOND", 100);
+        var evaluator = new MinionSetupEvaluator([iron, diamond], Market(("DIAMOND", 100, 90)));
+        Evaluate(evaluator, Setup("IRON_GENERATOR_1")).Replacements.Should().ContainSingle();
+        Evaluate(evaluator, Setup("IRON_GENERATOR_1", upgrades: ["AUTO_SMELTER"])).Replacements.Should().BeEmpty();
+    }
+
+    [Test]
+    public void TimedDropsStopWhenStorageFillsDuringTheBurn()
+    {
+        var coal = Minion("Coal Minion", "Mining", "COAL", 0, delay: 15);
+        var evaluator = new MinionSetupEvaluator([coal], Market(("RAW_SOULFLOW", 100, 90)));
+        var setup = Setup("COAL_GENERATOR_1", "FOUL_FLESH", upgrades: ["SOULFLOW_ENGINE"]);
+        var soulflowPerHour = 3600d / 105;
+        var expected = 64 * soulflowPerHour / (114 + soulflowPerHour);
+        Evaluate(evaluator, setup, 12).CoinsPerHour.Should().BeApproximately(expected * 100 / 12, 0.01);
+    }
+
+    [Test]
+    public void ExpiringFuelsKeepTheSameProductsOnBothSidesOfTheBurn()
+    {
+        // Exclusive flower fuels change the output set but never expire.
+        MinionSetupData.Fuels.Where(f => !f.Permanent).Should().OnlyContain(f => f.OnlyFor == null);
+    }
+
+    [Test]
+    public void HopperSellsOnlyTheDropsProducedAfterStorageFills()
+    {
+        var coal = Minion("Coal Minion", "Mining", "COAL", 0, delay: 15, storage: 960);
+        var market = Market() with { Prices = new Dictionary<string, MinionItemPrice> { ["RAW_SOULFLOW"] = new(100, 90, 20) } };
+        var evaluator = new MinionSetupEvaluator([coal], market);
+        var setup = Setup("COAL_GENERATOR_1", "FOUL_FLESH", "BUDGET_HOPPER", "SOULFLOW_ENGINE");
+        var soulflow = 3600d / 105;
+        var fillHours = 5 + (960 - 5 * (114 + soulflow)) / (60 + soulflow);
+        var result = Evaluate(evaluator, setup, 12);
+        result.HoursToFill.Should().BeApproximately(fillHours, 0.01);
+        result.CoinsPerHour.Should().BeApproximately(soulflow * (fillHours * 100 + (12 - fillHours) * 10) / 12, 0.01);
+    }
+
+    [Test]
+    public void DualCompactorsMakeSnowBlocksBeforeEnchanting()
+    {
+        var snow = Minion("Snow Minion", "Mining", "SNOW_BALL", 1, storage: 576);
+        var market = Market() with { Compaction = new Dictionary<string, MinionCompaction> { ["SNOW_BALL"] = new("ENCHANTED_SNOW_BLOCK", 640) } };
+        var evaluator = new MinionSetupEvaluator([snow], market);
+        var both = Evaluate(evaluator, Setup("SNOW_GENERATOR_1", upgrades: ["COMPACTOR", "SUPER_COMPACTOR_3000"]));
+        var plain = Evaluate(evaluator, Setup("SNOW_GENERATOR_1", upgrades: ["COMPACTOR"]));
+        both.HoursToFill.Should().BeGreaterThan(plain.HoursToFill.Value);
+    }
+
+    [TestCase(64, 64 * 28 / 10800d)]
+    [TestCase(1600, 3 + (1600 * 28 - 3 * 10800) / 3600d)]
+    public void FillTimeAccountsForCatalystBurningFirst(int storage, double hours)
+    {
+        var result = Evaluate(CoalEvaluator(storage, ("CATALYST", 2, 1)), Setup("COAL_GENERATOR_2", "CATALYST"));
+        result.HoursToFill.Should().BeApproximately(hours, 0.01);
     }
 
     [Test]
@@ -309,21 +399,44 @@ public class MinionSetupEvaluatorTests
         worn.CoinsPerHour.Should().BeApproximately(plain.CoinsPerHour!.Value * 1.15, 0.1);
     }
 
-    [Test]
-    public void ASoulflowEngine_GivesNoFigureAndNoAdvice()
+    [TestCase("SOULFLOW_ENGINE", 105)]
+    [TestCase("LESSER_SOULFLOW_ENGINE", 185)]
+    public void SoulflowEnginesHalveBaseDropsAndProduceOnAnOfflineTimer(string tag, int seconds)
     {
-        var evaluator = WheatEvaluator(("DIAMOND_SPREADING", 500, 400), ("DIAMOND", 100, 90));
+        var evaluator = WheatEvaluator(("RAW_SOULFLOW", 100, 90));
+        var result = Evaluate(evaluator, Setup("WHEAT_GENERATOR_2", null, null, tag));
+        result.CoinsPerHour.Should().BeApproximately(5 * 0.5 * 3600 / 28 + 100 * 3600d / seconds, 0.01);
+    }
 
-        foreach (var engine in new[] { "SOULFLOW_ENGINE", "LESSER_SOULFLOW_ENGINE" })
+    [Test]
+    public void FourDropsGiveFourTimesTheSpreadingGain()
+    {
+        var snow = Minion("Snow Minion", "Mining", "SNOW_BALL", 1, storage: 6400, delay: 6.5)
+            with { Products = [Product("SNOW_BALL", 1, 4)] };
+        var evaluator = new MinionSetupEvaluator([snow], Market(("DIAMOND", 10, 9), ("DIAMOND_SPREADING", 100, 90)));
+        var result = Evaluate(evaluator, Setup("SNOW_GENERATOR_1"), 1);
+        result.Options.Single(o => o.Tag == "DIAMOND_SPREADING").DeltaCoinsPerHour.Should().BeApproximately(3600d / 13 * 4, 0.01);
+    }
+
+    [Test]
+    public void DwarvenCompactorSmeltsBeforeCompacting()
+    {
+        var market = Market(("IRON_INGOT", 10, 9), ("ENCHANTED_IRON", 100, 90)) with
         {
-            var result = Evaluate(evaluator, Setup("WHEAT_GENERATOR_2", null, null, engine));
+            Compaction = new Dictionary<string, MinionCompaction> { ["IRON_INGOT"] = new("ENCHANTED_IRON", 160) }
+        };
+        var iron = Minion("Iron Minion", "Mining", "IRON_ORE", 3, storage: 640, delay: 10);
+        var evaluator = new MinionSetupEvaluator([iron], market);
+        Evaluate(evaluator, Setup("IRON_GENERATOR_1", null, null, "DWARVEN_COMPACTOR"), 1).CoinsPerHour.Should().Be(300);
+    }
 
-            result.Known.Should().BeTrue();
-            result.UnreliableFigure.Should().BeTrue();
-            result.CoinsPerHour.Should().BeNull();
-            result.Options.Should().BeEmpty();
-            result.Replacements.Should().BeEmpty();
-        }
+    [TestCase("SLAYER_PROMOTION")]
+    [TestCase("ENCHANTED_EGG")]
+    public void UnverifiedOrIncompatibleUpgradesDoNotGiveAdvice(string tag)
+    {
+        var result = Evaluate(WheatEvaluator(), Setup("WHEAT_GENERATOR_2", null, null, tag));
+        result.UnreliableFigure.Should().BeTrue();
+        result.Options.Should().BeEmpty();
     }
 
     [Test]
@@ -340,7 +453,20 @@ public class MinionSetupEvaluatorTests
     }
 
     [Test]
-    public void AWornSuperCompactor_ValuesOnlyTheCompactedForm()
+    public void DiamondSpreadingContributesToTheSameCompactedBatch()
+    {
+        var market = Market(("DIAMOND", 5, 4), ("ENCHANTED_DIAMOND", 100, 90)) with
+        {
+            Compaction = new Dictionary<string, MinionCompaction> { ["DIAMOND"] = new("ENCHANTED_DIAMOND", 160) }
+        };
+        var evaluator = new MinionSetupEvaluator([Minion("Diamond Minion", "Mining", "DIAMOND", 1, storage: 640, delay: 12)], market);
+        var setup = Setup("DIAMOND_GENERATOR_2", null, null, "SUPER_COMPACTOR_3000", "DIAMOND_SPREADING");
+        // 150 harvests + 15 bonus diamonds make one enchanted diamond and five raw.
+        Evaluate(evaluator, setup, 1).CoinsPerHour.Should().Be(125);
+    }
+
+    [Test]
+    public void AWornSuperCompactor_ValuesCompleteBatchesAndTheRawRemainder()
     {
         var market = new MinionMarket(
             new Dictionary<string, MinionItemPrice> { ["COAL"] = new(5, 4), ["ENCHANTED_COAL"] = new(100, 90) },
@@ -350,8 +476,8 @@ public class MinionSetupEvaluatorTests
         var raw = Evaluate(evaluator, Setup("COAL_GENERATOR_2")).CoinsPerHour!.Value;
         var compacted = Evaluate(evaluator, Setup("COAL_GENERATOR_2", null, null, "SUPER_COMPACTOR_3000")).CoinsPerHour!.Value;
 
-        // 12 h at 28 s per harvest is 1542 coal, 9.64 enchanted coal at 100: worse than selling raw, and the compactor cannot be skipped
-        compacted.Should().BeApproximately(1542.86 / 160 * 100 / 12, 0.5);
+        // 12 h at 28 s per harvest is 1542 coal, 9 enchanted coal at 100 and the remaining coal at 5: worse than selling raw, and the compactor cannot be skipped
+        compacted.Should().BeApproximately((9 * 100 + (1542.86 - 9 * 160) * 5) / 12, 0.5);
         compacted.Should().BeLessThan(raw);
     }
 
@@ -448,7 +574,7 @@ public class MinionSetupEvaluatorTests
     }
 
     [Test]
-    public void ReplacementsAndOptions_AreCapped()
+    public void ReplacementsAndOptionsIncludeLowerGainAlternativesForThePaybackFilter()
     {
         var many = Enumerable.Range(0, 8).Select(i => Minion($"M{i} Minion", "Mining", $"P{i}", 1, storage: 6400)).ToList();
         var prices = Enumerable.Range(0, 8).Select(i => ($"P{i}", 10.0 * (i + 1), 1.0)).ToList();
@@ -459,9 +585,23 @@ public class MinionSetupEvaluatorTests
 
         var result = Evaluate(evaluator, Setup("M0_GENERATOR_2"));
 
-        result.Replacements.Should().HaveCount(MinionSetupEvaluator.MaxReplacements);
+        result.Replacements.Should().HaveCount(many.Count - 1);
         result.Replacements.Select(r => r.DeltaCoinsPerHour).Should().BeInDescendingOrder();
         result.Options.Select(o => o.DeltaCoinsPerHour).Should().BeInDescendingOrder();
+    }
+
+    [Test]
+    public void InstallingANoopUpgradeCannotChangeHopperProceeds()
+    {
+        var coal = Minion("Coal Minion", "Mining", "COAL", 1);
+        var evaluator = new MinionSetupEvaluator([coal], Market() with
+        {
+            Prices = new Dictionary<string, MinionItemPrice> { ["COAL"] = new(12, 9, 10) }
+        });
+        var plain = Evaluate(evaluator, Setup("COAL_GENERATOR_1", null, "BUDGET_HOPPER"));
+        var smelter = Evaluate(evaluator, Setup("COAL_GENERATOR_1", null, "BUDGET_HOPPER", "DWARVEN_COMPACTOR"));
+        smelter.CoinsPerHour.Should().Be(plain.CoinsPerHour);
+        plain.CoinsPerHour.Should().BeApproximately((64 * 12 + (12 * 3600d / 28 - 64) * 5) / 12, 0.01);
     }
 
     [Test]

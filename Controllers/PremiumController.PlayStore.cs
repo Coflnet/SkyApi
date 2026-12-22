@@ -45,8 +45,8 @@ public partial class PremiumController
         var user = await GetUserOrDefault(authenticatedOnly: true);
         if (user == null)
             return Unauthorized("no googletoken header");
-        if (await MustRejectNewContract(user.Id, configuration))
-            return TermsAcceptanceRequired();
+        if (await CheckTerms(user.Id, legalManifest?.Current) is { } rejection)
+            return rejection;
 
         using var key = ECDsa.Create();
         if (!PlayCheckoutSigner.TryLoadKey(key, configuration[PlayCheckoutSigner.ConfigurationKey]))

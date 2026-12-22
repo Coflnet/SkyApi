@@ -10,8 +10,8 @@ using Microsoft.Extensions.Primitives;
 using IndexerTermsAcceptance = Coflnet.Sky.Indexer.Client.Model.TermsAcceptance;
 using IndexerUserApi = Coflnet.Sky.Indexer.Client.Api.IUserApi;
 
-namespace Coflnet.Sky.Api.Controller
-{
+namespace Coflnet.Sky.Api.Controller;
+
 #nullable enable
     /// <summary>
     /// Endpoints for flips
@@ -24,6 +24,7 @@ namespace Coflnet.Sky.Api.Controller
         private GoogletokenService tokenService;
         private SettingsService settingsService;
         private AccountDeletionService accountDeletionService;
+        private readonly LegalManifestService legalManifest;
 
         /// <summary>
         /// Creates a new instance of <see cref="UserController"/>
@@ -31,14 +32,17 @@ namespace Coflnet.Sky.Api.Controller
         /// <param name="premiumService"></param>
         /// <param name="settingsService"></param>
         /// <param name="accountDeletionService"></param>
+        /// <param name="legalManifest">Verified agreements for sign-in and purchases.</param>
         public UserController(
             GoogletokenService premiumService,
             SettingsService settingsService,
-            AccountDeletionService accountDeletionService)
+            AccountDeletionService accountDeletionService,
+            LegalManifestService legalManifest)
         {
             this.tokenService = premiumService;
             this.settingsService = settingsService;
             this.accountDeletionService = accountDeletionService;
+            this.legalManifest = legalManifest;
         }
 
         /// <summary>
@@ -96,10 +100,11 @@ namespace Coflnet.Sky.Api.Controller
             var user = await GetUserOrDefault();
             if (user == default)
                 return Unauthorized("no googletoken header");
-            var acceptance = await GetCurrentAgreementAcceptance(user.Id);
+            var policy = legalManifest.Policy;
+            var acceptance = await legalManifest.GetAcceptance(user.Id, policy.Active?.Agreement);
             var canContinue = acceptance != null
                 || await UserService.Instance.CanSignInUnderPriorAgreement(user);
-            return Ok(TermsAcceptancePolicy.GetStatus(
+            return Ok(policy.GetStatus(
                 acceptance != null,
                 acceptance?.AcceptedAtUtc,
                 locale: locale,
@@ -120,20 +125,22 @@ namespace Coflnet.Sky.Api.Controller
         {
             if (request is null)
                 return BadRequest("request body is required");
-            var user = await GetUserOrDefault();
+            var user = await GetUserOrDefault(siteOnly: true);
             if (user == default)
                 return Unauthorized("no googletoken header");
-            var existing = await GetCurrentAgreementAcceptance(user.Id);
+            var policy = legalManifest.Policy;
+            var existing = await legalManifest.GetAcceptance(user.Id, policy.Active?.Agreement);
             var canContinue = existing != null
                 || await UserService.Instance.CanSignInUnderPriorAgreement(user);
-            var agreement = TermsAcceptancePolicy.GetAcceptanceAgreement(canContinue);
-            if (!TermsAcceptancePolicy.CanAcceptAgreement(canContinue))
+            var manifest = policy.ForAcceptance(canContinue);
+            if (manifest == null)
                 return Conflict(new
                 {
                     slug = "terms_not_effective",
                     message = "This SkyCofl agreement is not yet available for acceptance.",
-                    effectiveAtUtc = TermsAcceptancePolicy.NextVersionEffectiveAtUtc
+                    effectiveAtUtc = policy.Pending?.Agreement.EffectiveFromUtc
                 });
+            var agreement = manifest.Agreement;
             if (!string.Equals(
                     request.Hash,
                     agreement.Hash,
@@ -142,7 +149,7 @@ namespace Coflnet.Sky.Api.Controller
                 {
                     slug = "terms_version_changed",
                     message = "The SkyCofl agreement changed. Review the current version before accepting.",
-                    current = TermsAcceptancePolicy.GetStatus(
+                    current = policy.GetStatus(
                         existing != null,
                         existing?.AcceptedAtUtc,
                         locale: locale,
@@ -160,22 +167,12 @@ namespace Coflnet.Sky.Api.Controller
                 agreement.Hash,
                 acceptedAtUtc,
                 source));
-            return Ok(TermsAcceptancePolicy.GetStatus(
+            return Ok(policy.GetStatus(
                 true,
                 acceptedAtUtc,
                 locale: locale,
                 canContinueWithoutAccepting: true,
-                agreementOverride: agreement));
-        }
-
-        private static Task<AgreementAcceptanceRecord?> GetCurrentAgreementAcceptance(int userId)
-        {
-            if (string.IsNullOrEmpty(TermsAcceptancePolicy.CurrentHash))
-                return Task.FromResult<AgreementAcceptanceRecord?>(null);
-            return UserService.Instance.GetAgreementAcceptance(
-                userId,
-                TermsAcceptancePolicy.CurrentAgreementId,
-                TermsAcceptancePolicy.CurrentHash);
+                acceptedManifest: manifest));
         }
 
         /// <summary>
@@ -193,19 +190,20 @@ namespace Coflnet.Sky.Api.Controller
         [Microsoft.AspNetCore.Authorization.Authorize]
         public async Task<ActionResult<AccountDeletionResult>> DeleteAccount()
         {
-            var user = await GetUserOrDefault();
+            var user = await GetUserOrDefault(siteOnly: true);
             if (user == default)
                 return Unauthorized("no googletoken header");
             var result = await accountDeletionService.DeleteAccount(user);
             return Accepted(result);
         }
 
-        private async Task<GoogleUser?> GetUserOrDefault()
+        private async Task<GoogleUser?> GetUserOrDefault(bool siteOnly = false)
         {
             if (!Request.Headers.TryGetValue("GoogleToken", out StringValues value)
                 && !Request.Headers.TryGetValue("Authorization", out value))
                 return null;
+            if (siteOnly && GoogletokenService.IsDelegated(value.ToString()))
+                return null;
             return await tokenService.GetUserWithToken(value);
         }
     }
-}

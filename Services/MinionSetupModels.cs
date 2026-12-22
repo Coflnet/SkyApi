@@ -51,14 +51,14 @@ public record MinionSetupEvaluationResponse(IReadOnlyList<MinionSetupResult> Set
 /// <param name="UnpricedFuel">The worn fuel has no price, its running cost is missing from <paramref name="CoinsPerHour"/></param>
 /// <param name="Options">Single changes with a positive gain, best first</param>
 /// <param name="Replacements">Other minions at the same tier that yield more with this setup's items, best first</param>
-/// <param name="UnreliableFigure">The minion wears an item whose effect on the output is not modelled (Soulflow engine): no figure, no advice</param>
+/// <param name="UnreliableFigure">The minion wears an item whose effect on the output is not modelled (for example Slayer Promotion): no figure, no advice</param>
 public record MinionSetupResult(
     string Id, bool Known, string? Name, int? Tier, double? CoinsPerHour, double? HoursToFill, bool StorageLimited,
     IReadOnlyList<string> UnknownItems, bool UnpricedFuel,
     IReadOnlyList<MinionSetupOption> Options, IReadOnlyList<MinionReplacement> Replacements, bool UnreliableFigure = false);
 
-/// <summary>One change of fuel, upgrade or shipping item.</summary>
-/// <param name="Kind">fuel, upgrade or shipping</param>
+/// <summary>One change of tier, fuel, upgrade or shipping item.</summary>
+/// <param name="Kind">fuel, upgrade, tier or shipping</param>
 /// <param name="Tag">Item tag to use</param>
 /// <param name="Name">Display name of the item</param>
 /// <param name="Replaces">Tag of the item it replaces, null when the slot is free</param>

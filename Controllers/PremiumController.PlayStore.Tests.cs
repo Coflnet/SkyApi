@@ -42,7 +42,6 @@ public class PremiumControllerPlayStoreTests
     [SetUp]
     public void SetUp()
     {
-        TermsAcceptancePolicy.ResetForTests();
         playApi = new Mock<IGooglePlaySubscriptionApi>(MockBehavior.Strict);
         signingKey = ECDsa.Create(ECCurve.NamedCurves.nistP256);
     }
@@ -51,7 +50,6 @@ public class PremiumControllerPlayStoreTests
     public void TearDown()
     {
         signingKey.Dispose();
-        TermsAcceptancePolicy.ResetForTests();
     }
 
     [TestCase(nameof(PremiumController.StartPlayStoreSubscription), 200, typeof(PremiumController.PlaySubscriptionCheckout))]
@@ -201,10 +199,16 @@ public class PremiumControllerPlayStoreTests
     [Test]
     public async Task Start_RequiresCurrentTermsWhenEnforced()
     {
-        TermsAcceptancePolicy.Initialize(new("skycofl", "current", "", "https://example.com/terms",
-            DateTime.UtcNow.AddDays(-1), DateTime.UtcNow.AddDays(-1), []));
+        var now = DateTimeOffset.UtcNow;
+        using var driver = new LegalManifestServiceTests.LoopDriver();
+        using var service = LegalManifestServiceTests.CreateService(
+            new LegalManifestServiceTests.ManifestHandler(new LegalManifestServiceTests.Fixture("current", now)),
+            () => now, driver.Delay, lookupAcceptance: (_, _, _) => Task.FromResult<AgreementAcceptanceRecord>(null));
+        await service.StartAsync(default);
+        await driver.Settled();
 
-        var result = await Controller(enforceTerms: true).StartPlayStoreSubscription(Plan, playApi.Object, AccountLabel);
+        var result = await Controller(enforceTerms: true, manifest: service)
+            .StartPlayStoreSubscription(Plan, playApi.Object, AccountLabel);
 
         Assert.That(result.Result, Is.InstanceOf<ObjectResult>());
         var response = (ObjectResult)result.Result;
@@ -372,7 +376,7 @@ public class PremiumControllerPlayStoreTests
     }
 
     private PremiumController Controller(bool authenticated = true, bool enforceTerms = false,
-        string email = "", string configuredKey = "test key")
+        string email = "", string configuredKey = "test key", LegalManifestService manifest = null)
     {
         var context = new DefaultHttpContext();
         if (authenticated)
@@ -386,7 +390,7 @@ public class PremiumControllerPlayStoreTests
                     ? Convert.ToBase64String(signingKey.ExportPkcs8PrivateKey()) : configuredKey
             })
             .Build();
-        return new PremiumController(null, null, null, null, null, null, null, config, null)
+        return new PremiumController(null, null, null, null, null, null, null, config, manifest)
         {
             ControllerContext = new ControllerContext { HttpContext = context }
         };

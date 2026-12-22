@@ -2,16 +2,21 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Net;
+using System.Threading;
 using System.Threading.Tasks;
 using Coflnet.Payments.Client.Api;
 using Coflnet.Payments.Client.Client;
 using Coflnet.Payments.Client.Model;
 using Coflnet.Sky.Api.Controller;
+using Coflnet.Sky.Commands.Shared;
+using Coflnet.Sky.Settings.Client.Api;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging;
+using Moq;
 using Newtonsoft.Json.Linq;
 using NUnit.Framework;
 
@@ -23,7 +28,7 @@ public class GeneratedPaymentsClientTests
     private UserApi users;
     private ITierSlotsApi slots;
     private ISubscriptionApi subscriptions;
-    private string response, path, body, query, method;
+    private string response, legacyResponse, path, body, query, method;
     private int calls;
     private HttpStatusCode status;
 
@@ -31,6 +36,7 @@ public class GeneratedPaymentsClientTests
     public async Task Setup()
     {
         response = "";
+        legacyResponse = null;
         calls = 0;
         status = HttpStatusCode.OK;
         var builder = WebApplication.CreateBuilder();
@@ -46,7 +52,7 @@ public class GeneratedPaymentsClientTests
             body = await new StreamReader(context.Request.Body).ReadToEndAsync();
             context.Response.StatusCode = (int)status;
             context.Response.ContentType = "application/json";
-            await context.Response.WriteAsync(response);
+            await context.Response.WriteAsync(path.EndsWith("/owns/entries", StringComparison.Ordinal) ? legacyResponse ?? response : response);
         });
         await app.StartAsync();
         var config = new Configuration { BasePath = app.Urls.Single(), Timeout = TimeSpan.FromSeconds(10) };
@@ -57,6 +63,55 @@ public class GeneratedPaymentsClientTests
 
     [TearDown]
     public async Task Teardown() => await app.DisposeAsync();
+
+    [TestCase("pre_api", 2099, true)]
+    [TestCase("premium_plus", 2099, true)]
+    [TestCase("pre_api", 2020, false)]
+    [TestCase("premium", 2099, false)]
+    public async Task AdvisorChecksActiveAccessForTheVerifiedAccount(string product, int year, bool expected)
+    {
+        const string uuid = "123456781234123412341234567890ab";
+        response = new JObject { [product] = $"{year}-01-01T00:00:00Z" }.ToString();
+        var settings = expected
+            ? new SettingsService(new ConfigurationBuilder().Build(), Mock.Of<ILogger<SettingsService>>(), Mock.Of<ISettingsApi>(MockBehavior.Strict))
+            : null;
+        var tier = new PremiumTierService(null, users, settings);
+        Assert.That(await tier.HasAdvisorAccess(new Core.GoogleUser { Id = 42 }, uuid), Is.EqualTo(expected));
+        Assert.That(path, Is.EqualTo("/User/42/owns/until"));
+        Assert.That(query, Does.Contain("minecraftUuid=" + uuid));
+        Assert.That(JArray.Parse(body).ToObject<string[]>(), Is.EquivalentTo(new[] { "premium_plus", "pre_api" }));
+    }
+
+    [TestCase("premium_plus", 2099, null, true, true)]
+    [TestCase("pre_api", 2099, null, true, true)]
+    [TestCase("premium_plus", 2020, null, true, false)]
+    [TestCase("premium", 2099, null, true, false)]
+    [TestCase("premium_plus", 2099, 17L, true, false)]
+    [TestCase("premium_plus", 2099, null, false, false)]
+    public async Task AdvisorChecksVirtualOwnershipOnlyForTheVerifiedAssignment(string product, int year, long? slotId,
+        bool matchingAssignment, bool expected)
+    {
+        const string uuid = "123456781234123412341234567890ab";
+        var assignedUuid = matchingAssignment ? uuid : "923456781234123412341234567890ab";
+        var cachedYear = expected ? 2020 : 2099;
+        var settingsApi = new Mock<ISettingsApi>(MockBehavior.Strict);
+        settingsApi.Setup(s => s.GetSettingWithHttpInfoAsync("42", "licenses", It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(HttpStatusCode.OK, $$"""
+                {"Licenses":[{"VirtualId":2,"UseOnAccount":"aaaa56781234123412341234567890ab"},
+                {"VirtualId":7,"UseOnAccount":"{{assignedUuid}}","Expires":"{{cachedYear}}-01-01T00:00:00Z","Tier":4}]}
+                """));
+        var settings = new SettingsService(new ConfigurationBuilder().Build(), Mock.Of<ILogger<SettingsService>>(), settingsApi.Object);
+        var tier = new PremiumTierService(null, users, settings);
+        response = "{}";
+        legacyResponse = $$"""
+            [{"productSlug":"{{product}}","expiresAt":"{{year}}-01-01T00:00:00Z","ownerId":"42#7","slotId":{{slotId?.ToString() ?? "null"}}}]
+            """;
+
+        Assert.That(await tier.HasAdvisorAccess(new Core.GoogleUser { Id = 42 }, uuid), Is.EqualTo(expected));
+        Assert.That(calls, Is.EqualTo(matchingAssignment ? 2 : 1));
+        Assert.That(path, Is.EqualTo(matchingAssignment ? "/User/42%237/owns/entries" : "/User/42/owns/until"));
+        Assert.That(JArray.Parse(body).ToObject<string[]>(), Is.EquivalentTo(new[] { "premium_plus", "pre_api" }));
+    }
 
     [Test]
     public async Task CombinedOwnershipRoundTripPreservesProvenanceInOneRequest()
@@ -132,7 +187,9 @@ public class GeneratedPaymentsClientTests
         Assert.That(path, Is.EqualTo("/api/tier-slots/owner/owner&x"));
         Assert.That(owned[0].Id, Is.EqualTo("9007199254740993"));
         Assert.That(owned[0].Version, Is.EqualTo(7));
-        Assert.That(owned[0].AssignedUserId, Is.EqualTo("friend"));
+        Assert.That(owned[0].Assigned, Is.True);
+        Assert.That(owned[0].AssignedUserId, Is.Null);
+        Assert.That(owned[1].Assigned, Is.False);
         Assert.That(owned[0].SubscriptionId, Is.EqualTo("single-subscription"));
         Assert.That(owned[1].SubscriptionId, Is.Null);
     }
@@ -188,8 +245,7 @@ public class GeneratedPaymentsClientTests
     [TestCase(HttpStatusCode.Forbidden)]
     [TestCase(HttpStatusCode.NotFound)]
     [TestCase(HttpStatusCode.Conflict)]
-    [TestCase(HttpStatusCode.ServiceUnavailable)]
-    public async Task SubscriptionErrorsPreserveUpstreamStatusAndBody(HttpStatusCode upstreamStatus)
+    public async Task SubscriptionValidationErrorsPreserveUpstreamStatusAndBody(HttpStatusCode upstreamStatus)
     {
         status = upstreamStatus;
         response = """{"message":"The subscription could not be updated."}""";
@@ -199,5 +255,25 @@ public class GeneratedPaymentsClientTests
         Assert.That(error.StatusCode, Is.EqualTo((int)upstreamStatus));
         Assert.That(error.ContentType, Is.EqualTo("application/json"));
         Assert.That(error.Content, Is.EqualTo(response));
+    }
+
+    [Test]
+    public async Task SubscriptionFailurePreservesStatusWithLocalTrace()
+    {
+        status = HttpStatusCode.ServiceUnavailable;
+        response = """{"message":"internal-service unavailable","trace":"internal-host.trace"}""";
+        var exception = Assert.ThrowsAsync<ApiException>(() => PremiumController.ForwardSubscriptionResponse(
+            subscriptions.ApiSubscriptionSubscriptionIdSwitchPutAsync("42", userId: "owner", targetProductSlug: "l_prem_plus-slots-4")));
+        using var request = new System.Diagnostics.Activity("request").Start();
+        using var source = new System.Diagnostics.ActivitySource("subscription-test");
+        var handler = new Helper.PublicErrorHandler(source, Mock.Of<ILogger<Helper.PublicErrorHandler>>());
+        var context = new DefaultHttpContext();
+        context.Response.Body = new MemoryStream();
+        await handler.TryHandleAsync(context, exception, default);
+        Assert.That(context.Response.StatusCode, Is.EqualTo(503));
+        context.Response.Body.Position = 0;
+        var json = await new StreamReader(context.Response.Body).ReadToEndAsync();
+        Assert.That(json, Does.Not.Contain("internal-service").And.Not.Contain("internal-host"));
+        Assert.That(JObject.Parse(json).Value<string>("trace"), Is.EqualTo(request.TraceId.ToString()));
     }
 }

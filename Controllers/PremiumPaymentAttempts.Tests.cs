@@ -71,11 +71,12 @@ public class PremiumPaymentAttemptsTests
             .Callback<string, RequestOptions, IReadableConfiguration, CancellationToken>((_, o, _, _) => lastOptions = o)
             .ReturnsAsync(new ApiResponse<T>(status, body, error));
 
-    [Test]
-    public async Task DetailUsesOnlyTheSignedInUserAndReturnsBuyerFacingStatus()
+    [TestCase(PaymentAttemptState.Failed, "Failed")]
+    [TestCase(PaymentAttemptState.Refunded, "Refunded")]
+    public async Task DetailUsesOnlyTheSignedInUserAndReturnsBuyerFacingStatus(PaymentAttemptState state, string wireState)
     {
         Reply(OnePath, new PaymentAttemptStatus(reference: "ORDER-1", kind: PaymentAttemptKind.TopUp,
-            state: PaymentAttemptState.Failed, reason: PaymentFailureReason.Declined));
+            state: state, reason: PaymentFailureReason.Declined));
 
         using var response = await Get("/ORDER-1?userId=99");
 
@@ -86,7 +87,7 @@ public class PremiumPaymentAttemptsTests
         var body = JObject.Parse(await response.Content.ReadAsStringAsync());
         Assert.That(body.Value<string>("reference"), Is.EqualTo("ORDER-1"));
         Assert.That(body.Value<string>("kind"), Is.EqualTo("TopUp"));
-        Assert.That(body.Value<string>("state"), Is.EqualTo("Failed"));
+        Assert.That(body.Value<string>("state"), Is.EqualTo(wireState));
         Assert.That(body.Value<string>("reason"), Is.EqualTo("Declined"));
     }
 
@@ -101,6 +102,18 @@ public class PremiumPaymentAttemptsTests
         Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.NotFound));
     }
 
+    [Test]
+    public async Task DetailAcceptsLemonSqueezyFallbackWithAnOffset()
+    {
+        const string reference = "134684@2026-12-05T12:23:00.0000000+01:00";
+        Reply(OnePath, new PaymentAttemptStatus(reference: reference));
+
+        using var response = await Get("/" + System.Uri.EscapeDataString(reference));
+
+        Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK));
+        Assert.That(lastOptions.PathParameters["reference"], Is.EqualTo(reference));
+    }
+
     private static readonly string[] InvalidReferences =
         ["abc", "has%20space", "..%2F..%2Fx", "a%2Fb%2Fc%2Fd%2Fe", "ORDER-1%0A", new string('a', 129)];
 
@@ -110,6 +123,7 @@ public class PremiumPaymentAttemptsTests
         using var response = await Get("/" + reference);
 
         Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.BadRequest));
+        Assert.That(response.Content.Headers.ContentType?.MediaType, Is.EqualTo("application/problem+json"));
         client.VerifyNoOtherCalls();
     }
 
@@ -153,6 +167,16 @@ public class PremiumPaymentAttemptsTests
         var error = Assert.ThrowsAsync<CoflnetException>(() => Get("/ORDER-1"));
 
         Assert.That(error.Message, Is.EqualTo("Try again"));
+    }
+
+    [Test]
+    public void MissingListRouteIsAnUpstreamFailure()
+    {
+        Reply<List<PaymentAttemptStatus>>(ListPath, null, HttpStatusCode.NotFound, """{"message":"Not Found"}""");
+
+        var error = Assert.ThrowsAsync<ApiException>(() => Get(""));
+
+        Assert.That(error.ErrorCode, Is.EqualTo(404));
     }
 
     [Test]

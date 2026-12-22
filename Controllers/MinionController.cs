@@ -83,9 +83,10 @@ public class MinionController : ControllerBase
         };
 
         MinionMarket snapshot;
+        DateTime readAt;
         try
         {
-            (snapshot, _, _) = await market.Get(HttpContext.RequestAborted);
+            (snapshot, _, readAt) = await market.Get(HttpContext.RequestAborted);
         }
         catch (MinionMarketUnavailableException)
         {
@@ -96,7 +97,7 @@ public class MinionController : ControllerBase
             .Take(Math.Clamp(limit, 1, 100))
             .Select(Describe)
             .ToList();
-        return new MinionRankingResponse(ranked, DateTime.UtcNow);
+        return new MinionRankingResponse(ranked, readAt);
     }
 
     private ObjectResult PricesUnavailable() => StatusCode(StatusCodes.Status503ServiceUnavailable, "minion prices are unavailable");

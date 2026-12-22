@@ -141,6 +141,53 @@ namespace Coflnet.Sky.Api.Controller
             this.itemDetails = itemDetails;
         }
 
+        private const long MaxUninsertedId = 5_000_000_000;
+
+        /// <summary>
+        /// Accepts a full guid (normalized to "N") or the short uid form of <see cref="AuctionService.GetUuid"/>.
+        /// The archive only understands full guids, so <paramref name="isFullGuid"/> tells whether it may be asked.
+        /// Everything else is rejected so the id parsing can't throw on garbage.
+        /// </summary>
+        private bool TryResolveAuctionId(string auctionUuid, out string normalized, out long uid, out bool isFullGuid)
+        {
+            normalized = null;
+            uid = -1;
+            isFullGuid = false;
+            if (auctionUuid == null)
+                return false;
+            if (Guid.TryParse(auctionUuid, out var guid))
+            {
+                normalized = guid.ToString("N");
+                uid = auctionService.GetId(normalized);
+                isFullGuid = true;
+                return true;
+            }
+            normalized = auctionUuid;
+            return TryParseShortUid(auctionUuid, out uid);
+        }
+
+        /// <summary>
+        /// Reverse of <see cref="AuctionService.GetUuid"/>. GetUuid prints the id as hex and inserts a "4" at index 12
+        /// unless 0 &lt;= id &lt; 5e9. Hence 1-9 chars are a plain hex id below 5e9 and 13-17 chars have the char at index 12 removed.
+        /// 10-12 chars are never produced: ids from 5e9 up to 11 hex digits make Insert(12) throw and
+        /// 12 hex digits append the "4" at index 12, giving 13 chars.
+        /// </summary>
+        internal static bool TryParseShortUid(string shortUid, out long uid)
+        {
+            uid = -1;
+            if (string.IsNullOrEmpty(shortUid) || shortUid.Length > 17 || !shortUid.All(Uri.IsHexDigit))
+                return false;
+            if (shortUid.Length is > 9 and < 13)
+                return false;
+            var hex = shortUid.Length >= 13 ? shortUid.Remove(12, 1) : shortUid;
+            uid = Convert.ToInt64(hex, 16);
+            if (shortUid.Length < 13 && uid >= MaxUninsertedId)
+                return false;
+            if (uid == 0)
+                uid = 1; // same quirk as AuctionService.GetId
+            return true;
+        }
+
         /// <summary>
         /// Retrieve details of a specific auction
         /// </summary>
@@ -150,24 +197,38 @@ namespace Coflnet.Sky.Api.Controller
         [HttpGet]
         //[ResponseCache(Duration = 120, Location = ResponseCacheLocation.Any, NoStore = false)]
         [CacheControl(120)]
-        public async Task<EnchantColorMapper.ColorSaveAuction> getAuctionDetails(string auctionUuid)
+        [ProducesResponseType(typeof(EnchantColorMapper.ColorSaveAuction), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ErrorResponse), StatusCodes.Status400BadRequest)]
+        [ProducesResponseType(typeof(ErrorResponse), StatusCodes.Status404NotFound)]
+        public async Task<ActionResult<EnchantColorMapper.ColorSaveAuction>> getAuctionDetails(string auctionUuid)
         {
-            var uid = auctionService.GetId(auctionUuid);
+            if (!TryResolveAuctionId(auctionUuid, out var normalizedUuid, out var uid, out var isFullGuid))
+                return BadRequest(new ErrorResponse { Slug = "invalid_auction_uuid", Message = "The auction UUID is invalid" });
             var result = await context.Auctions.Where(a => a.UId == uid)
                         .Include(a => a.Enchantments)
                         .Include(a => a.NbtData)
                         .Include(a => a.Bids).FirstOrDefaultAsync();
-            if (result == null)
+            if (result == null && isFullGuid)
             {
-                // check archive
-                var archived = await auctionApi.ApiAuctionUuidGetWithHttpInfoAsync(auctionUuid);
-                if (archived.StatusCode == System.Net.HttpStatusCode.OK)
+                try
                 {
-                    result = JsonConvert.DeserializeObject<ApiSaveAuction>(archived.RawContent);
-                    logger.LogInformation($"Got auction {auctionUuid} from archive");
+                    var archived = await auctionApi.ApiAuctionUuidGetWithHttpInfoAsync(normalizedUuid);
+                    if (archived.StatusCode == System.Net.HttpStatusCode.OK)
+                    {
+                        result = JsonConvert.DeserializeObject<ApiSaveAuction>(archived.RawContent);
+                        logger.LogInformation("Got auction {AuctionUuid} from archive", auctionUuid);
+                    }
+                    else if (archived.StatusCode != System.Net.HttpStatusCode.NotFound)
+                        throw new Coflnet.Sky.Auctions.Client.Client.ApiException((int)archived.StatusCode, "Unexpected status from the auction archive");
+                }
+                catch (Coflnet.Sky.Auctions.Client.Client.ApiException e) when (e.ErrorCode == StatusCodes.Status404NotFound)
+                {
+                    // The generated client throws for a missing archive entry.
                 }
             }
-            if (result != null && string.IsNullOrEmpty(result.ItemName))
+            if (result == null)
+                return NotFound(new ErrorResponse { Slug = "auction_not_found", Message = $"The auction {auctionUuid} could not be found" });
+            if (string.IsNullOrEmpty(result.ItemName))
                 result.ItemName = ItemDetails.TagToName(result.Tag);
             if (activeReplica != null && hintService != null && activeReplica.Set.TryGet(uid, out var active))
                 hintService.HintSeller(active);
@@ -175,6 +236,8 @@ namespace Coflnet.Sky.Api.Controller
             var prices = modDescriptionService.GetEnchantBreakdown(result, modDescriptionService.DeserializedCache.BazaarItems)
                 .GroupBy(e => e.e.Type).Select(g => g.First()).ToDictionary(e => e.e.Type, e => e.Item2);
             var colored = EnchantColorMapper.Instance.AddColors(result);
+            if (colored.Bids is { Count: > 0 })
+                colored.HighestBidAmount = Math.Max(colored.HighestBidAmount, colored.Bids.Max(b => b.Amount));
             foreach (var item in colored.Enchantments)
             {
                 item.Value = prices.GetValueOrDefault(item.Type, 0);
@@ -873,13 +936,34 @@ namespace Coflnet.Sky.Api.Controller
         }
 
         /// <summary>
-        /// Get items that are in low supply
+        /// Get items that are in low supply. Requires an account token with Premium or Premium+.
         /// </summary>
-        /// <returns></returns>
         [Route("auctions/supply/low")]
         [HttpGet]
-        [ResponseCache(Duration = 600, Location = ResponseCacheLocation.Any, NoStore = false)]
-        public async Task<IEnumerable<SupplyElement>> GetLowestBins()
+        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+        [ProducesResponseType(typeof(List<SupplyElement>), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ErrorResponse), StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType(typeof(ErrorResponse), StatusCodes.Status403Forbidden)]
+        public async Task<ActionResult<List<SupplyElement>>> GetLowSupply([FromServices] IMemoryCache cache)
+        {
+            try
+            {
+                var (user, tier) = await premiumTierService.GetUserAndTier(this);
+                if (user == null)
+                    return Unauthorized(new ErrorResponse { Slug = "login_required", Message = "Sign in to view low-supply items." });
+                if (tier is not ("premium" or "premium_plus"))
+                    return StatusCode(StatusCodes.Status403Forbidden,
+                        new ErrorResponse { Slug = "premium_required", Message = "Low-supply items require Premium or Premium+." });
+            }
+            catch (CoflnetException ex) when (ex.Slug == "invalid_token")
+            {
+                return Unauthorized(new ErrorResponse { Slug = ex.Slug, Message = ex.Message });
+            }
+
+            return await cache.GetOrCreateShared("low-supply", TimeSpan.FromMinutes(1), LoadLowSupply);
+        }
+
+        private async Task<List<SupplyElement>> LoadLowSupply()
         {
             var lowSupply = await IndexerClient.LowSupply();
             var candidates = lowSupply.Where(s => s.Value > 2).Select(s => (tag: s.Key, supply: (long)s.Value));

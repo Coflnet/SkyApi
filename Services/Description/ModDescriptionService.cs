@@ -26,6 +26,7 @@ using Microsoft.Extensions.Logging;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using SkyApi.Services.Description;
+using StackExchange.Redis;
 using static Coflnet.Sky.Core.Services.ExoticColorService;
 
 namespace Coflnet.Sky.Api.Services;
@@ -39,10 +40,6 @@ public partial class ModDescriptionService : IDisposable
     /// <summary>Matches a pet's level in its display name, e.g. "Lvl 100".</summary>
     [GeneratedRegex(@"Lvl (\d+)")]
     private static partial Regex PetLevel { get; }
-
-    /// <summary>Matches any non-digit character.</summary>
-    [GeneratedRegex("[^0-9]")]
-    private static partial Regex NonDigit { get; }
 
     /// <summary>Strips color codes and the SELL/BUY/Essence markers from a bazaar essence chest name.</summary>
     [GeneratedRegex("§[0-9a-fklmnor]|SELL |BUY | Essence")]
@@ -129,6 +126,7 @@ public partial class ModDescriptionService : IDisposable
     /// <param name="trackerApi"></param>
     /// <param name="itemsApi"></param>
     /// <param name="exoticColorService"></param>
+    /// <param name="eventsRedis">Shared events Redis used to match lowball recommendations to purchases.</param>
     public ModDescriptionService(ICraftsApi craftsApi,
                                  SettingsService settingsService,
                                  IdConverter idConverter,
@@ -147,7 +145,8 @@ public partial class ModDescriptionService : IDisposable
                                  IItemsApi itemsApi,
                                  Core.Services.ExoticColorService exoticColorService,
                                  Mod.GoalService? goalService = null,
-                                 IInstanceSettingsClient? instanceSettings = null)
+                                 IInstanceSettingsClient? instanceSettings = null,
+                                 [FromKeyedServices("bazaar")] IConnectionMultiplexer eventsRedis = null)
     {
         this.craftsApi = craftsApi;
         this.settingsService = settingsService;
@@ -159,7 +158,7 @@ public partial class ModDescriptionService : IDisposable
         this.config = config;
         this.stateService = stateService;
         this.sniperClient = sniperClient;
-        RegisterModifiers();
+        RegisterModifiers(eventsRedis);
         this.itemSkinHandler = itemSkinHandler;
         this.ahListChecker = ahListChecker;
         this.katApi = katApi;
@@ -189,9 +188,9 @@ public partial class ModDescriptionService : IDisposable
 
     private void Register(Regex chestName, ICustomModifier modifier) => customModifiers.Add((chestName, modifier));
 
-    private void RegisterModifiers()
+    private void RegisterModifiers(IConnectionMultiplexer eventsRedis)
     {
-        Register(ChestNamePatterns.TradeWindow, new TradeInfoDisplay());
+        Register(ChestNamePatterns.TradeWindow, new TradeInfoDisplay(eventsRedis));
         Register(ChestNamePatterns.CreateBin, new ListPriceRecommend());
         Register(ChestNamePatterns.CreateAuction, new AuctionNoteText());
         Register(ChestNamePatterns.ManageAuctions, new AuctionValueSummary());
@@ -369,18 +368,26 @@ public partial class ModDescriptionService : IDisposable
     /// <param name="position"></param>
     /// <param name="heldSlot">index into <paramref name="items"/> of the held item, null when unknown</param>
     /// <param name="receivedAt">when the upload arrived, keeps updates ordered; defaults to now</param>
-    public void ProduceInventory(string chestName, string playerId, string userId, List<Item> items, BlockPos position = null, int? heldSlot = null, DateTime? receivedAt = null)
+    /// <param name="profileTab">Optional profile line captured with a Bazaar orders or storage view.</param>
+    public void ProduceInventory(string chestName, string playerId, string userId, List<Item> items, BlockPos position = null, int? heldSlot = null, DateTime? receivedAt = null, string? profileTab = null)
     {
-        stateService.Produce(playerId, BuildInventoryUpdate(chestName, userId, items, position, heldSlot, receivedAt));
+        stateService.Produce(playerId, BuildInventoryUpdate(chestName, userId, items, position, heldSlot, receivedAt, profileTab));
         logger.LogInformation("produced state update " + playerId + " " + chestName);
     }
 
-    private static UpdateMessage BuildInventoryUpdate(string chestName, string? userId, List<Item> items, BlockPos position, int? heldSlot, DateTime? receivedAt)
+    private static bool CarriesProfileTab(string? title)
+        => title is "Your Bazaar Orders" or "Co-op Bazaar Orders" or "Chest" or "Large Chest" or "Chest Storage" or "Medium Shelves"
+            || (title != null && (title.StartsWith("Ender Chest", StringComparison.Ordinal) || title.Contains("Backpack (Slot")
+                || title.Contains("Chest+") || title.Contains("Huntaxe") || title.StartsWith("Hunting Toolkit", StringComparison.Ordinal)));
+
+    private static UpdateMessage BuildInventoryUpdate(string chestName, string? userId, List<Item> items, BlockPos position, int? heldSlot, DateTime? receivedAt, string? profileTab)
     {
         var uploadTime = receivedAt ?? DateTime.UtcNow;
         return new()
         {
             Kind = UpdateMessage.UpdateKind.INVENTORY,
+            Tab = CarriesProfileTab(chestName) && profileTab is { Length: <= 96 }
+                && profileTab.StartsWith("Profile: ", StringComparison.Ordinal) ? [profileTab] : null,
             Chest = new ChestView
             {
                 Name = chestName,
@@ -410,28 +417,38 @@ public partial class ModDescriptionService : IDisposable
         var result = new List<Item>(items.Count);
         for (var index = 0; index < items.Count; index++)
         {
+            Item item = null;
             try
             {
                 var compound = (NbtCompound)items[index];
-                result.Add(compound.Count == 0 ? new Item() : InventoryItemFromNbt(compound, auctionRepresent[index].auction?.Tag, petInfo));
+                if (compound.Count != 0)
+                {
+                    // GetRemainingAttributes removes the ID from the compound.
+                    var nbtTag = NBT.ItemID(compound);
+                    var parsedTag = auctionRepresent[index].auction?.Tag;
+                    var tag = parsedTag?.StartsWith("SHARD_") == true || (nbtTag == null && parsedTag?.StartsWith("ENCHANTMENT_LOOTING_NEW_") == true)
+                        ? parsedTag : nbtTag;
+                    item = InventoryItemFromNbt(compound, tag, petInfo);
+                    itemSkinHandler.StoreIfNeeded(tag, compound, nbtTag);
+                }
             }
             catch (Exception e) when (e is not OutOfMemoryException)
             {
                 failures.Add(e, index, items[index]);
-                result.Add(new Item());
             }
+            result.Add(item ?? new Item());
         }
         failures.Log(logger, "item", items.Count);
         return result;
     }
 
-    private Item InventoryItemFromNbt(NbtCompound compound, string parsedTag, ParsedPetInfoAllowance petInfo)
+    private Item InventoryItemFromNbt(NbtCompound compound, string tag, ParsedPetInfoAllowance petInfo)
     {
         List<string> lore = null;
         var item = new Item()
         { // order of parsing is important
             Enchantments = NBT.GetEnchants(compound),
-            Tag = parsedTag?.StartsWith("SHARD_") == true ? parsedTag : NBT.ItemID(compound),
+            Tag = tag,
             ItemName = NBT.GetName(compound),
             Description = string.Join('\n', lore = NBT.GetLore(compound).ToList()),
             Color = NBT.GetColor(compound),
@@ -446,8 +463,6 @@ public partial class ModDescriptionService : IDisposable
                     item.ExtraAttributes["tier"] = tier;
             }
         }
-        itemSkinHandler.StoreIfNeeded(item.Tag, compound);
-
         return item;
     }
 
@@ -749,6 +764,7 @@ public partial class ModDescriptionService : IDisposable
             flips = flips?.ToLookup(f => f.AuctionId),
             Loaded = preRequest.ToLoad,
             mcName = mcName,
+            receivedAt = preRequest.ReceivedAt,
             userId = userInfo.UserId
         };
 
@@ -1854,24 +1870,23 @@ public partial class ModDescriptionService : IDisposable
         builder.Append(ListPriceRecommend.GetRecommendText(est, this));
     }
 
-    private void AddKatUpgradeCost(SaveAuction auction, StringBuilder builder, DataContainer data)
+    internal static void AddKatUpgradeCost(SaveAuction auction, StringBuilder builder, DataContainer data)
     {
-        if (!data.katUpgradeCost.TryGetValue((auction.Tag, auction.Tier), out var cost))
+        if (!data.katUpgradeCost.TryGetValue((auction.Tag, auction.Tier), out var cost)
+            || !int.TryParse(PetLevel.Match(auction.ItemName ?? "").Groups[1].Value, out var level) || level is < 1 or > 100)
             return;
-        double materialCost = 0;
-        if (!string.IsNullOrEmpty(cost.Material))
+        var totalCost = cost.Cost * (1 - level * 0.003);
+        foreach (var (tag, amount) in new[] { (cost.Material, cost.Amount), (cost.Material2, cost.Amount2),
+            (cost.Material3, cost.Amount3), (cost.Material4, cost.Amount4) })
         {
-            if (!data.bazaarPrices.TryGetValue(cost.Material, out var bazaarPrice))
-            {
-                logger.LogError($"No bazaar price for {cost.Material} on {auction.Tag} {auction.Tier}");
-
-            }
-            else
-                materialCost = cost.Amount * BazaarPriceSelector.Select(bazaarPrice, data.UseBuyOrderPrices);
+            if (string.IsNullOrEmpty(tag))
+                continue;
+            data.bazaarPrices.TryGetValue(tag, out var price);
+            var unit = BazaarPriceSelector.Select(price, data.UseBuyOrderPrices);
+            if (unit <= 0 || amount <= 0)
+                return; // Avoid quoting a partial price.
+            totalCost += amount * unit;
         }
-        var level = (float)int.Parse(NonDigit.Replace(auction.ItemName.Substring(2, 7), ""));
-        var upgradeCost = cost.Cost * (1 - (level - 1) * 0.003);
-        var totalCost = materialCost + upgradeCost;
         builder.Append($"{McColorCodes.GRAY}Kat Upgrade Cost: {McColorCodes.YELLOW}{FormatPriceShort(totalCost)}");
     }
 

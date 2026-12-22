@@ -151,6 +151,25 @@ public class PremiumControllerTests
             Is.EqualTo(expected));
     }
 
+    [Test]
+    public async Task RecentAdRewardIsFoundAmongTheNewestTransactions()
+    {
+        var now = new DateTime(2026, 12, 12, 16, 8, 11, DateTimeKind.Utc);
+        var newest = new List<ExternalTransaction>
+        {
+            new() { ProductId = "starter_premium-hour", Reference = "ap-abc", TimeStamp = now.AddMinutes(-2) },
+            new() { ProductId = "compensation", Reference = "ad-abc", TimeStamp = now.AddMinutes(-2) },
+        };
+        var transactionApi = new Mock<ITransactionApi>();
+        transactionApi
+            .Setup(a => a.TransactionUUserIdGetAsync("5", 0, It.IsAny<int?>(), It.IsAny<int>(), default))
+            .ReturnsAsync(newest);
+
+        var found = await PremiumController.HasRecentAdReward(transactionApi.Object, "5", now);
+
+        Assert.That(found, Is.True);
+    }
+
     [TestCase("linkvertise")]
     [TestCase("lootlabs")]
     public async Task UnconfirmedProviderCallbackNeverCredits(string provider)
@@ -176,6 +195,157 @@ public class PremiumControllerTests
             Assert.That(grantCalls, Is.Zero);
         });
         database.VerifyNoOtherCalls();
+    }
+
+    [Test]
+    public async Task LootlabsBrowserReturnWaitsForASlowPostbackGrant()
+    {
+        // Regression: the browser return only polled 5s, but the postback marks success after
+        // granting the reward (2-8s of Payments calls), so legit users landed on reason=unconfirmed.
+        var database = new Mock<IDatabase>();
+        var resultKey = PremiumController.GetAdResultKey("lootlabs", new string('c', 32));
+        var waited = System.TimeSpan.Zero;
+        database
+            .Setup(d => d.StringGetAsync(resultKey, It.IsAny<CommandFlags>()))
+            .ReturnsAsync(() => waited >= System.TimeSpan.FromSeconds(8) ? "success" : RedisValue.Null);
+
+        var confirmed = await PremiumController.WaitForAdResult(
+            database.Object,
+            resultKey,
+            delay =>
+            {
+                waited += delay;
+                return Task.CompletedTask;
+            });
+
+        Assert.That(confirmed, Is.EqualTo("success"));
+    }
+
+    [Test]
+    public async Task LootlabsBrowserReturnStopsPollingOnCooldownResult()
+    {
+        var database = new Mock<IDatabase>();
+        var resultKey = PremiumController.GetAdResultKey("lootlabs", new string('c', 32));
+        database
+            .Setup(d => d.StringGetAsync(resultKey, It.IsAny<CommandFlags>()))
+            .ReturnsAsync("cooldown");
+        var delays = 0;
+
+        var result = await PremiumController.WaitForAdResult(
+            database.Object,
+            resultKey,
+            _ =>
+            {
+                delays++;
+                return Task.CompletedTask;
+            });
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result, Is.EqualTo("cooldown"));
+            Assert.That(delays, Is.Zero);
+        });
+    }
+
+    [Test]
+    public async Task LootlabsBrowserReturnStopsPollingWhenTheClientDisconnects()
+    {
+        var database = new Mock<IDatabase>();
+        var resultKey = PremiumController.GetAdResultKey("lootlabs", new string('c', 32));
+        database
+            .Setup(d => d.StringGetAsync(resultKey, It.IsAny<CommandFlags>()))
+            .ReturnsAsync(RedisValue.Null);
+        using var cts = new System.Threading.CancellationTokenSource();
+        var delays = 0;
+
+        var result = await PremiumController.WaitForAdResult(
+            database.Object,
+            resultKey,
+            _ =>
+            {
+                delays++;
+                cts.Cancel();
+                return Task.FromCanceled(cts.Token);
+            },
+            cts.Token);
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(result, Is.Null);
+            Assert.That(delays, Is.EqualTo(1));
+        });
+    }
+
+    [Test]
+    public async Task CooldownGrantRedirectsToTheCooldownFailPageOnLinkvertise()
+    {
+        var database = new Mock<IDatabase>();
+        var stateKey = PremiumController.GetAdStateKey("linkvertise", new string('d', 32));
+        var transaction = new Mock<ITransaction>();
+        transaction.Setup(t => t.ExecuteAsync(It.IsAny<CommandFlags>())).ReturnsAsync(true);
+        database.Setup(d => d.StringGetAsync(stateKey, It.IsAny<CommandFlags>())).ReturnsAsync("user1");
+        database.Setup(d => d.CreateTransaction(It.IsAny<object>())).Returns(transaction.Object);
+        var credited = true;
+
+        var claimed = await PremiumController.TryCompleteAdSession(
+            true,
+            database.Object,
+            "linkvertise",
+            new string('d', 32),
+            "hash",
+            userId =>
+            {
+                credited = false; // GrantAdReward returned false: recent ad reward
+                return Task.CompletedTask;
+            });
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(claimed, Is.True);
+            Assert.That(
+                PremiumController.GetAdCallbackRedirectUrl(true, claimed, credited),
+                Is.EqualTo("https://sky.coflnet.com/linkvertise/fail?reason=cooldown"));
+            Assert.That(
+                PremiumController.GetAdCallbackRedirectUrl(true, true, true),
+                Is.EqualTo("https://sky.coflnet.com/linkvertise/success"));
+        });
+    }
+
+    [Test]
+    public async Task LootlabsBrowserReturnGivesUpAfterTheWaitTime()
+    {
+        var database = new Mock<IDatabase>();
+        var resultKey = PremiumController.GetAdResultKey("lootlabs", new string('c', 32));
+        database
+            .Setup(d => d.StringGetAsync(resultKey, It.IsAny<CommandFlags>()))
+            .ReturnsAsync(RedisValue.Null);
+        var waited = System.TimeSpan.Zero;
+
+        var confirmed = await PremiumController.WaitForAdResult(
+            database.Object,
+            resultKey,
+            delay =>
+            {
+                waited += delay;
+                return Task.CompletedTask;
+            });
+
+        Assert.Multiple(() =>
+        {
+            Assert.That(confirmed, Is.Null);
+            Assert.That(waited, Is.EqualTo(PremiumController.AdResultWaitTime));
+        });
+    }
+
+    [Test]
+    public void LinkvertiseResponseIsLoggedOnOneShortLine()
+    {
+        Assert.Multiple(() =>
+        {
+            Assert.That(PremiumController.TruncateForLog(null), Is.EqualTo(""));
+            Assert.That(PremiumController.TruncateForLog("{\"status\":\nfalse}"), Is.EqualTo("{\"status\": false}"));
+            Assert.That(PremiumController.TruncateForLog(new string('x', 300)), Has.Length.EqualTo(203));
+        });
     }
 
     [Test]
@@ -425,11 +595,13 @@ public class PremiumControllerTests
     [TestCase("Bad Gateway")]
     [TestCase("\"just a string\"")]
     [TestCase("{}")]
-    public void PaymentErrorMessage_FallsBackToExceptionMessage(string body)
+    [TestCase("""{"message":"internal-service","trace":"pod-123.trace"}""")]
+    public void PaymentErrorMessage_HidesUpstreamFailureDetails(string body)
     {
         var upstream = new ApiException(502, "Error calling TopUpStripeSubscribePost", body);
 
-        Assert.That(PremiumController.PaymentErrorMessage(upstream), Is.EqualTo("Error calling TopUpStripeSubscribePost"));
+        Assert.That(PremiumController.PaymentErrorMessage(upstream), Does.Not.Contain("TopUpStripe").And.Not.Contain("internal-service"));
+        Assert.DoesNotThrow(() => PremiumController.ForwardPaymentErrors(upstream));
     }
 
     [Test]
@@ -529,6 +701,24 @@ public class PremiumControllerTests
         await ControllerWith(handler, "US", "ca").GetSubscriptionProviders(null, "premium");
 
         Assert.That(handler.Queries.Single(), Does.Contain("region=CA"));
+    }
+
+    [Test]
+    public async Task NorthernIrelandOnlyChangesGbRoutingAndCachesItsOfferSeparately()
+    {
+        var handler = new RecordingHandler();
+        var controller = ControllerWith(handler, "US", "CA");
+        using var cache = new Microsoft.Extensions.Caching.Memory.MemoryCache(new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions());
+
+        await controller.GetSubscriptionProviders("GB", "premium", northernIreland: true);
+        await controller.GetAutoDiscount("GB", cache, northernIreland: true);
+        await controller.GetAutoDiscount("GB", cache);
+
+        Assert.That(handler.Queries, Has.Count.EqualTo(3));
+        Assert.That(handler.Queries[0], Does.Contain("region=NIR"));
+        Assert.That(handler.Queries[1], Does.Contain("region=NIR"));
+        Assert.That(handler.Queries[2], Does.Not.Contain("region"));
+        Assert.That(controller.RequestBuyerRegion("US", northernIreland: true), Is.EqualTo("CA"));
     }
 
     [Test]

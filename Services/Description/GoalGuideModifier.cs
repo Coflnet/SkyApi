@@ -323,7 +323,7 @@ public class GoalGuideModifier : ICustomModifier
         }
         if (s.Contains("Recipe"))
             return new Guide("Place the ingredients in a crafting table (/craft)", OnClick: "/craft", Hover: "Click to open the crafting table");
-        return new Guide($"Craft {ctx.ItemName}", OnClick: $"/recipe {ctx.ItemName}", Hover: "Click to view the recipe");
+        return new Guide($"Craft {ctx.ItemName}", OnClick: BazaarUtils.RecipeCommand(ctx.Step.ItemTag, ctx.ItemName), Hover: "Click to view the recipe");
     }
 
     private static Guide Forge(Screen s, GoalGuideContext ctx)

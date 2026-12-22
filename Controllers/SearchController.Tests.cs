@@ -35,6 +35,23 @@ public class SearchControllerTests
         => itemsApi.Setup(a => a.ItemsSearchTermGetAsync(term, It.IsAny<int?>(), It.IsAny<int>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(results.ToList());
 
+    [TestCase("Looting VII", 7)]
+    [TestCase("looting 6", 6)]
+    [TestCase("Looting IV", 4)]
+    public async Task LootingSearchKeepsTheCurrentLevelAheadOfLegacyAndOtherBooks(string term, int level)
+    {
+        var tag = $"ENCHANTMENT_LOOTING_NEW_{level}";
+        var name = $"Looting {Core.Roman.To(level)}";
+        ItemsReturn(term.ToLowerInvariant(),
+            new SearchResult { Tag = "ENCHANTMENT_LOOTING_4", Text = "looting 4 enchant", Flags = ItemFlags.NONE },
+            new SearchResult { Tag = "ENCHANTMENT_LOOTING_NEW_5", Text = "Looting V", Flags = ItemFlags.NONE },
+            new SearchResult { Tag = tag, Text = name, Flags = level >= 6 ? ItemFlags.BAZAAR : ItemFlags.NONE });
+
+        var result = (await controller.SearchItem(term, 1)).Single();
+        result.Id.Should().Be(tag);
+        result.Name.Should().Be(name + (level >= 6 ? " - bazaar" : " - not on ah"));
+    }
+
     [Test]
     public async Task SingleWordMissNeverUsesFilterParser()
     {

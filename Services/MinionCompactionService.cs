@@ -68,6 +68,9 @@ public class MinionCompactionService
                     logger.LogWarning(exception, "could not read the recipe for {tag}", tag);
                 }
             }
+            // The crafting grid takes snow blocks. The installed upgrade compacts snowballs directly.
+            if (recipes.TryGetValue("ENCHANTED_SNOW_BLOCK", out var snow) && snow.Remove("SNOW_BLOCK", out var blocks))
+                snow["SNOW_BALL"] = blocks * 4;
             cached = MinionCalculator.ResolveCompaction(recipes, productTags);
             builtAt = DateTime.UtcNow;
             return cached;

@@ -1,4 +1,6 @@
 using Prometheus;
+using Coflnet.Sky.Api.Services;
+using System;
 using Coflnet.Sky.Core;
 using Google.Apis.Auth;
 using Coflnet.Sky.Commands.Shared;
@@ -18,12 +20,20 @@ public class GoogletokenService
 
     private Counter GoogleWebSignaturesValidationFailed = Metrics.CreateCounter("sky_api_google_web_signatures_validations_failed", "The number of exceptions while validating google web signatures");
 
+    private readonly OAuthTokens oauth;
     TokenService tokenService;
     ILogger<GoogletokenService> logger;
 
+    internal static bool IsDelegated(string token) =>
+        Normalize(token).StartsWith(OAuthTokens.Prefix, StringComparison.Ordinal);
+
+    private static string Normalize(string token) => token.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)
+        ? token["Bearer ".Length..].Trim() : token;
+
     /// <summary>Initializes a new instance of the <see cref="GoogletokenService"/> class.</summary>
-    public GoogletokenService(TokenService tokenService, ILogger<GoogletokenService> logger)
+    public GoogletokenService(TokenService tokenService, ILogger<GoogletokenService> logger, OAuthTokens oauth)
     {
+        this.oauth = oauth;
         this.tokenService = tokenService;
         this.logger = logger;
     }
@@ -34,15 +44,23 @@ public class GoogletokenService
     /// <param name="token"></param>
     /// <param name="highSecurity"></param>
     /// <returns></returns>
-    public async Task<GoogleUser> GetUserWithToken(string token, bool highSecurity = false)
+    public virtual async Task<GoogleUser> GetUserWithToken(string token, bool highSecurity = false)
     {
-        token = token.Replace("Bearer ", "");
+        token = Normalize(token);
+        if (token.StartsWith(OAuthTokens.Prefix, StringComparison.Ordinal))
+        {
+            if (!highSecurity && await oauth.Resolve(token) is int id && UserService.Instance.TryGetUserById(id, out var user))
+                return user;
+            throw new CoflnetException("invalid_token", "Invalid or expired OAuth access token");
+        }
         // high security mode is currently requiring a google login
         if (!highSecurity && tokenService.TryGetEmailFromToken(token, out var email))
         {
             return await UserService.Instance.GetUserByEmail(email);
         }
         var tokenData = await ValidateToken(token);
+        if (tokenData.EmailVerified != true || string.IsNullOrWhiteSpace(tokenData.Email))
+            throw new CoflnetException("invalid_token", "Sign in with a Google account that has a verified email address.");
         try
         {
             return UserService.Instance.GetOrCreateUser(tokenData.Subject, tokenData.Email);
@@ -89,17 +107,23 @@ public class GoogletokenService
     {
         try
         {
-            // GET /api/premium/transactions intentionally accepts tokens issued to third-party spending apps.
-            // Callers that authorize purchases, account linking, or other writes must enforce their own client restrictions.
-            var tokenData = await GoogleJsonWebSignature.ValidateAsync(token);
+            var tokenData = await GoogleJsonWebSignature.ValidateAsync(token, new GoogleJsonWebSignature.ValidationSettings
+            {
+                Audience = ["570302890760-nlkgd99b71q4d61am4lpqdhen1penddt.apps.googleusercontent.com"]
+            });
 
             GoogleWebSignaturesValidatedSuccessfully.Inc();
             return tokenData;
         }
+        catch (InvalidJwtException)
+        {
+            GoogleWebSignaturesValidationFailed.Inc();
+            throw new CoflnetException("invalid_token", "The provided credential token could not be validated by google, try logging out and in again");
+        }
         catch (Exception e)
         {
-            logger.LogError(e, "Failed to validate google token");
-            throw new CoflnetException("invalid_token", $"{e.InnerException?.Message?? "The provided credential token could not be validated by google, try logging out and in again"}");
+            logger.LogError("Google token validation failed with {ErrorType}", e.GetType().Name);
+            throw new CoflnetException("invalid_token", "The provided credential token could not be validated by google, try logging out and in again");
         }
     }
 }

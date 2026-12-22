@@ -14,6 +14,7 @@ using Coflnet.Sky.Api.Services;
 using Coflnet.Sky.PlayerState.Client.Api;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Caching.Memory;
 using Coflnet.Sky.Core.Archive;
 
 namespace Coflnet.Sky.Api.Controller
@@ -342,11 +343,17 @@ namespace Coflnet.Sky.Api.Controller
         [Route("{playerUuid}/name")]
         [HttpPost]
         [ResponseCache(Duration = 3600, Location = ResponseCacheLocation.Any, NoStore = false)]
-        public async Task<string> UpdateName(string playerUuid)
+        public async Task<string> UpdateName(string playerUuid, [FromServices] IMemoryCache cache)
         {
-            AssertUuid(playerUuid);
-            await IndexerClient.TriggerNameUpdate(playerUuid);
-            return "ok";
+            if (!Guid.TryParseExact(playerUuid, "N", out var player))
+                throw new CoflnetException("invalid_uuid", "Expected a Minecraft account UUID.");
+            return await cache.GetOrCreateShared($"name-update:{player:N}", TimeSpan.FromMinutes(1), async () =>
+            {
+                var response = await IndexerClient.TriggerNameUpdate(player.ToString("N"));
+                if (!response.IsSuccessful)
+                    throw new CoflnetException("update_failed", "Unable to refresh the name. Please try again later.");
+                return "ok";
+            });
         }
 
         private static void AssertUuid(string playerUuid)

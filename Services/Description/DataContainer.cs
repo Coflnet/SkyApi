@@ -40,6 +40,7 @@ public class DataContainer
     /// Minecraft name of the player the description is computed for, used to look up player state.
     /// </summary>
     internal string mcName;
+    internal DateTime receivedAt;
     /// <summary>The Coflnet user id of the requesting player, null if unknown.</summary>
     internal string userId;
 
