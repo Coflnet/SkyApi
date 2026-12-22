@@ -187,7 +187,9 @@ public class GeneratedPaymentsClientTests
         Assert.That(path, Is.EqualTo("/api/tier-slots/owner/owner&x"));
         Assert.That(owned[0].Id, Is.EqualTo("9007199254740993"));
         Assert.That(owned[0].Version, Is.EqualTo(7));
-        Assert.That(owned[0].AssignedUserId, Is.EqualTo("friend"));
+        Assert.That(owned[0].Assigned, Is.True);
+        Assert.That(owned[0].AssignedUserId, Is.Null);
+        Assert.That(owned[1].Assigned, Is.False);
         Assert.That(owned[0].SubscriptionId, Is.EqualTo("single-subscription"));
         Assert.That(owned[1].SubscriptionId, Is.Null);
     }
@@ -243,8 +245,7 @@ public class GeneratedPaymentsClientTests
     [TestCase(HttpStatusCode.Forbidden)]
     [TestCase(HttpStatusCode.NotFound)]
     [TestCase(HttpStatusCode.Conflict)]
-    [TestCase(HttpStatusCode.ServiceUnavailable)]
-    public async Task SubscriptionErrorsPreserveUpstreamStatusAndBody(HttpStatusCode upstreamStatus)
+    public async Task SubscriptionValidationErrorsPreserveUpstreamStatusAndBody(HttpStatusCode upstreamStatus)
     {
         status = upstreamStatus;
         response = """{"message":"The subscription could not be updated."}""";
@@ -254,5 +255,25 @@ public class GeneratedPaymentsClientTests
         Assert.That(error.StatusCode, Is.EqualTo((int)upstreamStatus));
         Assert.That(error.ContentType, Is.EqualTo("application/json"));
         Assert.That(error.Content, Is.EqualTo(response));
+    }
+
+    [Test]
+    public async Task SubscriptionFailurePreservesStatusWithLocalTrace()
+    {
+        status = HttpStatusCode.ServiceUnavailable;
+        response = """{"message":"internal-service unavailable","trace":"internal-host.trace"}""";
+        var exception = Assert.ThrowsAsync<ApiException>(() => PremiumController.ForwardSubscriptionResponse(
+            subscriptions.ApiSubscriptionSubscriptionIdSwitchPutAsync("42", userId: "owner", targetProductSlug: "l_prem_plus-slots-4")));
+        using var request = new System.Diagnostics.Activity("request").Start();
+        using var source = new System.Diagnostics.ActivitySource("subscription-test");
+        var handler = new Helper.PublicErrorHandler(source, Mock.Of<ILogger<Helper.PublicErrorHandler>>());
+        var context = new DefaultHttpContext();
+        context.Response.Body = new MemoryStream();
+        await handler.TryHandleAsync(context, exception, default);
+        Assert.That(context.Response.StatusCode, Is.EqualTo(503));
+        context.Response.Body.Position = 0;
+        var json = await new StreamReader(context.Response.Body).ReadToEndAsync();
+        Assert.That(json, Does.Not.Contain("internal-service").And.Not.Contain("internal-host"));
+        Assert.That(JObject.Parse(json).Value<string>("trace"), Is.EqualTo(request.TraceId.ToString()));
     }
 }

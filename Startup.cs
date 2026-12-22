@@ -66,7 +66,7 @@ namespace Coflnet.Sky.Api
         /// <param name="services"></param>
         public void ConfigureServices(IServiceCollection services)
         {
-            services.AddControllers().AddNewtonsoftJson();
+            services.AddControllers().AddNewtonsoftJson(options => options.AllowInputFormatterExceptionMessages = false);
             services.PostConfigure<MvcOptions>(options => options.InputFormatters.Insert(0, new PlaySubscriptionPurchaseInputFormatter()));
             services.AddSwaggerGenNewtonsoftSupport();
             
@@ -75,6 +75,7 @@ namespace Coflnet.Sky.Api
                 .AddScheme<CustomAuthenticationSchemeOptions, CustomAuthenticationHandler>("CustomScheme", options => { });
 
             services.AddAuthorization();
+            services.AddExceptionHandler<PublicErrorHandler>();
             
             services.AddSwaggerGen(c =>
             {
@@ -93,7 +94,7 @@ namespace Coflnet.Sky.Api
                 // Add JWT Authorization to Swagger
                 c.AddSecurityDefinition("Bearer", new OpenApiSecurityScheme
                 {
-                    Description = "JWT Authorization header using the Bearer scheme. Example: \"Authorization: Bearer {token}\"",
+                    Description = "SkyCofl session or delegated OAuth access token. Example: \"Authorization: Bearer {token}\"",
                     Name = "Authorization",
                     In = ParameterLocation.Header,
                     Type = SecuritySchemeType.ApiKey,
@@ -109,6 +110,14 @@ namespace Coflnet.Sky.Api
                     Type = SecuritySchemeType.ApiKey
                 });
                 
+                c.AddSecurityDefinition("ApiKey", new OpenApiSecurityScheme
+                {
+                    Description = "Prefer X-Api-Key for player API keys generated in game with /cofl api new.",
+                    Name = "X-Api-Key",
+                    In = ParameterLocation.Header,
+                    Type = SecuritySchemeType.ApiKey
+                });
+
                 // Apply authorization only to endpoints with [Authorize] attribute
                 c.OperationFilter<AuthorizeCheckOperationFilter>();
                 
@@ -137,6 +146,7 @@ namespace Coflnet.Sky.Api
                 .AddSource(ModDescriptionService.ActivitySourceName)
                 .AddSource(BazaarTelemetry.SourceName));
             services.AddScoped<PricesService>();
+            services.AddSingleton<OAuthTokens>();
             services.AddSingleton<GoogletokenService>();
             services.AddSingleton<PlayCheckoutAccountLabel>();
             services.AddSingleton<IAccountDeletionClient, IndexerAccountDeletionClient>();
@@ -402,6 +412,8 @@ namespace Coflnet.Sky.Api
         }
 
         internal static bool ShouldCaptureRequestBody(HttpContext context) =>
+            !context.Request.Path.StartsWithSegments("/api/oauth") &&
+            !context.Request.Path.StartsWithSegments("/api/mcp") &&
             !Controller.PremiumController.IsPlaySubscriptionCompletion(context.Features.Get<IExceptionHandlerFeature>()?.Endpoint);
 
         /// <summary>
@@ -430,6 +442,18 @@ namespace Coflnet.Sky.Api
             });
 
             app.UseRouting();
+
+            app.Use(async (context, next) =>
+            {
+                if (context.GetEndpoint()?.Metadata.GetMetadata<McpEndpoint>() != null
+                    && context.Request.Headers.TryGetValue("Origin", out var origin)
+                    && origin != "https://sky.coflnet.com")
+                {
+                    context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    return;
+                }
+                await next();
+            });
 
             app.UseCors(CORS_PLICY_NAME);
 
@@ -518,7 +542,7 @@ namespace Coflnet.Sky.Api
             {
                 endpoints.MapMetrics();
                 endpoints.MapControllers();
-                endpoints.MapMcp("/api/mcp");
+                endpoints.MapMcp("/api/mcp").WithMetadata(new McpEndpoint()).RequireAuthorization();
             });
         }
     }

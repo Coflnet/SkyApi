@@ -1,5 +1,5 @@
 using Microsoft.AspNetCore.Authentication;
-using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc.Controllers;
 using Microsoft.AspNetCore.Http;
 using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
@@ -11,6 +11,7 @@ using Coflnet.Sky.Api.Services;
 using Coflnet.Sky.Core;
 using System;
 using System.Linq;
+using System.Net.Http.Headers;
 
 namespace Coflnet.Sky.Api.Helper
 {
@@ -47,12 +48,22 @@ namespace Coflnet.Sky.Api.Helper
             if (Controller.PremiumController.IsPlaySubscriptionCompletion(Context.GetEndpoint()))
                 return AuthenticateResult.NoResult();
 
+            var isMcp = Context.GetEndpoint()?.Metadata.GetMetadata<McpEndpoint>() != null;
+
             // Check for Authorization header with Bearer token or GoogleToken header
             var authorizationHeader = Request.Headers["Authorization"].FirstOrDefault();
             var googleTokenHeader = Request.Headers["GoogleToken"].FirstOrDefault();
 
             string token = null;
-            if (!string.IsNullOrEmpty(authorizationHeader) && authorizationHeader.StartsWith("Bearer "))
+            if (isMcp)
+            {
+                if (!AuthenticationHeaderValue.TryParse(authorizationHeader, out var bearer)
+                    || !bearer.Scheme.Equals("Bearer", StringComparison.OrdinalIgnoreCase)
+                    || bearer.Parameter?.StartsWith(OAuthTokens.Prefix, StringComparison.Ordinal) != true)
+                    return AuthenticateResult.NoResult();
+                token = bearer.Parameter;
+            }
+            else if (!string.IsNullOrEmpty(authorizationHeader) && authorizationHeader.StartsWith("Bearer "))
             {
                 token = authorizationHeader.Substring("Bearer ".Length).Trim();
             }
@@ -69,8 +80,12 @@ namespace Coflnet.Sky.Api.Helper
             try
             {
                 // Use the existing GoogleTokenService to validate the token
-                var googleTokenService = Context.RequestServices.GetRequiredService<GoogletokenService>();
-                var user = await googleTokenService.GetUserWithToken(token);
+                var action = Context.GetEndpoint()?.Metadata.GetMetadata<ControllerActionDescriptor>();
+                // A delegated grant or a renewable website session must never authorize a new grant.
+                var approval = action?.ControllerTypeInfo.AsType() == typeof(Controller.OAuthController);
+                var user = isMcp
+                    ? await GetMcpUser(token)
+                    : await Context.RequestServices.GetRequiredService<GoogletokenService>().GetUserWithToken(token, highSecurity: approval);
 
                 if (user == null)
                 {
@@ -105,6 +120,14 @@ namespace Coflnet.Sky.Api.Helper
                 Logger.LogError(ex, "Error validating token");
                 return AuthenticateResult.Fail("Token validation failed");
             }
+        }
+
+        private async Task<GoogleUser> GetMcpUser(string token)
+        {
+            var services = Context.RequestServices;
+            if (await services.GetRequiredService<OAuthTokens>().ResolveMcp(token) is not int id)
+                return null;
+            return await services.GetRequiredService<HypixelContext>().Users.FindAsync([id], Context.RequestAborted);
         }
     }
 }

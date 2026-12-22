@@ -595,11 +595,13 @@ public class PremiumControllerTests
     [TestCase("Bad Gateway")]
     [TestCase("\"just a string\"")]
     [TestCase("{}")]
-    public void PaymentErrorMessage_FallsBackToExceptionMessage(string body)
+    [TestCase("""{"message":"internal-service","trace":"pod-123.trace"}""")]
+    public void PaymentErrorMessage_HidesUpstreamFailureDetails(string body)
     {
         var upstream = new ApiException(502, "Error calling TopUpStripeSubscribePost", body);
 
-        Assert.That(PremiumController.PaymentErrorMessage(upstream), Is.EqualTo("Error calling TopUpStripeSubscribePost"));
+        Assert.That(PremiumController.PaymentErrorMessage(upstream), Does.Not.Contain("TopUpStripe").And.Not.Contain("internal-service"));
+        Assert.DoesNotThrow(() => PremiumController.ForwardPaymentErrors(upstream));
     }
 
     [Test]
@@ -699,6 +701,24 @@ public class PremiumControllerTests
         await ControllerWith(handler, "US", "ca").GetSubscriptionProviders(null, "premium");
 
         Assert.That(handler.Queries.Single(), Does.Contain("region=CA"));
+    }
+
+    [Test]
+    public async Task NorthernIrelandOnlyChangesGbRoutingAndCachesItsOfferSeparately()
+    {
+        var handler = new RecordingHandler();
+        var controller = ControllerWith(handler, "US", "CA");
+        using var cache = new Microsoft.Extensions.Caching.Memory.MemoryCache(new Microsoft.Extensions.Caching.Memory.MemoryCacheOptions());
+
+        await controller.GetSubscriptionProviders("GB", "premium", northernIreland: true);
+        await controller.GetAutoDiscount("GB", cache, northernIreland: true);
+        await controller.GetAutoDiscount("GB", cache);
+
+        Assert.That(handler.Queries, Has.Count.EqualTo(3));
+        Assert.That(handler.Queries[0], Does.Contain("region=NIR"));
+        Assert.That(handler.Queries[1], Does.Contain("region=NIR"));
+        Assert.That(handler.Queries[2], Does.Not.Contain("region"));
+        Assert.That(controller.RequestBuyerRegion("US", northernIreland: true), Is.EqualTo("CA"));
     }
 
     [Test]

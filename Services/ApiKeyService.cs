@@ -15,11 +15,9 @@ public class ApiKeyService
         this.keyApi = keyApi;
     }
     /// <summary>Gets key info.</summary>
-    public virtual Task<ModCommands.Client.Model.ApiKeyInfoResponse> GetKeyInfo(ControllerBase controller) => GetKeyInfo(controller.Request);
-
-    /// <summary>Gets key info.</summary>
-    public virtual async Task<ModCommands.Client.Model.ApiKeyInfoResponse> GetKeyInfo(Microsoft.AspNetCore.Http.HttpRequest Request)
+    public virtual async Task<ModCommands.Client.Model.ApiKeyInfoResponse> GetKeyInfo(ControllerBase controller)
     {
+        var Request = controller.Request;
         var apiKey = Request.Headers.TryGetValue("X-Api-Key", out Microsoft.Extensions.Primitives.StringValues value) ? value.ToString() :
                                  Request.Headers.TryGetValue("x-api-key", out value) ? value.ToString() :
                                  Request.Query.ContainsKey("apiKey") ? Request.Query["apiKey"].ToString() :
@@ -28,7 +26,7 @@ public class ApiKeyService
                                  null;
 
         if (string.IsNullOrEmpty(apiKey))
-            throw new CoflnetException("unauthorized", "API key not provided add x-api-key header or apiKey GET parameter containing api key avalable from `/cofl api new` in game");
+            throw new CoflnetException("unauthorized", "Provide your API key in the X-Api-Key header. Generate one in game with `/cofl api new`.");
 
         // validate key (throws/returns error when invalid depending on implementation)
         var keyResponse = await keyApi.ApiKeyValidateKeyGetAsync(apiKey);

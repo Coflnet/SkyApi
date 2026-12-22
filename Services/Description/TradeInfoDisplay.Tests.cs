@@ -21,6 +21,7 @@ using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Moq;
 using NUnit.Framework;
+using StackExchange.Redis;
 
 namespace Coflnet.Sky.Api.Services.Description.Tests;
 
@@ -47,6 +48,83 @@ public class TradeInfoDisplayTests
         new TradeInfoDisplay().Apply(data);
 
         data.mods[39].Should().Contain(line => line.Value == $"Send value: {modService.FormatNumber(amount)}");
+    }
+
+    /// <summary>Uses the same snapshot and slot as the completed trade, independently of hover visibility.</summary>
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    [TestCase(false, false)]
+    public void RecommendationLogMatchesPublishedTradeView(bool hideBreakdown, bool disabled)
+    {
+        using var service = CreateModService();
+        var db = new Mock<IDatabase>();
+        var events = new Mock<IConnectionMultiplexer>();
+        events.SetupGet(r => r.IsConnected).Returns(true);
+        events.Setup(r => r.GetDatabase(-1, null)).Returns(db.Object);
+        var logger = new Mock<ILogger<ModDescriptionService>>();
+        service.logger = logger.Object;
+        var settings = DescriptionSetting.Default;
+        settings.LowballHideBreakdown = hideBreakdown;
+        settings.LowballMedUndercut = disabled ? (byte)100 : (byte)10;
+        settings.LowballLbinUndercut = 10;
+        var data = LowballTrade(service, settings, new()
+        {
+            Median = 15_000_000, Lbin = new() { Price = 12_000_000, AuctionId = 42 },
+            Volume = 2, ItemKey = "blade", MedianKey = "similar", LbinKey = "blade"
+        });
+        new TradeInfoDisplay(events.Object).Apply(data);
+
+        var logs = logger.Invocations.Where(i => i.Method.Name == "Log").Select(i => i.Arguments[2].ToString()).ToList();
+        if (disabled)
+        {
+            db.VerifyNoOtherCalls();
+            logs.Should().BeEmpty();
+            return;
+        }
+        var write = db.Invocations.Single();
+        write.Arguments[0].ToString().Should().Be("lowball:v1:buyer:3105D7A8E2C2ABC7EA5B8923:5");
+        write.Arguments[1].ToString().Should().Be("10800000");
+        var log = logs.Single();
+        log.Should().StartWith("LowballRecommendation 3105D7A8E2C2ABC7EA5B8923 10800000 ").And.NotContain("Private name");
+        var quote = JsonSerializer.Deserialize<JsonElement[]>(log[log.IndexOf('[')..]).Single();
+        quote.GetProperty("Slot").GetInt32().Should().Be(5);
+        quote.GetProperty("Tag").GetString().Should().Be("BLADE");
+        quote.GetProperty("SelectedSource").GetString().Should().Be("lbin");
+        quote.GetProperty("Recommended").GetInt64().Should().Be(10_800_000);
+        quote.GetProperty("MedianKey").GetString().Should().Be("similar");
+        quote.GetProperty("LbinKey").GetString().Should().Be("blade");
+        quote.GetProperty("LbinAuctionId").GetInt64().Should().Be(42);
+    }
+
+    /// <summary>Keep the original reference as a ceiling after combining price, volume and match adjustments.</summary>
+    [TestCase(151_000_000L, 180_000_000L, 20f, true, 10, "median", 0, 151_000_000L)]
+    [TestCase(1_500_000_000L, 1_200_000_000L, 2f, true, 0, "lbin", 0, 1_200_000_000L)]
+    [TestCase(150_000_000L, 0L, 1f, false, 10, "median", 3, 145_500_000L)]
+    [TestCase(133_262_657L, 72_000_000L, 0.216049f, false, 10, "lbin", 17, 59_760_000L)]
+    public void LowballDiscountCombinesAdjustmentsWithoutExceedingReference(
+        long median, long lbin, float volume, bool exact, byte lbinDiscount, string source, int undercut, long expected)
+    {
+        using var service = CreateModService();
+        var logger = new Mock<ILogger<ModDescriptionService>>();
+        service.logger = logger.Object;
+        var settings = DescriptionSetting.Default;
+        settings.LowballLbinUndercut = lbinDiscount;
+        var data = LowballTrade(service, settings, new()
+        {
+            Median = median, Lbin = new() { Price = lbin }, Volume = volume,
+            ItemKey = "blade", MedianKey = exact ? "blade" : "similar", LbinKey = exact ? "blade" : "similar"
+        });
+
+        new TradeInfoDisplay().Apply(data);
+
+        var log = logger.Invocations.Single(i => i.Method.Name == "Log").Arguments[2].ToString();
+        var quote = JsonSerializer.Deserialize<JsonElement[]>(log[log.IndexOf('[')..]).Single();
+        quote.GetProperty("SelectedSource").GetString().Should().Be(source);
+        quote.GetProperty("ExactMatch").GetBoolean().Should().Be(exact);
+        quote.GetProperty("AppliedUndercut").GetInt32().Should().Be(undercut);
+        quote.GetProperty("Recommended").GetInt64().Should().Be(expected);
+        GetHoverByText(data.mods.Last(), "SkyCofl recommended").Should()
+            .Contain(ModDescriptionService.FormatPriceShort(expected)).And.NotContain("(-");
     }
 
     /// <summary>Applies lowball mode builds readable breakdown with ai estimate and settings commands.</summary>
@@ -132,7 +210,7 @@ public class TradeInfoDisplayTests
         recommendationHover.Should().Contain(ModDescriptionService.FormatPriceShort(14_345_678));
         recommendationHover.Should().Contain("Exact Blade");
         recommendationHover.Should().Contain("Fuzzy Bow");
-        recommendationHover.Should().Contain("item(s) used AI due to no exact price match");
+        recommendationHover.Should().Contain("Some prices use similar items").And.NotContain("used AI");
         recommendationHover.Should().Contain("~");
 
         var settingsHover = GetHoverByText(addedLowballPanel, "Lowball detail settings");
@@ -141,6 +219,18 @@ public class TradeInfoDisplayTests
         settingsHover.Should().Contain("/cofl set lorelbHideBreakdown true");
         settingsHover.Should().Contain("/cofl set lorelbHideWorstCase true");
     }
+
+    private static DataContainer LowballTrade(ModDescriptionService service, DescriptionSetting settings,
+        Sniper.Client.Model.PriceEstimate estimate) => new()
+    {
+        mcName = "Ekwav", userId = "buyer", receivedAt = new DateTime(638359940780568064, DateTimeKind.Utc),
+        inventory = new InventoryDataWithSettings { Settings = settings },
+        Items = [null, null, null, null, null, new Item { Tag = "BLADE", ItemName = "Private name", Count = 1 }],
+        PriceEst = [null, null, null, null, null, estimate],
+        mods = Enumerable.Range(0, 40).Select(_ => new List<DescModification>()).ToList(),
+        accountInfo = new AccountInfo { Tier = AccountTier.PREMIUM, ExpiresAt = DateTime.UtcNow.AddDays(1) },
+        modService = service
+    };
 
     private static string GetHoverByText(IEnumerable<DescModification> lines, string lineText)
         => GetComponentByText(lines, lineText)?.Hover ?? string.Empty;

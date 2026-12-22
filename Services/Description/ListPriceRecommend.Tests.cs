@@ -68,6 +68,35 @@ public class ListPriceRecommendTests
     }
 
     [Test]
+    public void MatchingFlipStillWorksWithoutAnyBinListings()
+    {
+        var info = new ListPriceRecommend.PriceInfo { PurchasedTag = "RING", Recommended = 5_000_000 };
+        var data = CreateData(new PriceEstimate { Median = 6_000_000, Volume = 0.2f, Lbin = null }, JsonConvert.SerializeObject(info));
+        data.auctionRepresent[13].auction.Tag = "RING";
+        data.inventory.Settings.PreferLbinInSuggestions = true;
+
+        new ListPriceRecommend().Apply(data);
+
+        data.mods.Last().Should().Contain(m => m.Type == DescModification.ModType.SUGGEST && m.Value == "starting bid: 5m");
+    }
+
+    [TestCase("RING", false, false, 0.2f, "a")]
+    [TestCase(null, false, false, 5f, "other")]
+    [TestCase("ARTIFACT", true, false, 0.2f, "a")]
+    [TestCase("ARTIFACT", false, true, 5f, "other")]
+    public void UnusableFlipDoesNotOverrideMedianChecks(string tag, bool changed, bool relisted, float volume, string medianKey)
+    {
+        var info = new ListPriceRecommend.PriceInfo { PurchasedTag = tag, Recommended = 1_000_000, WasChanged = changed, WasListedBefore = relisted };
+        var data = CreateData(new PriceEstimate { Median = 3_000_000, Volume = volume, ItemKey = "a", MedianKey = medianKey, Lbin = new() },
+            JsonConvert.SerializeObject(info));
+        data.auctionRepresent[13].auction.Tag = "ARTIFACT";
+
+        new ListPriceRecommend().Apply(data);
+
+        data.mods.Last().Should().NotContain(m => m.Type == DescModification.ModType.SUGGEST);
+    }
+
+    [Test]
     public void AiValueIsSuggestedAndNamedAsSource()
     {
         var data = CreateData(new PriceEstimate { Median = 2_000_000, Volume = 5, ItemKey = "a", MedianKey = "a", SelfLearningEstimatedValue = 5_000_000, Lbin = new() });
@@ -119,6 +148,26 @@ public class ListPriceRecommendTests
         new ListPriceRecommend().Apply(data);
 
         data.mods.Last().Select(m => m.Value).Should().ContainSingle(v => v.StartsWith("Based on")).Which.Should().Contain("lbin (as configured)");
+        data.mods.Last().Single(m => m.Type == DescModification.ModType.SUGGEST).Value.Should().Be("starting bid: 2999999");
+    }
+
+    /// <summary>
+    /// Regression: golden jerry artifact sold within half an hour for 420m, the lagging median of 389.48m was suggested
+    /// while the instasell price above it was already 409.18m
+    /// </summary>
+    [TestCase(499_000_000, "starting bid: 409179999", "instasell (lbin)")]
+    [TestCase(400_000_000, "starting bid: 389.48m", "median")]
+    [TestCase(474_975_610, "starting bid: 389.48m", "median")]
+    public void SuggestsAtLeastInstasellPrice(long lbin, string expectedBid, string expectedSource)
+    {
+        var data = CreateData(new PriceEstimate { Median = 389_480_000, Volume = 2, ItemKey = "a", MedianKey = "a", LbinKey = "a", Lbin = new() { Price = lbin } });
+        data.modService = new Coflnet.Sky.Api.Services.ModDescriptionService(null, null, null, null, null, null, null, null, null, null, null, null, null, new(null, null), null, null, null);
+
+        new ListPriceRecommend().Apply(data);
+
+        var display = data.mods.Last();
+        display.Single(m => m.Type == DescModification.ModType.SUGGEST).Value.Should().Be(expectedBid);
+        display.Select(m => m.Value).Should().ContainSingle(v => v.StartsWith("Based on")).Which.Should().Contain(expectedSource);
     }
 
     [Test]

@@ -936,13 +936,34 @@ namespace Coflnet.Sky.Api.Controller
         }
 
         /// <summary>
-        /// Get items that are in low supply
+        /// Get items that are in low supply. Requires an account token with Premium or Premium+.
         /// </summary>
-        /// <returns></returns>
         [Route("auctions/supply/low")]
         [HttpGet]
-        [ResponseCache(Duration = 600, Location = ResponseCacheLocation.Any, NoStore = false)]
-        public async Task<IEnumerable<SupplyElement>> GetLowestBins()
+        [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
+        [ProducesResponseType(typeof(List<SupplyElement>), StatusCodes.Status200OK)]
+        [ProducesResponseType(typeof(ErrorResponse), StatusCodes.Status401Unauthorized)]
+        [ProducesResponseType(typeof(ErrorResponse), StatusCodes.Status403Forbidden)]
+        public async Task<ActionResult<List<SupplyElement>>> GetLowSupply([FromServices] IMemoryCache cache)
+        {
+            try
+            {
+                var (user, tier) = await premiumTierService.GetUserAndTier(this);
+                if (user == null)
+                    return Unauthorized(new ErrorResponse { Slug = "login_required", Message = "Sign in to view low-supply items." });
+                if (tier is not ("premium" or "premium_plus"))
+                    return StatusCode(StatusCodes.Status403Forbidden,
+                        new ErrorResponse { Slug = "premium_required", Message = "Low-supply items require Premium or Premium+." });
+            }
+            catch (CoflnetException ex) when (ex.Slug == "invalid_token")
+            {
+                return Unauthorized(new ErrorResponse { Slug = ex.Slug, Message = ex.Message });
+            }
+
+            return await cache.GetOrCreateShared("low-supply", TimeSpan.FromMinutes(1), LoadLowSupply);
+        }
+
+        private async Task<List<SupplyElement>> LoadLowSupply()
         {
             var lowSupply = await IndexerClient.LowSupply();
             var candidates = lowSupply.Where(s => s.Value > 2).Select(s => (tag: s.Key, supply: (long)s.Value));
