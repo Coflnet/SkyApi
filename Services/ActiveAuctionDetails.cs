@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Threading;
 using Coflnet.Sky.Commands.Shared;
 using Coflnet.Sky.Core;
 
@@ -12,19 +13,27 @@ namespace Coflnet.Sky.Api.Services;
 /// </summary>
 public class ActiveAuctionDetails
 {
+    /// <summary>The opt-out list is refreshed hourly, after this many missed refreshes it is too old to mask with</summary>
+    internal static readonly TimeSpan MaxOptOutAge = TimeSpan.FromHours(6);
+
     private readonly ActiveAuctionReplica replica;
-    private volatile bool optOutLoaded;
+    private readonly TimeProvider time;
+    private long optOutLoadedTicks;
 
     /// <summary>
     /// Creates a new instance of <see cref="ActiveAuctionDetails"/>
     /// </summary>
-    public ActiveAuctionDetails(ActiveAuctionReplica replica)
+    public ActiveAuctionDetails(ActiveAuctionReplica replica, TimeProvider time)
     {
         this.replica = replica;
+        this.time = time;
     }
 
-    /// <summary>Nothing is served before the opt-out list was loaded once, see <see cref="PlayerOptOut"/></summary>
-    public void OptOutLoaded() => optOutLoaded = true;
+    /// <summary>
+    /// To be called after every successful load of <see cref="PlayerOptOut"/>.
+    /// Nothing is served before the first one or once the last one is older than <see cref="MaxOptOutAge"/>
+    /// </summary>
+    public void OptOutLoaded() => Volatile.Write(ref optOutLoadedTicks, time.GetUtcNow().UtcTicks);
 
     /// <summary>
     /// Returns a copy that is safe to modify and to hand out, null if the auction isn't known as running
@@ -33,14 +42,18 @@ public class ActiveAuctionDetails
     /// <param name="uuid">The full auction uuid, null if only the shortened id is known</param>
     public SaveAuction Find(long uid, string uuid)
     {
-        if (!optOutLoaded || !replica.IsReady || !replica.Set.TryGet(uid, out var active))
+        var now = time.GetUtcNow().UtcDateTime;
+        if (!IsOptOutFresh(now) || !replica.IsReady || !replica.Set.TryGet(uid, out var active))
             return null;
-        if (active.End <= DateTime.UtcNow || (uuid != null && !IsSameUuid(active.Uuid, uuid)))
+        if (active.End <= now || (uuid != null && !IsSameUuid(active.Uuid, uuid)))
             return null;
         var copy = Copy(active);
         PlayerOptOut.Mask(copy);
         return copy;
     }
+
+    private bool IsOptOutFresh(DateTime now)
+        => now.Ticks - Volatile.Read(ref optOutLoadedTicks) <= MaxOptOutAge.Ticks;
 
     private static bool IsSameUuid(string left, string right)
         => Guid.TryParse(left, out var a) && Guid.TryParse(right, out var b) && a == b;

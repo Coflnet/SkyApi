@@ -12,6 +12,7 @@ using fNbt.Tags;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
 using Moq;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -64,6 +65,7 @@ public class RunningAuctionDetailsTests
     private Mock<IAuctionApi> archive;
     private ActiveAuctionReplica replica;
     private ActiveAuctionDetails details;
+    private FakeTimeProvider clock;
 
     [SetUp]
     public void Setup()
@@ -74,7 +76,8 @@ public class RunningAuctionDetailsTests
         replica = new ActiveAuctionReplica(new ConfigurationBuilder().Build(), new ActiveAuctionSet(), null, null,
             NullLogger<ActiveAuctionReplica>.Instance);
         replica.Set.MarkReady();
-        details = new ActiveAuctionDetails(replica);
+        clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
+        details = new ActiveAuctionDetails(replica, clock);
         details.OptOutLoaded();
     }
 
@@ -172,7 +175,7 @@ public class RunningAuctionDetailsTests
     {
         replica = new ActiveAuctionReplica(new ConfigurationBuilder().Build(), new ActiveAuctionSet(), null, null,
             NullLogger<ActiveAuctionReplica>.Instance);
-        details = new ActiveAuctionDetails(replica);
+        details = new ActiveAuctionDetails(replica, clock);
         details.OptOutLoaded();
         AddRunning();
 
@@ -182,10 +185,24 @@ public class RunningAuctionDetailsTests
     [Test]
     public async Task ReplicaIsNotUsedBeforeTheOptOutListIsLoaded()
     {
-        details = new ActiveAuctionDetails(replica);
+        details = new ActiveAuctionDetails(replica, clock);
         AddRunning();
 
         await AssertAnsweredByArchive(AuctionUuid);
+    }
+
+    [Test]
+    public async Task ReplicaIsPausedWhileTheOptOutListIsTooOld()
+    {
+        AddRunning();
+        clock.Advance(ActiveAuctionDetails.MaxOptOutAge);
+        Assert.That((await Request(AuctionUuid)).Value?.ItemName, Is.EqualTo("Aspect of the End"));
+
+        clock.Advance(TimeSpan.FromSeconds(1));
+        await AssertAnsweredByArchive(AuctionUuid);
+
+        details.OptOutLoaded();
+        Assert.That((await Request(AuctionUuid)).Value?.ItemName, Is.EqualTo("Aspect of the End"));
     }
 
     [Test]
@@ -201,7 +218,7 @@ public class RunningAuctionDetailsTests
     {
         AddRunning();
         replica.Set.TryGet(Uid, out var stored);
-        stored.End = DateTime.UtcNow.AddSeconds(-1);
+        stored.End = clock.GetUtcNow().UtcDateTime;
 
         await AssertAnsweredByArchive(AuctionUuid);
     }
