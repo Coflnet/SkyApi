@@ -570,6 +570,28 @@ public partial class ModDescriptionService : IDisposable
             throw new CoflnetException("invalid_lore_layout", $"Lore layouts support up to {MaxLoreFields} lines and {MaxLoreFields} fields in total, with an array of fields for each line");
     }
 
+    /// <summary>
+    /// Saved layouts can exceed the limit, rejecting them would hide all lore from the user so the excess is cut off instead
+    /// </summary>
+    private static DescriptionSetting TrimLoreLayout(DescriptionSetting settings)
+    {
+        var fields = settings.Fields;
+        if (fields == null || (fields.Count <= MaxLoreFields && fields.All(line => line != null) && fields.Sum(line => line.Count) <= MaxLoreFields))
+            return settings;
+        var remaining = MaxLoreFields;
+        var trimmed = new List<List<DescriptionField>>();
+        foreach (var line in fields.Take(MaxLoreFields))
+        {
+            var kept = line?.Take(remaining).ToList() ?? [];
+            remaining -= kept.Count;
+            trimmed.Add(kept);
+        }
+        // the settings object is cached, don't modify it
+        var copy = JsonConvert.DeserializeObject<DescriptionSetting>(JsonConvert.SerializeObject(settings))!;
+        copy.Fields = trimmed;
+        return copy;
+    }
+
     private static void ApplyCustomSettings(InventoryDataWithSettings inventory, List<List<DescModification>> result)
     {
         if (inventory.Settings?.DisableHighlighting ?? false)
@@ -674,8 +696,7 @@ public partial class ModDescriptionService : IDisposable
         var (userSettings, userInfoTask, boundUserId, lateUserId) = await GetSettingForConid(mcName, sessionId, inventory.Settings);
         if (inventory.Settings?.Fields == null)
         {
-            inventory.Settings = userSettings ?? DescriptionSetting.Default;
-            ValidateLoreLayout(inventory.Settings.Fields);
+            inventory.Settings = TrimLoreLayout(userSettings ?? DescriptionSetting.Default);
         }
         var pricesTask = inventory.Settings.Disabled ? null
             : GetPrices(auctionRepresent.Select(a => a.auction), NeedsAiValues(inventory.Settings, matchingModifiers.Select(m => m.Modifier)));

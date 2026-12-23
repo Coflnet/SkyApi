@@ -691,6 +691,24 @@ public class ModDescriptionServiceTests
         instanceClient.Verify(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
+    [Test]
+    public async Task OversizedSavedLoreLayoutIsTrimmedInsteadOfRejected()
+    {
+        SetupSignedOutUser();
+        var saved = new DescriptionSetting
+        {
+            Fields = [Enumerable.Repeat(DescriptionField.TAG, 40).ToList(), Enumerable.Repeat(DescriptionField.LBIN, 40).ToList()],
+            Disabled = true
+        };
+        instanceClient.Setup(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(InstanceSettingsResult.Found(saved));
+
+        var inventory = await RequestAsSignedOut();
+
+        inventory.Settings.Fields.Select(line => line.Count).Should().Equal(40, 24);
+        inventory.Settings.Disabled.Should().BeTrue();
+        saved.Fields[1].Should().HaveCount(40);
+    }
+
     private void SetupBinding(string key, string json) =>
         settingsApi.Setup(api => api.GetSettingWithHttpInfoAsync(It.IsAny<string>(), key, It.IsAny<int>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(System.Net.HttpStatusCode.OK, json));
