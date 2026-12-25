@@ -3,11 +3,15 @@ using System.Collections.Immutable;
 using System.Linq;
 using System.Threading.Tasks;
 using Coflnet.Sky.Api.Models.Mod;
+using Coflnet.Sky.Api.Services;
 using Coflnet.Sky.Api.Services.Description;
+using Coflnet.Sky.Bazaar.Client.Api;
+using Coflnet.Sky.Bazaar.Client.Client;
 using Coflnet.Sky.Bazaar.Client.Model;
 using Coflnet.Sky.Commands.Shared;
 using Coflnet.Sky.Core;
 using AwesomeAssertions;
+using Moq;
 using Newtonsoft.Json;
 using NUnit.Framework;
 
@@ -125,6 +129,29 @@ public class BazaarOrderAdjustTests
             || m.Value.Contains("to fill at this price") || m.Value.Contains("Suggested"));
     }
 
+    [Test]
+    public void Apply_OrderWithoutTag_HighlightsTheOthers()
+    {
+        var mods = ApplyOrders(new(), [Entry(20, 100)], [], UnknownShard, Order("BUY", "100"));
+
+        mods[1].Should().Contain(m => m.Type == DescModification.ModType.HIGHLIGHT);
+    }
+
+    [Test]
+    public async Task Modify_OrderWithoutTag_LoadsTheOthers()
+    {
+        var api = new Mock<IOrderBookApi>();
+        api.Setup(a => a.GetOrderBooksWithHttpInfoAsync(It.IsAny<List<string>>(), 0, default))
+            .ReturnsAsync(new ApiResponse<Dictionary<string, OrderBook>>(System.Net.HttpStatusCode.OK, null, "{}"));
+        DiHandler.OverrideService<IOrderBookApi, IOrderBookApi>(api.Object);
+        var request = new ModDescriptionService.PreRequestContainer { auctionRepresent = [UnknownShard, Order("BUY", "100")] };
+
+        new BazaarOrderAdjust(null).Modify(request);
+        await request.ToLoad[nameof(BazaarOrderAdjust)];
+
+        api.Verify(a => a.GetOrderBooksWithHttpInfoAsync(new List<string> { Tag }, 0, default));
+    }
+
     [TestCase("§7Order amount: §a30,000§7x", "§7Filled: §629k§7/30k §8(96.7%)", 1000)]
     [TestCase("§7Offer amount: §a1,548§7x", "", 1548)]
     [TestCase("§7Order amount: §a1,000§7x", "§7Filled: §61.2k§7/1k", 0)]
@@ -133,6 +160,9 @@ public class BazaarOrderAdjustTests
         => BazaarFillEstimate.Remaining([amount, filled]).Should().Be(expected);
 
     private const string Tag = "GLACITE_JEWEL";
+
+    // shard orders have no item id, the tag is missing until the name is known
+    private static (SaveAuction, string[]) UnknownShard => (new SaveAuction { ItemName = "§a§lBUY §aNew Shard" }, []);
 
     private static OrderEntry Entry(int amount, double price) => new() { Amount = amount, PricePerUnit = price };
 
