@@ -63,33 +63,55 @@ public class PremiumTierService
         return await OwnsProduct(controllerInstance, name);
     }
 
-    /// <summary>Checks Premium+ access, including Super Premium, slots and legacy licenses for this verified account.</summary>
-    public virtual async Task<bool> HasAdvisorAccess(GoogleUser user, string minecraftUuid)
+    /// <summary>Highest active tier from Premium up, including slots and legacy licenses for this verified account. NONE below Premium.</summary>
+    public virtual async Task<AccountTier> GetAdvisorTier(GoogleUser user, string minecraftUuid)
     {
         var userId = user.Id.ToString();
-        var products = new List<string> { "premium_plus", "pre_api" };
+        var products = new List<string> { "premium", "test-premium", "premium_plus", "pre_api" };
         var access = await userApi.UserUserIdOwnsUntilPostAsync(userId, minecraftUuid, products);
         var now = DateTime.UtcNow;
-        if (access.GetValueOrDefault("premium_plus") > now || access.GetValueOrDefault("pre_api") > now)
-            return true;
-        if (settings == null || string.IsNullOrEmpty(minecraftUuid))
-            return false;
+        var best = HighestAdvisorTier(access.Where(a => a.Value > now).Select(a => a.Key));
+        if (best >= AccountTier.PREMIUM_PLUS || settings == null || string.IsNullOrEmpty(minecraftUuid))
+            return best;
 
-        var legacy = await settings.GetCurrentValue<LegacyLicenseSettings>(userId, "licenses", () => new());
-        foreach (var license in legacy?.Licenses ?? [])
+        try
         {
-            if (license?.UseOnAccount != minecraftUuid || license.VirtualId <= 0)
-                continue;
-
-            var virtualUserId = $"{userId}#{license.VirtualId}";
-            var entries = await userApi.UserUserIdOwnsEntriesPostAsync(virtualUserId, requestBody: products);
-            now = DateTime.UtcNow;
-            if (entries.Any(entry => entry.OwnerId == virtualUserId && entry.SlotId == null
-                && products.Contains(entry.ProductSlug) && entry.ExpiresAt > now))
-                return true;
+            var legacy = await settings.GetCurrentValue<LegacyLicenseSettings>(userId, "licenses", () => new());
+            foreach (var license in legacy?.Licenses ?? [])
+            {
+                var licensed = await GetLicensedTier(userId, minecraftUuid, license, products);
+                if (licensed > best)
+                    best = licensed;
+                if (best >= AccountTier.PREMIUM_PLUS)
+                    return best;
+            }
         }
-        return false;
+        catch (Exception) when (best >= AccountTier.PREMIUM)
+        {
+            // Premium is already confirmed, only a possible higher license is unknown until the next request
+        }
+        return best;
     }
+
+    private async Task<AccountTier> GetLicensedTier(string userId, string minecraftUuid, LegacyLicense license, List<string> products)
+    {
+        if (license?.UseOnAccount != minecraftUuid || license.VirtualId <= 0)
+            return AccountTier.NONE;
+
+        var virtualUserId = $"{userId}#{license.VirtualId}";
+        var entries = await userApi.UserUserIdOwnsEntriesPostAsync(virtualUserId, requestBody: products);
+        var now = DateTime.UtcNow;
+        return HighestAdvisorTier(entries.Where(entry => entry.OwnerId == virtualUserId && entry.SlotId == null
+            && entry.ExpiresAt > now).Select(entry => entry.ProductSlug));
+    }
+
+    private static AccountTier HighestAdvisorTier(IEnumerable<string> products) => products.Select(product => product switch
+    {
+        "pre_api" => AccountTier.SUPER_PREMIUM,
+        "premium_plus" => AccountTier.PREMIUM_PLUS,
+        "premium" or "test-premium" => AccountTier.PREMIUM,
+        _ => AccountTier.NONE
+    }).DefaultIfEmpty(AccountTier.NONE).Max();
 
     private sealed class LegacyLicenseSettings
     {

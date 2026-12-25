@@ -64,36 +64,42 @@ public class GeneratedPaymentsClientTests
     [TearDown]
     public async Task Teardown() => await app.DisposeAsync();
 
-    [TestCase("pre_api", 2099, true)]
-    [TestCase("premium_plus", 2099, true)]
-    [TestCase("pre_api", 2020, false)]
-    [TestCase("premium", 2099, false)]
-    public async Task AdvisorChecksActiveAccessForTheVerifiedAccount(string product, int year, bool expected)
+    [TestCase("pre_api", 2099, AccountTier.SUPER_PREMIUM)]
+    [TestCase("premium_plus", 2099, AccountTier.PREMIUM_PLUS)]
+    [TestCase("premium", 2099, AccountTier.PREMIUM)]
+    [TestCase("test-premium", 2099, AccountTier.PREMIUM)]
+    [TestCase("pre_api", 2020, AccountTier.NONE)]
+    [TestCase("premium", 2020, AccountTier.NONE)]
+    [TestCase("starter_premium", 2099, AccountTier.NONE)]
+    public async Task AdvisorChecksActiveAccessForTheVerifiedAccount(string product, int year, AccountTier expected)
     {
         const string uuid = "123456781234123412341234567890ab";
         response = new JObject { [product] = $"{year}-01-01T00:00:00Z" }.ToString();
-        var settings = expected
+        // Premium+ is the highest split, so it never has to look up legacy licenses.
+        var settings = expected >= AccountTier.PREMIUM_PLUS
             ? new SettingsService(new ConfigurationBuilder().Build(), Mock.Of<ILogger<SettingsService>>(), Mock.Of<ISettingsApi>(MockBehavior.Strict))
             : null;
         var tier = new PremiumTierService(null, users, settings);
-        Assert.That(await tier.HasAdvisorAccess(new Core.GoogleUser { Id = 42 }, uuid), Is.EqualTo(expected));
+        Assert.That(await tier.GetAdvisorTier(new Core.GoogleUser { Id = 42 }, uuid), Is.EqualTo(expected));
         Assert.That(path, Is.EqualTo("/User/42/owns/until"));
         Assert.That(query, Does.Contain("minecraftUuid=" + uuid));
-        Assert.That(JArray.Parse(body).ToObject<string[]>(), Is.EquivalentTo(new[] { "premium_plus", "pre_api" }));
+        Assert.That(JArray.Parse(body).ToObject<string[]>(), Is.EquivalentTo(new[] { "premium", "test-premium", "premium_plus", "pre_api" }));
     }
 
-    [TestCase("premium_plus", 2099, null, true, true)]
-    [TestCase("pre_api", 2099, null, true, true)]
-    [TestCase("premium_plus", 2020, null, true, false)]
-    [TestCase("premium", 2099, null, true, false)]
-    [TestCase("premium_plus", 2099, 17L, true, false)]
-    [TestCase("premium_plus", 2099, null, false, false)]
+    [TestCase("premium_plus", 2099, null, true, AccountTier.PREMIUM_PLUS)]
+    [TestCase("pre_api", 2099, null, true, AccountTier.SUPER_PREMIUM)]
+    [TestCase("premium_plus", 2020, null, true, AccountTier.NONE)]
+    [TestCase("premium", 2099, null, true, AccountTier.PREMIUM)]
+    [TestCase("premium_plus", 2099, 17L, true, AccountTier.NONE)]
+    [TestCase("premium_plus", 2099, null, false, AccountTier.NONE)]
+    [TestCase("premium_plus", 2099, null, true, AccountTier.PREMIUM_PLUS, "premium")]
+    [TestCase("premium_plus", 2099, null, false, AccountTier.PREMIUM, "premium")]
     public async Task AdvisorChecksVirtualOwnershipOnlyForTheVerifiedAssignment(string product, int year, long? slotId,
-        bool matchingAssignment, bool expected)
+        bool matchingAssignment, AccountTier expected, string ownProduct = null)
     {
         const string uuid = "123456781234123412341234567890ab";
         var assignedUuid = matchingAssignment ? uuid : "923456781234123412341234567890ab";
-        var cachedYear = expected ? 2020 : 2099;
+        var cachedYear = expected > AccountTier.NONE ? 2020 : 2099;
         var settingsApi = new Mock<ISettingsApi>(MockBehavior.Strict);
         settingsApi.Setup(s => s.GetSettingWithHttpInfoAsync("42", "licenses", It.IsAny<int>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(HttpStatusCode.OK, $$"""
@@ -102,15 +108,37 @@ public class GeneratedPaymentsClientTests
                 """));
         var settings = new SettingsService(new ConfigurationBuilder().Build(), Mock.Of<ILogger<SettingsService>>(), settingsApi.Object);
         var tier = new PremiumTierService(null, users, settings);
-        response = "{}";
+        response = ownProduct == null ? "{}" : new JObject { [ownProduct] = "2099-01-01T00:00:00Z" }.ToString();
         legacyResponse = $$"""
             [{"productSlug":"{{product}}","expiresAt":"{{year}}-01-01T00:00:00Z","ownerId":"42#7","slotId":{{slotId?.ToString() ?? "null"}}}]
             """;
 
-        Assert.That(await tier.HasAdvisorAccess(new Core.GoogleUser { Id = 42 }, uuid), Is.EqualTo(expected));
+        Assert.That(await tier.GetAdvisorTier(new Core.GoogleUser { Id = 42 }, uuid), Is.EqualTo(expected));
         Assert.That(calls, Is.EqualTo(matchingAssignment ? 2 : 1));
         Assert.That(path, Is.EqualTo(matchingAssignment ? "/User/42%237/owns/entries" : "/User/42/owns/until"));
-        Assert.That(JArray.Parse(body).ToObject<string[]>(), Is.EquivalentTo(new[] { "premium_plus", "pre_api" }));
+        Assert.That(JArray.Parse(body).ToObject<string[]>(), Is.EquivalentTo(new[] { "premium", "test-premium", "premium_plus", "pre_api" }));
+    }
+
+    [TestCase("premium", AccountTier.PREMIUM)]
+    [TestCase(null, null)]
+    public async Task AdvisorKeepsConfirmedPremiumWhenTheLicenseLookupFails(string ownProduct, AccountTier? expected)
+    {
+        const string uuid = "123456781234123412341234567890ab";
+        var settingsApi = new Mock<ISettingsApi>();
+        settingsApi.Setup(s => s.GetSettingWithHttpInfoAsync("42", "licenses", It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(HttpStatusCode.OK,
+                $$"""{"Licenses":[{"VirtualId":7,"UseOnAccount":"{{uuid}}"}]}"""));
+        var tier = new PremiumTierService(null, users,
+            new SettingsService(new ConfigurationBuilder().Build(), Mock.Of<ILogger<SettingsService>>(), settingsApi.Object));
+        response = ownProduct == null ? "{}" : new JObject { [ownProduct] = "2099-01-01T00:00:00Z" }.ToString();
+        legacyResponse = "not json";
+
+        Task<AccountTier> Check() => tier.GetAdvisorTier(new Core.GoogleUser { Id = 42 }, uuid);
+        if (expected == null)
+            Assert.That(Check, Throws.Exception); // unknown access must not read as "no Premium"
+        else
+            Assert.That(await Check(), Is.EqualTo(expected));
+        Assert.That(calls, Is.EqualTo(2));
     }
 
     [Test]

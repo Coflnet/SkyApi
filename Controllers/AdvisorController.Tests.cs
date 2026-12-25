@@ -1,3 +1,6 @@
+using System;
+using System.Collections.Generic;
+using System.Linq;
 using System.Net;
 using System.Net.Http;
 using System.Net.Http.Json;
@@ -56,7 +59,12 @@ public class AdvisorControllerTests
             var tier = c.Request.Headers["GoogleToken"] == otherAudience ? "premium_plus" : sessions.GetEmailFromToken(c.Request.Headers["GoogleToken"]);
             return Task.FromResult(new GoogleUser { Email = tier });
         });
-        premium.Setup(p => p.HasAdvisorAccess(It.IsAny<GoogleUser>(), Id)).ReturnsAsync((GoogleUser user, string _) => user.Email == "premium_plus");
+        premium.Setup(p => p.GetAdvisorTier(It.IsAny<GoogleUser>(), Id)).ReturnsAsync((GoogleUser user, string _) => user.Email switch
+        {
+            "premium_plus" => AccountTier.PREMIUM_PLUS,
+            "premium" => AccountTier.PREMIUM,
+            _ => AccountTier.NONE
+        });
         host = FlipControllerCacheTests.CreateHost(out _, builder => builder.ConfigureTestServices(services =>
         {
             services.AddSingleton(sessions);
@@ -104,9 +112,9 @@ public class AdvisorControllerTests
     }
 
     [TestCase(null, HttpStatusCode.Unauthorized)]
-    [TestCase("premium", HttpStatusCode.Forbidden)]
+    [TestCase("starter_premium", HttpStatusCode.Forbidden)]
     [TestCase("other-app", HttpStatusCode.Unauthorized)]
-    public async Task ReadAndWriteBothRequirePremiumPlus(string token, HttpStatusCode denied)
+    public async Task ReadAndWriteBothRequirePremium(string token, HttpStatusCode denied)
     {
         client.DefaultRequestHeaders.Remove("GoogleToken");
         if (token != null)
@@ -119,6 +127,63 @@ public class AdvisorControllerTests
             accounts.Verify(a => a.GetVerifiedUuid(It.IsAny<GoogleUser>()), Times.Exactly(3));
         accounts.VerifyNoOtherCalls();
         api.VerifyNoOtherCalls();
+    }
+
+    [TestCase("premium", false)]
+    [TestCase("premium_plus", true)]
+    public async Task PremiumGetsThePlanAndOnlyPremiumPlusTheUpgrades(string token, bool upgrades)
+    {
+        SignIn(token);
+        string[] upgradeKinds = ["upgrade_stat", "upgrade_modifier", "task_unlock"];
+        List<Recommendation> Rows(string kind) => upgradeKinds.Append(kind).Select(k => new Recommendation(kind: k, title: k)).ToList();
+        api.Setup(a => a.RecommendationPlayerPlayerIdGetAsync(Id, 0, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new RecommendationPlan(activeTask: new Recommendation(kind: "active_task", title: "Mine"),
+                checklist: Rows("forge"), investments: Rows("minion_setup"), scans: Rows("minion_collect"),
+                suppressed: upgradeKinds.Append("kat").Select(k => new SuppressedRecommendation(kind: k)).ToList(),
+                providerStatus: [new(kinds: ["upgrade_stat"], state: "ok"), new(kinds: ["forge"], state: "ok")]));
+        api.Setup(a => a.RecommendationKindsGetAsync(0, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(upgradeKinds.Append("forge").Select(k => new RecommendationKindInfo(kind: k)).ToList());
+        api.Setup(a => a.RecommendationPlayerPlayerIdPreferencesGetAsync(Id, 0, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new RecommendationPreferences(entries: upgradeKinds.Append("forge").Select(k => new RecommendationPreference(kind: k)).ToList()));
+
+        var response = await client.GetAsync(Url);
+        var body = await response.Content.ReadAsStringAsync();
+
+        Assert.That(response.StatusCode, Is.EqualTo(HttpStatusCode.OK), body);
+        foreach (var kind in upgradeKinds)
+            Assert.That(body.Contains(kind), Is.EqualTo(upgrades), body);
+        var view = JObject.Parse(body);
+        Assert.That(view["plan"]["activeTask"]["title"].ToString(), Is.EqualTo("Mine"));
+        Assert.That(view["plan"]["checklist"].Last["kind"].ToString(), Is.EqualTo("forge"));
+        Assert.That(view["plan"]["investments"].Last["kind"].ToString(), Is.EqualTo("minion_setup"));
+        Assert.That(view["plan"]["scans"].Last["kind"].ToString(), Is.EqualTo("minion_collect"));
+        Assert.That(view["plan"]["suppressed"].Last["kind"].ToString(), Is.EqualTo("kat"));
+        Assert.That(view["plan"]["providerStatus"].Count(), Is.EqualTo(upgrades ? 2 : 1));
+        Assert.That(view["kinds"].Last["kind"].ToString(), Is.EqualTo("forge"));
+        Assert.That(view["preferences"]["entries"].Last["kind"].ToString(), Is.EqualTo("forge"));
+    }
+
+    [Test]
+    public async Task PremiumChangesOnlyPreferencesOfItsOwnKinds()
+    {
+        SignIn("premium");
+        api.Setup(a => a.RecommendationPlayerPlayerIdPreferencesKindPutAsync(Id, "forge", It.IsAny<RecommendationPreferenceUpdate>(), 0, It.IsAny<CancellationToken>()))
+            .ReturnsAsync(new RecommendationPreferences(entries: [new(kind: "forge"), new(kind: "upgrade_stat", itemId: "upgrade_stat:from before the downgrade")]));
+        var saved = await (await client.PutAsJsonAsync(Preferences + "/forge" + Player, new { disabled = true })).EnsureSuccessStatusCode().Content.ReadAsStringAsync();
+        Assert.That(saved, Does.Contain("forge").And.Not.Contain("upgrade_stat"));
+
+        var write = await client.PutAsJsonAsync(Preferences + "/upgrade_stat" + Player, new { disabled = true });
+        Assert.That(write.StatusCode, Is.EqualTo(HttpStatusCode.Forbidden));
+        Assert.That(await write.Content.ReadAsStringAsync(), Does.Contain("premium_plus_required"));
+        Assert.That((await client.DeleteAsync(Preferences + "/task_unlock" + Player)).StatusCode, Is.EqualTo(HttpStatusCode.Forbidden));
+        api.VerifyAll();
+        api.VerifyNoOtherCalls();
+    }
+
+    private void SignIn(string token)
+    {
+        client.DefaultRequestHeaders.Remove("GoogleToken");
+        client.DefaultRequestHeaders.Add("GoogleToken", sessions.CreateToken(token));
     }
 
     [Test]

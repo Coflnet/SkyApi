@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.ComponentModel.DataAnnotations;
+using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using Coflnet.Sky.Api.Services;
@@ -22,7 +23,10 @@ public record AdvisorView(string PlayerId, string PlayerName, RecommendationPlan
 /// <summary>Supply disabled and optionally a snooze duration or the next Derpy term.</summary>
 public record AdvisorPreferenceUpdate([property: Newtonsoft.Json.JsonRequired] bool Disabled, int? SnoozeMinutes, string Until);
 
-/// <summary>Personal profit advice for the user's most recently used verified Minecraft account.</summary>
+/// <summary>
+/// Personal profit advice for the user's most recently used verified Minecraft account. Requires Premium, the upgrade
+/// kinds require Premium+. Same split as <c>GuideAccess</c> of <c>/cofl optimize</c> in SkyModCommands, change both together.
+/// </summary>
 [ApiController]
 [Route("api/advisor")]
 [ResponseCache(NoStore = true, Location = ResponseCacheLocation.None)]
@@ -37,7 +41,7 @@ public class AdvisorController(TokenService sessions, PremiumTierService premium
     /// <summary>A partial plan can have pending providers. Read again for their results.</summary>
     [HttpGet]
     [ProducesResponseType(typeof(AdvisorView), 200)]
-    public Task<ActionResult<AdvisorView>> Get() => ForPlayer<AdvisorView>(null, async (id, name, ct) =>
+    public Task<ActionResult<AdvisorView>> Get() => ForPlayer<AdvisorView>(null, null, async (id, name, ct) =>
     {
         var plan = api.RecommendationPlayerPlayerIdGetAsync(id, 0, ct);
         var kinds = api.RecommendationKindsGetAsync(0, ct);
@@ -52,6 +56,28 @@ public class AdvisorController(TokenService sessions, PremiumTierService premium
         return new AdvisorView(id, name, current, await kinds, await preferences);
     });
 
+    private static bool IsUpgrade(string kind) => kind?.ToLowerInvariant() is "upgrade_stat" or "upgrade_modifier" or "task_unlock";
+
+    private static void RemoveUpgrades(object result)
+    {
+        if (result is AdvisorView view)
+        {
+            RemoveUpgrades(view.Plan);
+            view.Kinds.RemoveAll(k => IsUpgrade(k.Kind));
+        }
+        var preferences = result as RecommendationPreferences ?? (result as AdvisorView)?.Preferences;
+        preferences?.Entries?.RemoveAll(e => IsUpgrade(e.Kind));
+    }
+
+    private static void RemoveUpgrades(RecommendationPlan plan)
+    {
+        plan.Checklist?.RemoveAll(i => IsUpgrade(i.Kind));
+        plan.Investments?.RemoveAll(i => IsUpgrade(i.Kind));
+        plan.Scans?.RemoveAll(i => IsUpgrade(i.Kind));
+        plan.Suppressed?.RemoveAll(i => IsUpgrade(i.Kind));
+        plan.ProviderStatus?.RemoveAll(s => s.Kinds is { Count: > 0 } && s.Kinds.All(IsUpgrade));
+    }
+
     /// <summary>Update one kind or item for the player shown in the plan.</summary>
     [HttpPut("preferences/{kind}")]
     [ProducesResponseType(typeof(RecommendationPreferences), 200)]
@@ -60,7 +86,7 @@ public class AdvisorController(TokenService sessions, PremiumTierService premium
         [FromBody, Required] AdvisorPreferenceUpdate update, [FromQuery, RegularExpression(@"^[a-z0-9_]+:[^\r\n]+$"), MaxLength(128)] string itemId = null)
     {
         var change = new RecommendationPreferenceUpdate(update.Disabled, update.SnoozeMinutes, update.Until);
-        return ForPlayer(playerId, (id, _, ct) => itemId == null
+        return ForPlayer(playerId, kind, (id, _, ct) => itemId == null
             ? api.RecommendationPlayerPlayerIdPreferencesKindPutAsync(id, kind, change, 0, ct)
             : api.RecommendationPlayerPlayerIdPreferencesKindItemIdPutAsync(id, kind, itemId, change, 0, ct));
     }
@@ -70,7 +96,7 @@ public class AdvisorController(TokenService sessions, PremiumTierService premium
     [ProducesResponseType(typeof(RecommendationPreferences), 200)]
     public Task<ActionResult<RecommendationPreferences>> ClearPreference(
         [RegularExpression("^[a-z0-9_]+$")] string kind, [FromQuery, Required] string playerId, [FromQuery, RegularExpression(@"^[a-z0-9_]+:[^\r\n]+$"), MaxLength(128)] string itemId = null)
-        => ForPlayer(playerId, (id, _, ct) => itemId == null
+        => ForPlayer(playerId, kind, (id, _, ct) => itemId == null
             ? api.RecommendationPlayerPlayerIdPreferencesKindDeleteAsync(id, kind, 0, ct)
             : api.RecommendationPlayerPlayerIdPreferencesKindItemIdDeleteAsync(id, kind, itemId, 0, ct));
 
@@ -78,9 +104,9 @@ public class AdvisorController(TokenService sessions, PremiumTierService premium
     [HttpDelete("preferences")]
     [ProducesResponseType(typeof(RecommendationPreferences), 200)]
     public Task<ActionResult<RecommendationPreferences>> ClearPreferences([FromQuery, Required] string playerId)
-        => ForPlayer(playerId, (id, _, ct) => api.RecommendationPlayerPlayerIdPreferencesDeleteAsync(id, 0, ct));
+        => ForPlayer(playerId, null, (id, _, ct) => api.RecommendationPlayerPlayerIdPreferencesDeleteAsync(id, 0, ct));
 
-    private async Task<ActionResult<T>> ForPlayer<T>(string expectedId, Func<string, string, CancellationToken, Task<T>> call) where T : class
+    private async Task<ActionResult<T>> ForPlayer<T>(string expectedId, string kind, Func<string, string, CancellationToken, Task<T>> call) where T : class
     {
         var ct = HttpContext.RequestAborted;
         try
@@ -102,8 +128,12 @@ public class AdvisorController(TokenService sessions, PremiumTierService premium
             if (uuid == Guid.Empty)
                 return NoAccount();
             var id = uuid.ToString("N");
-            if (!await premium.HasAdvisorAccess(user, id))
-                return StatusCode(403, new ErrorResponse { Slug = "premium_plus_required", Message = "The advisor requires Premium+." });
+            var tier = await premium.GetAdvisorTier(user, id);
+            if (tier < AccountTier.PREMIUM)
+                return StatusCode(403, new ErrorResponse { Slug = "premium_required", Message = "The advisor requires Premium." });
+            var plus = tier >= AccountTier.PREMIUM_PLUS;
+            if (!plus && IsUpgrade(kind))
+                return StatusCode(403, new ErrorResponse { Slug = "premium_plus_required", Message = "Upgrade advice requires Premium+." });
             // The caller can veto a stale edit. Only the server chooses the account.
             if (expectedId != null && !string.Equals(id, expectedId, StringComparison.OrdinalIgnoreCase))
                 return Conflict(new ErrorResponse { Slug = "account_changed", Message = "Your Minecraft account changed. Refresh the advisor." });
@@ -111,6 +141,8 @@ public class AdvisorController(TokenService sessions, PremiumTierService premium
             if (expectedId == null && string.IsNullOrWhiteSpace(name))
                 return Unavailable();
             var result = await call(id, name, ct);
+            if (!plus)
+                RemoveUpgrades(result);
             return result == null ? Unavailable() : Ok(result);
         }
         catch (SecurityTokenException)
