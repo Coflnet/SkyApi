@@ -87,6 +87,7 @@ namespace Coflnet.Sky.Api
                     Version = "v1",
                     Description = "Notes: PET, RUNE and POTION item tags (somtimes called ids) are expanded to include the type, eg PET_LION.<br>"
                                 + " All other Tags match with hypixel and can be found via the search endpoint, also see our <a href=\"https://sky.coflnet.com/wiki/api\">api docs</a>.<br>"
+                                + "Most responses are cached by their exact url. To hit the cache, write tags, uuids and filters exactly like the api returns them (eg HYPERION instead of hyperion, uuids without dashes) and always send query parameters in the same order.<br>"
                                 + "Most of these endpoints are used for our <a href=\"https://sky.coflnet.com/flips\">Hypixel skyblock ah and bazaar flipping service</a> and may need you to have a premium account token<br>"
                                 + "Also if you use the api for a public project you are responsible for complying with our <a href=\"https://sky.coflnet.com/wiki/api#attribution\">api attribution</a>."
                 });
