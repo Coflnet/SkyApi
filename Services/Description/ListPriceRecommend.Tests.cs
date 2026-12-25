@@ -80,6 +80,28 @@ public class ListPriceRecommendTests
         data.mods.Last().Should().Contain(m => m.Type == DescModification.ModType.SUGGEST && m.Value == "starting bid: 5m");
     }
 
+    /// <summary>
+    /// The flip estimate is from the time of purchase, the current market value counts half when it is reliable
+    /// </summary>
+    [TestCase(5f, "a", 0, "starting bid: 9m", "Flip estimate and current market")]
+    [TestCase(5f, "a&comb", 0, "starting bid: 9m", "Flip estimate and current market")]
+    [TestCase(0.2f, "other", 6_000_000, "starting bid: 8m", "Flip estimate and current market")]
+    [TestCase(0.2f, "a", 0, "starting bid: 10m", "Flip estimate")]
+    [TestCase(5f, "other", 0, "starting bid: 10m", "Flip estimate")]
+    public void FlipEstimateIsBlendedWithReliableMarketValue(float volume, string medianKey, double aiValue, string expectedBid, string expectedSource)
+    {
+        var info = new ListPriceRecommend.PriceInfo { PurchasedTag = "RING", Recommended = 10_000_000 };
+        var data = CreateData(new PriceEstimate { Median = 8_000_000, Volume = volume, ItemKey = "a", MedianKey = medianKey, SelfLearningEstimatedValue = aiValue },
+            JsonConvert.SerializeObject(info));
+        data.auctionRepresent[13].auction.Tag = "RING";
+
+        new ListPriceRecommend().Apply(data);
+
+        var display = data.mods.Last();
+        display.Single(m => m.Type == DescModification.ModType.SUGGEST).Value.Should().Be(expectedBid);
+        display.Select(m => m.Value).Should().Contain($"Based on: §f{expectedSource}§7");
+    }
+
     [TestCase("RING", false, false, 0.2f, "a")]
     [TestCase(null, false, false, 5f, "other")]
     [TestCase("ARTIFACT", true, false, 0.2f, "a")]
