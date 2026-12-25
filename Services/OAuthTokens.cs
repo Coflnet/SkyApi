@@ -38,13 +38,19 @@ public class OAuthTokens(IConnectionMultiplexer redis, IHttpContextAccessor cont
         return (token, grant.ToString().Split(':')[1]);
     }
 
-    internal async Task<int?> Resolve(string token)
+    internal Task<int?> Resolve(string token) =>
+        Resolve(token, context.HttpContext?.Request.Method is "GET" or "HEAD");
+
+    // MCP uses POST for read-only tool calls.
+    internal Task<int?> ResolveMcp(string token) => Resolve(token, canRead: true);
+
+    private async Task<int?> Resolve(string token, bool canRead)
     {
         var grant = await redis.GetDatabase().StringGetAsync("sky:oauth:access:" + Hash(token));
         if (grant.IsNull)
             return null;
         var parts = grant.ToString().Split(':');
-        if (parts[1] == "read write" || (parts[1] == "read" && context.HttpContext?.Request.Method is "GET" or "HEAD"))
+        if (parts[1] == "read write" || (parts[1] == "read" && canRead))
             return int.Parse(parts[0]);
         return null;
     }

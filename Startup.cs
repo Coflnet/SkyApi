@@ -152,6 +152,7 @@ namespace Coflnet.Sky.Api
             services.AddSingleton<IAccountDeletionClient, IndexerAccountDeletionClient>();
             services.AddSingleton<AccountDeletionService>();
             services.AddSingleton<ApiKeyService>();
+            services.AddMcpServer().WithHttpTransport(o => o.Stateless = true).WithTools<McpTools>();
             services.AddMemoryCache();
             services.AddSingleton<Services.Mod.IModUserResolver, Services.Mod.ModUserResolver>();
             services.AddSingleton<Services.Mod.IModUserPublisher, Services.Mod.ModUserPublisher>();
@@ -418,6 +419,7 @@ namespace Coflnet.Sky.Api
 
         internal static bool ShouldCaptureRequestBody(HttpContext context) =>
             !context.Request.Path.StartsWithSegments("/api/oauth") &&
+            !context.Request.Path.StartsWithSegments("/api/mcp") &&
             !Controller.PremiumController.IsPlaySubscriptionCompletion(context.Features.Get<IExceptionHandlerFeature>()?.Endpoint);
 
         /// <summary>
@@ -446,6 +448,18 @@ namespace Coflnet.Sky.Api
             });
 
             app.UseRouting();
+
+            app.Use(async (context, next) =>
+            {
+                if (context.GetEndpoint()?.Metadata.GetMetadata<McpEndpoint>() != null
+                    && context.Request.Headers.TryGetValue("Origin", out var origin)
+                    && origin != "https://sky.coflnet.com")
+                {
+                    context.Response.StatusCode = StatusCodes.Status403Forbidden;
+                    return;
+                }
+                await next();
+            });
 
             app.UseCors(CORS_PLICY_NAME);
 
@@ -534,6 +548,7 @@ namespace Coflnet.Sky.Api
             {
                 endpoints.MapMetrics();
                 endpoints.MapControllers();
+                endpoints.MapMcp("/api/mcp").WithMetadata(new McpEndpoint()).RequireAuthorization();
             });
         }
     }
