@@ -63,27 +63,30 @@ public class BazaarOrderAdjust : ICustomModifier
                 }
                 var isTop = isBuy ? topSellPrice <= price : topBuyPrice >= price;
                 var isOnlyOne = offerLookup[(isBuy, auction.Tag)].Count() == 1 || data.inventory.Version >= 2;
-                if (isTop)
+                var isFilled = description.Any(l => l.EndsWith("100%!"));
+                var isOpen = !isFilled && !description.Any(l => l.EndsWith("Expired!"));
+                if (isFilled)
+                {
+                    data.mods[i].Add(new(Models.Mod.DescModification.ModType.HIGHLIGHT, 0, "00ff00"));
+                }
+                else if (isOpen && isTop)
                 {
                     var color = isOnlyOne ? "50af50" : "508f50";
                     data.mods[i].Add(new(Models.Mod.DescModification.ModType.HIGHLIGHT, 0, color));
                     data.mods[i].Add(new(Models.Mod.DescModification.ModType.INSERT, 2, $"{McColorCodes.DARK_GREEN}You have best offer ({ModDescriptionService.FormatPriceShort(price)})"));
                 }
-                else
+                else if (isOpen)
                 {
                     var color = isOnlyOne ? "ff0000" : "af5050";
                     data.mods[i].Add(new(Models.Mod.DescModification.ModType.HIGHLIGHT, 0, color));
                     var list = isBuy
-                        ? (buyOrders?.Select(s => (s.Amount, s.PricePerUnit)).TakeWhile(s => s.PricePerUnit > price) ?? Enumerable.Empty<(int Amount, double PricePerUnit)>())
-                        : (sellOrders?.Select(s => (s.Amount, s.PricePerUnit)).TakeWhile(s => s.PricePerUnit < price) ?? Enumerable.Empty<(int Amount, double PricePerUnit)>());
-                    var ahead = list.Sum(o => o.Amount);
+                        ? buyOrders?.TakeWhile(s => s.PricePerUnit > price)
+                        : sellOrders?.TakeWhile(s => s.PricePerUnit < price);
+                    var ahead = list?.Sum(BazaarFillEstimate.OpenAmount) ?? 0;
                     data.mods[i].Add(new(Models.Mod.DescModification.ModType.INSERT, 2, $"{McColorCodes.RED}{ModDescriptionService.FormatPriceShort(ahead)}{McColorCodes.GRAY} available for better price "));
+                    AddFillEstimate(data, i, bazaar, isBuy, price, allPrices);
                 }
-                if (description.Any(l => l.EndsWith("100%!")))
-                {
-                    data.mods[i].Where(x => x.Type == Models.Mod.DescModification.ModType.HIGHLIGHT).First().Value = "00ff00";
-                }
-                if (!isOnlyOne)
+                if (isOpen && !isOnlyOne)
                 {
                     data.mods[i].Add(new($"{McColorCodes.RED}Multiple offers, best used ({ModDescriptionService.FormatPriceShort(price)})"));
                 }
@@ -136,6 +139,26 @@ public class BazaarOrderAdjust : ICustomModifier
             extra.Add(new($"{McColorCodes.GREEN}Also checkout"));
             extra.Add(new($"{McColorCodes.GOLD}/cofl bazaar"));
         }
+    }
+
+    /// <summary>Adds the time to fill and, for slow orders, the price to relist at below the outbid line.</summary>
+    private static void AddFillEstimate(DataContainer data, int slot, Bazaar.Client.Model.OrderBook book, bool isBuy, double price, double[] ownPrices)
+    {
+        var (auction, description) = data.auctionRepresent[slot];
+        if (data.bazaarPrices?.TryGetValue(auction.Tag, out var market) != true)
+            return;
+        // insta sells fill buy orders, insta buys fill sell offers
+        var dailyVolume = isBuy ? market.DailySellVolume : market.DailyBuyVolume;
+        var estimate = BazaarFillEstimate.Create(isBuy ? book.Buy : book.Sell, isBuy, price,
+            BazaarFillEstimate.Remaining(description), dailyVolume, ownPrices);
+        if (estimate == null)
+            return;
+        data.mods[slot].Add(new(Models.Mod.DescModification.ModType.INSERT, 3, $"{McColorCodes.GRAY}~{estimate.FormatDuration()} to fill at this price"));
+        if (estimate.RelistPrice is not double relistPrice)
+            return;
+        var steps = description.Any(l => l.Contains("to claim!")) ? "claim, cancel and relist" : "cancel and relist";
+        var formatted = relistPrice.ToString("#,0.#", System.Globalization.CultureInfo.InvariantCulture);
+        data.mods[slot].Add(new(Models.Mod.DescModification.ModType.INSERT, 4, $"{McColorCodes.YELLOW}Suggested: {steps} at {McColorCodes.GOLD}{formatted}"));
     }
 
     /// <inheritdoc/>
