@@ -980,6 +980,27 @@ public class ModDescriptionServiceTests
         Assert.That(result[20].Single().Value, Is.EqualTo("KISMET_FEATHER Med-Key: median_key Item-Key: item_key"));
     }
 
+    [TestCase(5_000_000, 0, "item_key", "§7Est. listing fee: §e50K")]
+    [TestCase(50_000_000, 0, "item_key", "§7Est. listing fee: §e1M")]
+    [TestCase(200_000_000, 0, "item_key", "§7Est. listing fee: §e5M")]
+    [TestCase(5_000_000, 50_000_000, "item_key", "§7Est. listing fee: §e1M")] // the AI estimate goes first
+    [TestCase(5_000_000, 0, null, null)] // bazaar items have a price but no key
+    [TestCase(0, 0, "item_key", null)]
+    public async Task EstimatedAhFeeUsesTheRecommendedPrice(long median, double aiEstimate, string itemKey, string expected)
+    {
+        var inventory = GetMockInventory();
+        inventory.ChestName = "Inventory";
+        inventory.Settings = new DescriptionSetting { Fields = [[DescriptionField.EstimatedAhFee]] };
+        // only answers if the AI estimate is requested
+        sniperClient.Setup(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), true))
+            .Returns<IEnumerable<SaveAuction>, bool>((items, _) => Task.FromResult(items.Select(_ =>
+                new Coflnet.Sky.Sniper.Client.Model.PriceEstimate { Median = median, SelfLearningEstimatedValue = aiEstimate, ItemKey = itemKey }).ToList()));
+
+        var result = (await service.GetModifications(inventory, "test", "")).ToList();
+
+        Assert.That(result[20].SingleOrDefault()?.Value, Is.EqualTo(expected));
+    }
+
     [Test]
     public void FullCraftCost_PetWithoutLevelInNameOrDescription_DoesNotThrow()
     {
