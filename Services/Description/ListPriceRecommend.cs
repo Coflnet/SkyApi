@@ -95,6 +95,12 @@ public class ListPriceRecommend : ICustomModifier
         {
             suggestedPrice = priceInfo.Recommended.Value;
             priceSource = "Flip estimate";
+            if (hasAiValue || priceEst.Volume > 0.5 && priceEst.MedianKey?.Replace("&comb", "") == priceEst.ItemKey)
+            {
+                // the estimate is from the time of purchase, only follow the market half way as it may recover until the item sells
+                suggestedPrice = (suggestedPrice + baseline) / 2;
+                priceSource = "Flip estimate and current market";
+            }
         }
         else if (priceInfo.LastListings.Count > 0)
         {
