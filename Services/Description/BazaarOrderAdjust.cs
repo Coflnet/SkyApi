@@ -34,7 +34,7 @@ public class BazaarOrderAdjust : ICustomModifier
         {
             var auction = data.auctionRepresent[i].auction;
             var description = data.auctionRepresent[i].desc;
-            if (auction == null)
+            if (auction?.Tag == null) // unknown item, e.g. a new shard
                 continue;
             var bazaar = result.GetValueOrDefault(auction.Tag);
             var buyOrders = bazaar?.Buy.OrderByDescending(o=>o.PricePerUnit);
@@ -167,7 +167,7 @@ public class BazaarOrderAdjust : ICustomModifier
         var task = Task.Run(async () =>
         {
             var slotCount = preRequest.auctionRepresent.TakeWhile(x => (x.auction?.Tag ?? "false") != "GO_BACK").Count();
-            var ids = preRequest.auctionRepresent.Take(slotCount).Where(x => x.auction != null)
+            var ids = preRequest.auctionRepresent.Take(slotCount).Where(x => x.auction?.Tag != null)
                     .Select(x => x.auction.Tag).Distinct().ToList();
             var all = await DiHandler.GetService<IOrderBookApi>().GetOrderBooksWithHttpInfoAsync(ids);
             return all.RawContent;
