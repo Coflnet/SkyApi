@@ -330,6 +330,38 @@ public class ModDescriptionServiceTests
         data.mods[0].Single(m => m.Type == DescModification.ModType.HIGHLIGHT).Value.Should().Be(color);
     }
 
+    [TestCase("§8§l* §8Co-op Soulbound §8§l*", DescriptionField.MEDIAN, "§7Med: §b4,700,000 ", "§cCan't be put on the auction house")]
+    [TestCase("§8§l* §8Soulbound §8§l*", DescriptionField.MEDIAN, "§7Med: §b4,700,000 ", "§cCan't be put on the auction house")]
+    [TestCase("§8§l* §8Co-op Soulbound §8§l*", DescriptionField.TAG, "WITHER_LEGGINGS ")]
+    [TestCase("§8This item can be reforged!", DescriptionField.MEDIAN, "§7Med: §b4,700,000 ")]
+    public async Task SoulboundItemsAreMarkedAsNotAuctionableNextToAuctionPrices(string loreLine, DescriptionField field, params string[] expected)
+    {
+        SetupSignedOutUser();
+        sniperClient.Setup(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
+            .Returns<IEnumerable<SaveAuction>, bool>((items, _) => Task.FromResult(items.Select(_ =>
+                new Coflnet.Sky.Sniper.Client.Model.PriceEstimate { Median = 4_700_000, MedianKey = "key", ItemKey = "key" }).ToList()));
+        service.DeserializedCache.LastUpdate = DateTime.UtcNow;
+        var leggings = new fNbt.Tags.NbtCompound {
+            new fNbt.Tags.NbtString("id", "minecraft:leather_leggings"), new fNbt.Tags.NbtByte("Count", 1),
+            new fNbt.Tags.NbtCompound("tag") {
+                new fNbt.Tags.NbtCompound("ExtraAttributes") { new fNbt.Tags.NbtString("id", "WITHER_LEGGINGS") },
+                new fNbt.Tags.NbtCompound("display") {
+                    new fNbt.Tags.NbtString("Name", "§6Shiny Wither Leggings"),
+                    new fNbt.Tags.NbtList("Lore") { new fNbt.Tags.NbtString(null, loreLine),
+                        new fNbt.Tags.NbtString(null, "§6§lSHINY LEGENDARY DUNGEON LEGGINGS") }
+                }
+            }
+        };
+        var inventory = new InventoryDataWithSettings {
+            ChestName = "Inventory", FullInventoryNbt = TwoSlotInventoryNbt("SKYBLOCK_MENU", first: leggings),
+            Settings = new DescriptionSetting { Fields = [[field]] }
+        };
+
+        var result = await service.GetModifications(inventory, "player", "");
+
+        result.First().Select(mod => mod.Value).Should().Equal(expected);
+    }
+
     private static string TwoSlotInventoryNbt(string itemId = "THEORETICAL_HOE_WHEAT_3", int bigAttributeLength = 0, fNbt.Tags.NbtCompound first = null)
     {
         var hoe = new fNbt.Tags.NbtCompound() {
