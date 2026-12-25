@@ -75,7 +75,7 @@ public class FlipControllerCacheTests
         {
             pet_rarity_offset = new { COMMON = 0, LEGENDARY = 20 },
             pet_levels = Enumerable.Range(1, 119),
-            pet_types = new { SHEEP = "ALCHEMY", OCELOT = "FORAGING", MONKEY = "FORAGING", GIRAFFE = "FORAGING", GOLDEN_DRAGON = "COMBAT" },
+            pet_types = new { SHEEP = "ALCHEMY", OCELOT = "FORAGING", MONKEY = "FORAGING", GIRAFFE = "FORAGING", GOLDEN_DRAGON = "COMBAT", OWL = "TAMING", SQUID = "FISHING" },
             // levels to 200, its _100 price bucket also holds the higher levels
             custom_pet_leveling = new { GOLDEN_DRAGON = new { max_level = 200 } }
         }));
@@ -94,6 +94,11 @@ public class FlipControllerCacheTests
             ["PET_ROCK_COMMON_0"] = 500_000,
             ["PET_ROCK_COMMON_100"] = 400_000,
             ["PET_BEE_COMMON_0"] = 5_000,
+            ["PET_OWL_LEGENDARY_0"] = 2_000,
+            ["PET_OWL_LEGENDARY_100"] = 8_930,
+            // the constants have no exp for its rarity
+            ["PET_SQUID_EPIC_0"] = 1_000,
+            ["PET_SQUID_EPIC_100"] = 4_000,
             ["PET_GOLDEN_DRAGON_LEGENDARY_0"] = 500_000_000,
             ["PET_GOLDEN_DRAGON_LEGENDARY_100"] = 1_200_000_000,
             ["ASPECT_OF_THE_END"] = 100_000
@@ -102,7 +107,9 @@ public class FlipControllerCacheTests
             ["PET_OCELOT_COMMON"] = (0x123456789abcdef0, 100),
             ["PET_SHEEP_LEGENDARY"] = (0x0fedcba987654321, 1_000_000),
             ["PET_GIRAFFE_COMMON"] = (0x1111111111111111, 150),
-            ["PET_GOLDEN_DRAGON_LEGENDARY"] = (0x2222222222222222, 500_000_000)
+            ["PET_GOLDEN_DRAGON_LEGENDARY"] = (0x2222222222222222, 500_000_000),
+            ["PET_OWL_LEGENDARY"] = (0x3333333333333333, 2_000),
+            ["PET_SQUID_EPIC"] = (0x4444444444444444, 1_000)
         });
         try
         {
@@ -128,7 +135,25 @@ public class FlipControllerCacheTests
             Assert.That(flips, Is.EqualTo(new[]
             {
                 ("PET_SHEEP", "ALCHEMY", "fedcba9876544321", 1_000_000L, 69_300L, 6_930L, 10d),
-                ("PET_OCELOT", "FORAGING", "123456789abc4def0", 100L, 9_900L, 4_950L, 2d)
+                ("PET_OCELOT", "FORAGING", "123456789abc4def0", 100L, 9_900L, 4_950L, 2d),
+                ("PET_OWL", "TAMING", "33333333333343333", 2_000L, 6_930L, 6_930L, 1d),
+                ("PET_SQUID", "FISHING", "44444444444444444", 1_000L, 3_000L, 0L, 0d)
+            }));
+            var trainings = JArray.Parse(body).Select(flip => (
+                Tag: flip.Value<string>("tag"),
+                Type: flip.Value<string>("trainingType"),
+                Days: flip.Value<double>("trainingDays"),
+                Cost: flip.Value<long>("trainingCost"),
+                ProfitPerDay: flip.Value<long>("profitPerDay")));
+            Assert.That(trainings, Is.EqualTo(new[]
+            {
+                // gains 47_914 after the auction fee
+                ("PET_SHEEP", "Ultra", 0.00462, 12_705L, 7_620_995L),
+                // gains 9_800 after the fee, the slower and cheaper training leaves more per day
+                ("PET_OCELOT", "Light", 0.0198, 3_960L, 294_949L),
+                // the owl can not be trained
+                ("PET_OWL", null, 0d, 0L, 0L),
+                ("PET_SQUID", null, 0d, 0L, 0L)
             }));
         }
         finally
@@ -225,14 +250,14 @@ public class FlipControllerCacheTests
         private Sniper.Client.Model.PriceEstimate LowestBinOf(Core.SaveAuction auction)
         {
             var key = $"{auction.Tag}_{auction.Tier}";
-            // the sniper keeps the count in the item key, listed pets are single items
-            var itemKey = $"{key} {auction.Count}";
+            // the sniper keeps modifiers and count in the item key, listed pets are single items that always have both modifiers
+            var itemKey = $"{key} {string.Join(',', auction.FlatenedNBT)} {auction.Count}";
             if (!lowestBins.TryGetValue(key, out var lowestBin))
                 return new() { ItemKey = itemKey };
             return new()
             {
                 ItemKey = itemKey,
-                LbinKey = $"{key} 1",
+                LbinKey = $"{key} [exp, 0],[candyUsed, 0] 1",
                 Lbin = new() { AuctionId = lowestBin.AuctionId, Price = lowestBin.Price }
             };
         }
