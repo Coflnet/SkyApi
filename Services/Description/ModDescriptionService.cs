@@ -10,6 +10,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Coflnet.Sky.Api.Models.Mod;
 using Coflnet.Sky.Api.Services.Description;
+using Coflnet.Sky.Api.Services.Tasks.Setups;
 using Coflnet.Sky.Bazaar.Client.Api;
 using Coflnet.Sky.Bazaar.Client.Model;
 using Coflnet.Sky.Commands.MC;
@@ -179,10 +180,10 @@ public partial class ModDescriptionService : IDisposable
     private static TimeSpan GetTimeout(IConfiguration config, string key, int defaultMilliseconds) =>
         TimeSpan.FromMilliseconds(int.TryParse(config?[key], out var value) ? Math.Max(1, value) : defaultMilliseconds);
 
-    /// <summary>AI values are requested for the AiEstimate lore field and for modifiers that price with them.</summary>
+    /// <summary>AI values are requested for the lore fields and modifiers that price with them.</summary>
     internal static bool NeedsAiValues(DescriptionSetting settings, IEnumerable<ICustomModifier> modifiers)
     {
-        return settings.Fields.Any(f => f.Contains(DescriptionField.AiEstimate))
+        return settings.Fields.Any(f => f.Contains(DescriptionField.AiEstimate) || f.Contains(DescriptionField.EstimatedAhFee))
             || modifiers.Any(m => m is ListPriceRecommend);
     }
 
@@ -1387,6 +1388,9 @@ public partial class ModDescriptionService : IDisposable
             case DescriptionField.SpentOnAhFees:
                 AddSpentOnAhFees(auction, builder, data);
                 break;
+            case DescriptionField.EstimatedAhFee:
+                AddEstimatedAhFee(price, builder);
+                break;
             case DescriptionField.KatUpgradeCost:
                 AddKatUpgradeCost(auction, builder, data);
                 break;
@@ -1908,6 +1912,14 @@ public partial class ModDescriptionService : IDisposable
         var latest = listing.Where(l => l.requestingUserIsSeller && l.highest == 0).OrderByDescending(l => l.start).Select(l => l.start).FirstOrDefault();
         var formated = latest == default ? "never" : $"{FormatTime(DateTime.UtcNow - latest)} ago";
         builder.Append($"{McColorCodes.GRAY}Spent on listing: {McColorCodes.YELLOW}{FormatPriceShort(sum)}{McColorCodes.GRAY} Last attempt {McColorCodes.BLUE}{formated}");
+    }
+
+    private void AddEstimatedAhFee(Sniper.Client.Model.PriceEstimate price, StringBuilder builder)
+    {
+        var listPrice = ListPriceRecommend.Baseline(price).price;
+        if (listPrice <= 0 || price.ItemKey == null)
+            return; // no price or only a bazaar price, which comes without a key
+        builder.Append($"{McColorCodes.GRAY}Est. listing fee: {McColorCodes.YELLOW}{FormatPriceShort(listPrice * MarketTax.AhCreationRate(listPrice))}");
     }
 
     private void AddGemValue(SaveAuction auction, StringBuilder builder, DataContainer data)
