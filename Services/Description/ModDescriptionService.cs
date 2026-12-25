@@ -2004,17 +2004,24 @@ public partial class ModDescriptionService : IDisposable
         return lookup;
     }
 
-    private void AddCraftcost(SaveAuction auction, DataContainer data, StringBuilder builder)
+    internal void AddCraftcost(SaveAuction auction, DataContainer data, StringBuilder builder)
     {
-        var craftPrice = data.allCrafts?.GetValueOrDefault(auction.Tag)?.CraftCost;
+        var craft = data.allCrafts?.GetValueOrDefault(auction.Tag);
+        var craftPrice = craft?.CraftCost;
+        var otherPrice = craft?.BuyOrderCraftCost;
+        var otherName = "order";
         if (data.inventory.Settings.BuyOrderPrices)
-            craftPrice = data.allCrafts?.GetValueOrDefault(auction.Tag)?.BuyOrderCraftCost;
+            (craftPrice, otherPrice, otherName) = (otherPrice, craftPrice, "normal");
         if (craftPrice.HasValue)
         {
             if (craftPrice.Value >= int.MaxValue)
                 builder.Append($"clean craft: unavailable ingredients ");
             else
+            {
                 builder.Append($"{McColorCodes.GRAY}clean craft: {McColorCodes.YELLOW}{FormatNumber((long)craftPrice)} ");
+                if (otherPrice is > 0 and < int.MaxValue && (long)otherPrice != (long)craftPrice)
+                    builder.Append($"{McColorCodes.GRAY}({otherName} {FormatNumber((long)otherPrice)})");
+            }
         }
     }
 

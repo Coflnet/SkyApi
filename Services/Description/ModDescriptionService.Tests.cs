@@ -958,7 +958,24 @@ public class ModDescriptionServiceTests
         var result = (await service.GetModifications(inventory, "test", "")).ToList();
 
         Assert.That(result[20].Single().Value, Is.EqualTo(buyOrderPrices
-            ? "§7clean craft: §e1,100,000 " : "§7clean craft: §e1,200,000 "));
+            ? "§7clean craft: §e1,100,000 §7(normal 1,200,000)" : "§7clean craft: §e1,200,000 §7(order 1,100,000)"));
+    }
+
+    [TestCase(false, 1_200_000.7, 1_200_000.2)] // prints the same number
+    [TestCase(false, 1_200_000, 0)] // no order price
+    [TestCase(true, 3e9, 1_200_000)] // other price unavailable
+    public void CraftCost_OtherPriceSameOrMissing_ShowsOnePrice(bool buyOrderPrices, double craftCost, double buyOrderCraftCost)
+    {
+        var data = new DataContainer
+        {
+            inventory = new() { Settings = new DescriptionSetting { BuyOrderPrices = buyOrderPrices } },
+            allCrafts = new() { { "KISMET_FEATHER", new() { CraftCost = craftCost, BuyOrderCraftCost = buyOrderCraftCost } } }
+        };
+        var builder = new System.Text.StringBuilder();
+
+        service.AddCraftcost(new SaveAuction { Tag = "KISMET_FEATHER" }, data, builder);
+
+        builder.ToString().Should().Be("§7clean craft: §e1,200,000 ");
     }
 
     [Test]
