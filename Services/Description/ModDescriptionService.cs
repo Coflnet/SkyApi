@@ -49,6 +49,14 @@ public partial class ModDescriptionService : IDisposable
     [GeneratedRegex("§[0-9a-fklmnor]|SELL |BUY | Shard")]
     private static partial Regex ShardNameCleanup { get; }
 
+    /// <summary>Matches a field name in the custom format, e.g. "{MEDIAN}".</summary>
+    [GeneratedRegex("{([a-zA-Z_]+)}")]
+    private static partial Regex FormatPlaceholder { get; }
+
+    /// <summary>Matches the label and all color codes of a rendered field. The yellow finder names of FinderEstimates are part of the value.</summary>
+    [GeneratedRegex(@"^(§[7a])?[^:§\n]*: |§.")]
+    private static partial Regex LabelAndColors { get; }
+
     /// <summary>
     /// Activity source used for modification pipeline spans.
     /// </summary>
@@ -182,8 +190,15 @@ public partial class ModDescriptionService : IDisposable
     /// <summary>AI values are requested for the AiEstimate lore field and for modifiers that price with them.</summary>
     internal static bool NeedsAiValues(DescriptionSetting settings, IEnumerable<ICustomModifier> modifiers)
     {
-        return settings.Fields.Any(f => f.Contains(DescriptionField.AiEstimate))
+        return UsesField(settings, DescriptionField.AiEstimate)
             || modifiers.Any(m => m is ListPriceRecommend);
+    }
+
+    /// <summary>If the field is part of the layout or a placeholder in the custom format.</summary>
+    internal static bool UsesField(DescriptionSetting settings, DescriptionField field)
+    {
+        return settings.Fields.Any(line => line.Contains(field))
+            || settings.CustomFormat is { Length: <= 300 } format && format.Contains($"{{{field}}}", StringComparison.OrdinalIgnoreCase);
     }
 
     private void Register(Regex chestName, ICustomModifier modifier) => customModifiers.Add((chestName, modifier));
@@ -727,7 +742,7 @@ public partial class ModDescriptionService : IDisposable
             return (sell?.highest ?? -p.OrderByDescending(a => a.end).First().highest, sell?.end ?? default, sell?.Tag);
         });
         List<FlipTracker.Client.Model.Flip> flips = [];
-        if (inventory.Settings.Fields.Any(f => f.Any(x => x == DescriptionField.FinderEstimates)))
+        if (UsesField(inventory.Settings, DescriptionField.FinderEstimates))
         {
             try
             {
@@ -787,6 +802,9 @@ public partial class ModDescriptionService : IDisposable
                 continue;
             }
             List<DescModification> mods = GetModifications(enabledFields, auction, i, container);
+            // same limit as /cofl set, an imported /cofl lore layout can hold a longer one
+            if (inventory.Settings.CustomFormat is { Length: <= 300 } format && auction.Tag != null)
+                AddCustomFormat(format, auction, i, container, mods);
             if (auction.Tag == "SKYBLOCK_MENU")
             {
                 try
@@ -976,7 +994,7 @@ public partial class ModDescriptionService : IDisposable
 
     private async Task<ILookup<string, ListingSum>> GetPriceData(InventoryDataWithSettings inventory, string mcName, List<(SaveAuction auction, string[] desc)> auctionRepresent)
     {
-        if (!inventory.Settings.Fields.Any(line => line.Contains(DescriptionField.PRICE_PAID)))
+        if (!UsesField(inventory.Settings, DescriptionField.PRICE_PAID))
             return Array.Empty<ListingSum>().ToLookup(a => "");
         var numericIds = auctionRepresent.Where(a => a.auction != null)
                 .Select(a => a.auction.FlatenedNBT?.GetValueOrDefault("uid")).Where(v => v != null)
@@ -1338,6 +1356,29 @@ public partial class ModDescriptionService : IDisposable
 
 
         return mods;
+    }
+
+    /// <summary>
+    /// Appends the lines of the custom format, lines whose placeholders are all empty are left out
+    /// </summary>
+    private void AddCustomFormat(string format, SaveAuction auction, int index, DataContainer data, List<DescModification> mods)
+    {
+        foreach (var line in format.Split("\\n"))
+        {
+            bool hasField = false, hasValue = false;
+            var text = FormatPlaceholder.Replace(line, match =>
+            {
+                if (!Enum.TryParse<DescriptionField>(match.Groups[1].Value, true, out var field))
+                    return match.Value; // keep typos visible
+                hasField = true;
+                var rendered = GetModifications([[field]], auction, index, data).FirstOrDefault()?.Value ?? "";
+                var value = LabelAndColors.Replace(rendered, "").Trim();
+                hasValue |= value != "";
+                return value;
+            });
+            if ((hasValue || !hasField) && !string.IsNullOrWhiteSpace(text))
+                mods.Add(new DescModification(text));
+        }
     }
 
     private void AddFieldToBuilder(SaveAuction auction, int index, DataContainer data, StringBuilder builder, DescriptionField item)

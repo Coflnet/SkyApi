@@ -920,6 +920,79 @@ public class ModDescriptionServiceTests
         Assert.That(cost.obtainPrice, Is.EqualTo(targetPrice));
     }
 
+    [TestCase(null)]
+    [TestCase(" ")]
+    [TestCase("§7price: §b{MEDIAN}", "§7price: §b1,234,567")]
+    [TestCase("median {median}\\nai {AiEstimate}", "median 1,234,567", "ai 2,000,000")]
+    [TestCase("for the museum", "for the museum")]
+    [TestCase("gems {GemValue}\\n{GemValue}/{LBIN}", "/~1,300,000 (estimate, no match found)")] // no gems on it
+    [TestCase("price {MEDAIN}", "price {MEDAIN}")]
+    public async Task CustomFormatAddsLinesBelowTheLayout(string format, params string[] expected)
+    {
+        var lore = await GetKismetLore(new() { Fields = [[DescriptionField.TAG]], CustomFormat = format });
+
+        lore.Select(l => l.Value).Should().Equal(["KISMET_FEATHER ", .. expected]);
+    }
+
+    [Test]
+    public async Task CustomFormatShowsTheSameValueAsTheLayout([Values] DescriptionField field)
+    {
+        if (field == DescriptionField.PRICE_PAID)
+            Assert.Ignore("needs the auction database");
+        var layout = await GetKismetLore(new() { Fields = [[field]] });
+        var custom = await GetKismetLore(new() { Fields = [], CustomFormat = $"{{{field}}}" });
+
+        // only the label and the colors are missing, a field the layout hides stays hidden
+        custom.Should().HaveSameCount(layout);
+        if (layout.Count == 0)
+            return;
+        var text = System.Text.RegularExpressions.Regex.Replace(layout.Single().Value, "§.", "").Trim();
+        text.Should().EndWith(custom.Single().Value);
+        if (text.Contains(": "))
+            custom.Single().Value.Should().NotStartWith(text.Split(": ")[0]);
+    }
+
+    [TestCase(null, false)]
+    [TestCase("paid {price_paid}", true)]
+    [TestCase("PRICE_PAID {LBIN}", false)]
+    public void CustomFormatLoadsTheDataOfItsPlaceholders(string format, bool expected)
+    {
+        ModDescriptionService.UsesField(new() { Fields = [], CustomFormat = format }, DescriptionField.PRICE_PAID).Should().Be(expected);
+    }
+
+    [TestCase(300, 2)]
+    [TestCase(301, 1)]
+    public async Task TooLongSavedCustomFormatIsIgnored(int length, int expectedLines)
+    {
+        SetupSignedOutUser();
+        instanceClient.Setup(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(InstanceSettingsResult.Found(
+            new() { Fields = [[DescriptionField.TAG]], CustomFormat = new string('a', length) }));
+
+        (await GetKismetLore(null)).Should().HaveCount(expectedLines);
+        var format = "{PRICE_PAID}".PadRight(length);
+        ModDescriptionService.UsesField(new() { Fields = [], CustomFormat = format }, DescriptionField.PRICE_PAID).Should().Be(length <= 300);
+    }
+
+    private async Task<List<DescModification>> GetKismetLore(DescriptionSetting settings)
+    {
+        var inventory = GetMockInventory();
+        inventory.ChestName = "Inventory";
+        inventory.Settings = settings;
+        service.DeserializedCache.LastUpdate = DateTime.UtcNow;
+        service.DeserializedCache.BazaarItems = service.DeserializedCache.BazaarItems.SetItem("KISMET_FEATHER", new() { BuyPrice = 1_500_000, SellPrice = 1_400_000 });
+        service.DeserializedCache.NpcSellPrices["KISMET_FEATHER"] = 5;
+        service.DeserializedCache.Crafts["KISMET_FEATHER"] = new() { CraftCost = 1_600_000 };
+        sniperClient.Setup(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), It.IsAny<bool>()))
+            .Returns<IEnumerable<SaveAuction>, bool>((items, includeAi) => Task.FromResult(items.Select(_ => new Coflnet.Sky.Sniper.Client.Model.PriceEstimate
+            {
+                Median = 1_234_567, MedianKey = "key", ItemKey = "key", LbinKey = "lbin", Lbin = new() { Price = 1_300_000 },
+                SelfLearningEstimatedValue = includeAi ? 2_000_000 : 0
+            }).ToList()));
+
+        // saved settings are only loaded with a session id
+        return (await service.GetModifications(inventory, "test", settings == null ? "test" : "")).ElementAt(20).ToList();
+    }
+
     [TestCase(false, false)]
     [TestCase(false, true)]
     [TestCase(true, false)]
