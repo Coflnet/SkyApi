@@ -1336,6 +1336,11 @@ public partial class ModDescriptionService : IDisposable
             builder.Clear();
         }
 
+        // soulbound items can't be listed, the game marks them with "* Soulbound *" or "* Co-op Soulbound *"
+        if (data.auctionRepresent[index].desc.Any(l => l.Contains("Soulbound"))
+            && enabledFields.Any(line => line.Any(f => f is DescriptionField.LBIN or DescriptionField.MEDIAN or DescriptionField.VOLUME
+                or DescriptionField.InstaSellPrice or DescriptionField.LastSoldFor or DescriptionField.TimeToSell or DescriptionField.AiEstimate)))
+            mods.Add(new DescModification($"{McColorCodes.RED}Can't be put on the auction house"));
 
         return mods;
     }
