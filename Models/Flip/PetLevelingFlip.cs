@@ -47,5 +47,21 @@ namespace Coflnet.Sky.Api.Models
         /// <see cref="Profit"/> per pet exp, 0 if <see cref="ExpRequired"/> is unknown
         /// </summary>
         public double CoinsPerExp { get; set; }
+        /// <summary>
+        /// The pet training at the npc Fann with the most profit per day, eg. Ultra, null if <see cref="ExpRequired"/> is unknown or the pet can't be trained
+        /// </summary>
+        public string TrainingType { get; set; }
+        /// <summary>
+        /// Days the training takes to <see cref="TargetLevel"/>, 0 without <see cref="TrainingType"/>
+        /// </summary>
+        public double TrainingDays { get; set; }
+        /// <summary>
+        /// Coins the training costs in total, 0 without <see cref="TrainingType"/>
+        /// </summary>
+        public long TrainingCost { get; set; }
+        /// <summary>
+        /// Profit per day of training after auction house fees and <see cref="TrainingCost"/>, negative if training is not worth it, 0 without <see cref="TrainingType"/>
+        /// </summary>
+        public long ProfitPerDay { get; set; }
     }
 }

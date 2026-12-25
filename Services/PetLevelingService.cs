@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using Coflnet.Sky.Api.Models;
+using Coflnet.Sky.Api.Services.Tasks.Setups;
 using Coflnet.Sky.Commands.Shared;
 using Coflnet.Sky.Core;
 using Microsoft.Extensions.Configuration;
@@ -21,6 +22,15 @@ namespace Coflnet.Sky.Api.Services
         private const string PetPrefix = "PET_";
         private const string LowLevelSuffix = "_0";
         private const int TargetLevel = 100;
+        // coins and pet exp per day at the npc Fann, https://hypixelskyblock.minecraft.wiki/w/Fann as of 2026-12-07
+        // without Free (its exp depends on the taming level) and Turbo (also costs bits)
+        private static readonly (string Type, long Coins, long Exp)[] Trainings =
+        [
+            ("Light", 200_000, 250_000),
+            ("Moderate", 1_000_000, 500_000),
+            ("Expert", 2_000_000, 750_000),
+            ("Ultra", 2_750_000, 1_500_000)
+        ];
 
         private readonly ISniperClient sniperClient;
         private readonly ILogger<PetLevelingService> logger;
@@ -62,7 +72,8 @@ namespace Coflnet.Sky.Api.Services
                 Tag = flip.Tag,
                 Tier = flip.Tier,
                 Count = 1,
-                FlatenedNBT = new Dictionary<string, string> { { "exp", "0" } }
+                // listed pets have both, without candyUsed the sniper key only matches the listings of very expensive pets
+                FlatenedNBT = new Dictionary<string, string> { { "exp", "0" }, { "candyUsed", "0" } }
             };
         }
 
@@ -79,7 +90,23 @@ namespace Coflnet.Sky.Api.Services
             flip.BuyPrice = lowestBin.Price;
             flip.Profit = flip.SellPrice - flip.BuyPrice;
             flip.CoinsPerExp = flip.ExpRequired > 0 ? (double)flip.Profit / flip.ExpRequired : 0;
+            AddTraining(flip);
             return flip;
+        }
+
+        /// <summary>
+        /// Adds the training with the most profit per day, Fann trains every pet but the owl.
+        /// </summary>
+        private static void AddTraining(PetLevelingFlip flip)
+        {
+            if (flip.ExpRequired <= 0 || flip.Tag == "PET_OWL")
+                return;
+            var gain = MarketTax.NetAh(flip.SellPrice) - flip.BuyPrice;
+            var best = Trainings.MaxBy(t => gain * t.Exp / flip.ExpRequired - t.Coins);
+            flip.TrainingType = best.Type;
+            flip.TrainingDays = (double)flip.ExpRequired / best.Exp;
+            flip.TrainingCost = flip.ExpRequired * best.Coins / best.Exp;
+            flip.ProfitPerDay = (long)((gain - flip.TrainingCost) / flip.TrainingDays);
         }
 
         private PetLevelingFlip CreateFlip(string lowLevelKey, Dictionary<string, long> prices)
