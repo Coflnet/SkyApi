@@ -1,81 +1,41 @@
 using System;
-using System.Collections.Generic;
-using System.Linq;
 using System.Threading;
 using Coflnet.Sky.Commands.Shared;
 using Coflnet.Sky.Core;
+using MessagePack;
+using Prometheus;
 
 namespace Coflnet.Sky.Api.Services;
 
 /// <summary>
-/// Details of running auctions from the in-memory replica, which knows an auction before the indexer commits it to MariaDB.
-/// Hands out masked copies because the replica objects are shared and may identify opted out players.
+/// Details of running auctions from the in-memory replica, which knows an auction before the indexer commits it to MariaDB
 /// </summary>
-public class ActiveAuctionDetails
+public class ActiveAuctionDetails(ActiveAuctionReplica replica, TimeProvider time)
 {
-    /// <summary>The opt-out list is refreshed hourly, after this many missed refreshes it is too old to mask with</summary>
+    /// <summary>The opt-out list is refreshed hourly, beyond this age it is too old to mask with</summary>
     internal static readonly TimeSpan MaxOptOutAge = TimeSpan.FromHours(6);
-
-    private readonly ActiveAuctionReplica replica;
-    private readonly TimeProvider time;
+    internal static readonly Counter Served = Metrics.CreateCounter("sky_api_auction_details_from_replica", "Auction details not in MariaDB yet that were answered from memory");
     private long optOutLoadedTicks;
 
-    /// <summary>
-    /// Creates a new instance of <see cref="ActiveAuctionDetails"/>
-    /// </summary>
-    public ActiveAuctionDetails(ActiveAuctionReplica replica, TimeProvider time)
-    {
-        this.replica = replica;
-        this.time = time;
-    }
-
-    /// <summary>
-    /// To be called after every successful load of <see cref="PlayerOptOut"/>.
-    /// Nothing is served before the first one or once the last one is older than <see cref="MaxOptOutAge"/>
-    /// </summary>
+    /// <summary>To be called after every load of <see cref="PlayerOptOut"/>, nothing is served without a recent one</summary>
     public void OptOutLoaded() => Volatile.Write(ref optOutLoadedTicks, time.GetUtcNow().UtcTicks);
 
-    /// <summary>
-    /// Returns a copy that is safe to modify and to hand out, null if the auction isn't known as running
-    /// </summary>
+    /// <summary>Returns a masked copy, null if the auction isn't known as running</summary>
     /// <param name="uid">The shortened id</param>
-    /// <param name="uuid">The full auction uuid, null if only the shortened id is known</param>
+    /// <param name="uuid">The full uuid without dashes, null if only the shortened id is known</param>
     public SaveAuction Find(long uid, string uuid)
     {
         var now = time.GetUtcNow().UtcDateTime;
-        if (!IsOptOutFresh(now) || !replica.IsReady || !replica.Set.TryGet(uid, out var active))
+        if (now.Ticks - Volatile.Read(ref optOutLoadedTicks) > MaxOptOutAge.Ticks || !replica.IsReady)
             return null;
-        if (active.End <= now || (uuid != null && !IsSameUuid(active.Uuid, uuid)))
+        if (!replica.Set.TryGet(uid, out var active) || active.End <= now)
             return null;
-        var copy = Copy(active);
+        if (uuid != null && !uuid.Equals(active.Uuid?.Replace("-", ""), StringComparison.OrdinalIgnoreCase))
+            return null;
+        // the replica object is shared and must not be masked itself
+        var copy = MessagePackSerializer.Deserialize<SaveAuction>(MessagePackSerializer.Serialize(active));
         PlayerOptOut.Mask(copy);
+        Served.Inc();
         return copy;
     }
-
-    private bool IsOptOutFresh(DateTime now)
-        => now.Ticks - Volatile.Read(ref optOutLoadedTicks) <= MaxOptOutAge.Ticks;
-
-    private static bool IsSameUuid(string left, string right)
-        => Guid.TryParse(left, out var a) && Guid.TryParse(right, out var b) && a == b;
-
-    private static SaveAuction Copy(SaveAuction source)
-    {
-        var flatNbt = source.FlatenedNBT;
-        return new SaveAuction(source)
-        {
-            Bids = source.Bids?.Select(Copy).ToList(),
-            Enchantments = source.Enchantments?.Select(e => new Enchantment(e.Type, e.Level, e.ItemType)).ToList(),
-            FlatenedNBT = flatNbt == null ? null : new Dictionary<string, string>(flatNbt)
-        };
-    }
-
-    private static SaveBids Copy(SaveBids bid) => new()
-    {
-        AuctionId = bid.AuctionId,
-        Bidder = bid.Bidder,
-        BidderId = bid.BidderId,
-        ProfileId = bid.ProfileId,
-        Amount = bid.Amount,
-        Timestamp = bid.Timestamp
-    };
 }

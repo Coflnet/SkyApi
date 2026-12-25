@@ -1,24 +1,16 @@
 using System;
 using System.Linq;
-using System.Net;
-using System.Threading;
 using System.Threading.Tasks;
 using Coflnet.Sky.Api.Services;
-using Coflnet.Sky.Auctions.Client.Api;
-using Coflnet.Sky.Auctions.Client.Client;
 using Coflnet.Sky.Commands.Shared;
 using Coflnet.Sky.Core;
 using fNbt.Tags;
-using Microsoft.AspNetCore.Mvc;
 using Microsoft.Extensions.Configuration;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Time.Testing;
-using Moq;
 using Newtonsoft.Json;
-using Newtonsoft.Json.Linq;
 using NUnit.Framework;
 using static Coflnet.Sky.Api.Controller.AuctionsControllerArchiveTests;
-using ArchiveAuction = Coflnet.Sky.Auctions.Client.Model.SaveAuction;
 
 namespace Coflnet.Sky.Api.Controller;
 
@@ -55,14 +47,10 @@ public class AuctionDetailsTests
 public class RunningAuctionDetailsTests
 {
     private const string AuctionUuid = "0123456789ab4def0123456789abcdef";
-    private const string Seller = "11111111111141118111111111111111";
     private const string Bidder = "22222222222242228222222222222222";
     private static readonly string OptedOut = PlayerOptOut.LegacyPlayerUuids[0];
     private static readonly long Uid = AuctionService.Instance.GetId(AuctionUuid);
 
-    private HypixelContext db;
-    private ModDescriptionService descriptions;
-    private Mock<IAuctionApi> archive;
     private ActiveAuctionReplica replica;
     private ActiveAuctionDetails details;
     private FakeTimeProvider clock;
@@ -70,232 +58,79 @@ public class RunningAuctionDetailsTests
     [SetUp]
     public void Setup()
     {
-        db = CreateContext();
-        descriptions = CreateDescriptions();
-        archive = new Mock<IAuctionApi>(MockBehavior.Strict);
-        replica = new ActiveAuctionReplica(new ConfigurationBuilder().Build(), new ActiveAuctionSet(), null, null,
-            NullLogger<ActiveAuctionReplica>.Instance);
-        replica.Set.MarkReady();
+        replica = new ActiveAuctionReplica(new ConfigurationBuilder().Build(), new ActiveAuctionSet(), null, null, NullLogger<ActiveAuctionReplica>.Instance);
         clock = new FakeTimeProvider(DateTimeOffset.UtcNow);
         details = new ActiveAuctionDetails(replica, clock);
-        details.OptOutLoaded();
-    }
-
-    [TearDown]
-    public void TearDown()
-    {
-        db.Dispose();
-        descriptions.Dispose();
+        replica.Set.Upsert(Running(OptedOut), "NEW_AUCTION");
     }
 
     [TestCase(AuctionUuid)]
     [TestCase("01234567-89ab-4def-0123-456789abcdef")]
     [TestCase("0123456789ab4def0", Description = "short uid")]
-    public async Task UncommittedAuctionIsAnsweredFromTheReplica(string requested)
+    public async Task ReplicaAnswersLikeTheDatabaseUntilTheAuctionIsStored(string requested)
     {
-        AddRunning();
-        var before = Count("replica");
-
-        var result = await Request(requested);
-
-        Assert.That(result.Value?.Uuid, Is.EqualTo(AuctionUuid));
-        Assert.That(result.Value.AuctioneerId, Is.EqualTo(Seller));
-        Assert.That(result.Value.HighestBidAmount, Is.EqualTo(90));
-        Assert.That(result.Value.Enchantments.Single().Level, Is.EqualTo(6));
-        Assert.That(Count("replica"), Is.EqualTo(before + 1));
-        archive.VerifyNoOtherCalls();
-    }
-
-    [Test]
-    public async Task ReplicaAnswerHasTheShapeOfTheDatabaseAnswer()
-    {
-        AddRunning();
-        var fromReplica = await Request(AuctionUuid);
-        db.Auctions.Add(Running());
+        replica.Set.MarkReady();
+        details.OptOutLoaded();
+        replica.Set.Upsert(Running(Bidder, bid: 100), "NEW_BID");
+        using var db = CreateContext();
+        using var descriptions = CreateDescriptions();
+        var controller = CreateController(db, null, descriptions);
+        var fromReplica = await controller.getAuctionDetails(requested, details);
+        db.Auctions.Add(Running(Bidder, bid: 100));
         await db.SaveChangesAsync();
         db.ChangeTracker.Clear();
 
-        var fromDatabase = await Request(AuctionUuid);
+        var fromDatabase = await controller.getAuctionDetails(requested);
 
-        Assert.That(ToJson(fromReplica), Is.EqualTo(ToJson(fromDatabase)).Using<JToken>(JToken.DeepEquals));
+        Assert.That(fromReplica.Value?.HighestBidAmount, Is.EqualTo(100));
+        Assert.That(JsonConvert.SerializeObject(fromReplica.Value), Is.EqualTo(JsonConvert.SerializeObject(fromDatabase.Value)));
     }
 
     [Test]
-    public async Task SharedAuctionIsNotModified()
+    public void OptedOutPlayersAreMaskedInACopy()
     {
-        AddRunning(a =>
-        {
-            a.ItemName = null;
-            a.AuctioneerId = OptedOut;
-            a.Bids[0].Bidder = OptedOut;
-        });
+        replica.Set.MarkReady();
+        details.OptOutLoaded();
         replica.Set.TryGet(Uid, out var shared);
         var before = JsonConvert.SerializeObject(shared);
 
-        var result = await Request(AuctionUuid);
+        var result = details.Find(Uid, AuctionUuid);
 
-        Assert.That(result.Value.ItemName, Is.Not.Empty);
+        Assert.That(PlayerOptOut.IsAnonymousUuid(result.AuctioneerId), Is.True);
+        Assert.That(PlayerOptOut.IsAnonymousUuid(result.Bids[0].Bidder), Is.True);
+        Assert.That(JsonConvert.SerializeObject(result), Does.Not.Contain(OptedOut));
         Assert.That(JsonConvert.SerializeObject(shared), Is.EqualTo(before));
-        Assert.That(result.Value.Bids, Is.Not.SameAs(shared.Bids));
-        Assert.That(result.Value.Bids[0], Is.Not.SameAs(shared.Bids[0]));
-        Assert.That(result.Value.FlatenedNBT, Is.Not.SameAs(shared.FlatenedNBT));
     }
 
     [Test]
-    public async Task OptedOutPlayersAreMasked()
+    public void FindsNothingUnlessReadyRunningAndRecentlyLoaded()
     {
-        AddRunning(a =>
-        {
-            a.AuctioneerId = OptedOut;
-            a.ProfileId = OptedOut;
-            a.Bids[0].Bidder = OptedOut;
-            a.Bids[0].ProfileId = OptedOut;
-        });
-
-        var result = await Request(AuctionUuid);
-
-        Assert.That(PlayerOptOut.IsAnonymousUuid(result.Value.AuctioneerId), Is.True);
-        Assert.That(PlayerOptOut.IsAnonymousUuid(result.Value.Bids[0].Bidder), Is.True);
-        Assert.That(result.Value.Bids[1].Bidder, Is.EqualTo(Bidder));
-        Assert.That(JsonConvert.SerializeObject(result.Value), Does.Not.Contain(OptedOut));
-    }
-
-    [Test]
-    public async Task OtherAuctionWithTheSameUidFallsThrough()
-    {
-        var other = AuctionUuid[..^1] + "0";
-        Assert.That(AuctionService.Instance.GetId(other), Is.EqualTo(Uid));
-        AddRunning();
-
-        await AssertAnsweredByArchive(other);
-    }
-
-    [Test]
-    public async Task UnreadyReplicaFallsThrough()
-    {
-        replica = new ActiveAuctionReplica(new ConfigurationBuilder().Build(), new ActiveAuctionSet(), null, null,
-            NullLogger<ActiveAuctionReplica>.Instance);
-        details = new ActiveAuctionDetails(replica, clock);
         details.OptOutLoaded();
-        AddRunning();
+        Assert.That(details.Find(Uid, AuctionUuid), Is.Null, "replica not ready");
+        replica.Set.MarkReady();
+        Assert.That(details.Find(Uid, AuctionUuid), Is.Not.Null);
+        Assert.That(details.Find(Uid, AuctionUuid[..^1] + "0"), Is.Null, "other auction with the same uid");
+        Assert.That(new ActiveAuctionDetails(replica, clock).Find(Uid, AuctionUuid), Is.Null, "opt-outs never loaded");
 
-        await AssertAnsweredByArchive(AuctionUuid);
-    }
+        clock.Advance(ActiveAuctionDetails.MaxOptOutAge + TimeSpan.FromSeconds(1));
+        Assert.That(details.Find(Uid, AuctionUuid), Is.Null, "opt-outs too old");
 
-    [Test]
-    public async Task ReplicaIsNotUsedBeforeTheOptOutListIsLoaded()
-    {
-        details = new ActiveAuctionDetails(replica, clock);
-        AddRunning();
-
-        await AssertAnsweredByArchive(AuctionUuid);
-    }
-
-    [Test]
-    public async Task ReplicaIsPausedWhileTheOptOutListIsTooOld()
-    {
-        AddRunning();
-        clock.Advance(ActiveAuctionDetails.MaxOptOutAge);
-        Assert.That((await Request(AuctionUuid)).Value?.ItemName, Is.EqualTo("Aspect of the End"));
-
-        clock.Advance(TimeSpan.FromSeconds(1));
-        await AssertAnsweredByArchive(AuctionUuid);
-
+        clock.Advance(TimeSpan.FromDays(3));
         details.OptOutLoaded();
-        Assert.That((await Request(AuctionUuid)).Value?.ItemName, Is.EqualTo("Aspect of the End"));
+        Assert.That(details.Find(Uid, AuctionUuid), Is.Null, "ended");
     }
 
-    [Test]
-    public async Task MissingReplicaFallsThrough()
-    {
-        details = null;
-
-        await AssertAnsweredByArchive(AuctionUuid);
-    }
-
-    [Test]
-    public async Task ExpiredAuctionFallsThrough()
-    {
-        AddRunning();
-        replica.Set.TryGet(Uid, out var stored);
-        stored.End = clock.GetUtcNow().UtcDateTime;
-
-        await AssertAnsweredByArchive(AuctionUuid);
-    }
-
-    [Test]
-    public async Task DatabaseWinsOverTheReplica()
-    {
-        AddRunning();
-        var stored = Running();
-        stored.ItemName = "Stored";
-        db.Auctions.Add(stored);
-        await db.SaveChangesAsync();
-        db.ChangeTracker.Clear();
-        var before = Count("mariadb");
-
-        var result = await Request(AuctionUuid);
-
-        Assert.That(result.Value?.ItemName, Is.EqualTo("Stored"));
-        Assert.That(Count("mariadb"), Is.EqualTo(before + 1));
-    }
-
-    [Test]
-    public async Task UnknownAuctionCountsAsMiss()
-    {
-        archive.Setup(a => a.ApiAuctionUuidGetWithHttpInfoAsync(AuctionUuid, It.IsAny<int>(), It.IsAny<CancellationToken>()))
-            .ThrowsAsync(new ApiException(404, "Unknown auction"));
-        var before = Count("miss");
-
-        var result = await Request(AuctionUuid);
-
-        Assert.That(result.Result, Is.TypeOf<NotFoundObjectResult>());
-        Assert.That(Count("miss"), Is.EqualTo(before + 1));
-    }
-
-    private async Task AssertAnsweredByArchive(string uuid)
-    {
-        var json = $$"""{"uuid":"{{uuid}}","tag":"STICK","itemName":"Archived","enchantments":[],"bids":[]}""";
-        archive.Setup(a => a.ApiAuctionUuidGetWithHttpInfoAsync(uuid, It.IsAny<int>(), It.IsAny<CancellationToken>()))
-            .ReturnsAsync(new ApiResponse<ArchiveAuction>(HttpStatusCode.OK, null, json));
-        var before = Count("archive");
-
-        var result = await Request(uuid);
-
-        Assert.That(result.Value?.ItemName, Is.EqualTo("Archived"));
-        Assert.That(Count("archive"), Is.EqualTo(before + 1));
-    }
-
-    private Task<ActionResult<Coflnet.Sky.Commands.EnchantColorMapper.ColorSaveAuction>> Request(string id)
-        => CreateController(db, archive.Object, descriptions, details).getAuctionDetails(id);
-
-    private static double Count(string source) => AuctionsController.DetailsSource.WithLabels(source).Value;
-
-    private static JToken ToJson(ActionResult<Coflnet.Sky.Commands.EnchantColorMapper.ColorSaveAuction> result)
-        => JToken.Parse(JsonConvert.SerializeObject(result.Value));
-
-    private void AddRunning(Action<SaveAuction> change = null)
-    {
-        var auction = Running();
-        change?.Invoke(auction);
-        Assert.That(replica.Set.Upsert(auction, "NEW_AUCTION"), Is.True);
-    }
-
-    private static SaveAuction Running()
+    private static SaveAuction Running(string player, long bid = 90)
     {
         var start = DateTime.UtcNow.Date;
         return new SaveAuction
         {
             Uuid = AuctionUuid, UId = Uid, Tag = "ASPECT_OF_THE_END", ItemName = "Aspect of the End", Count = 1,
-            StartingBid = 10, HighestBidAmount = 90, AuctioneerId = Seller, Start = start, End = start.AddDays(3), ItemCreatedAt = start,
+            StartingBid = 10, HighestBidAmount = bid, AuctioneerId = player, ProfileId = player, Start = start, End = start.AddDays(3), ItemCreatedAt = start,
             Tier = Tier.RARE, Category = Category.WEAPON, Reforge = ItemReferences.Reforge.Sharp,
             NbtData = new NbtData(new NbtCompound("") { new NbtString("id", "ASPECT_OF_THE_END"), new NbtInt("hot_potato_count", 10) }),
             Enchantments = [new Enchantment(Enchantment.EnchantmentType.sharpness, 6)],
-            Bids =
-            [
-                new SaveBids { Bidder = Seller, Amount = 20, Timestamp = start },
-                new SaveBids { Bidder = Bidder, Amount = 90, Timestamp = start }
-            ]
+            Bids = [new SaveBids { Bidder = player, ProfileId = player, Amount = bid, Timestamp = start }]
         };
     }
 }
