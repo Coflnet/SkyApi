@@ -60,6 +60,7 @@ public partial class ModDescriptionService : IDisposable
     /// </summary>
     public static bool IsDevMode { get; internal set; } = System.Net.Dns.GetHostName().Contains("ekwav");
     private readonly ICraftsApi craftsApi;
+    private readonly INpcApi npcApi;
     private readonly ISniperClient sniperClient;
     private readonly AhListChecker ahListChecker;
     /// <summary>
@@ -146,9 +147,11 @@ public partial class ModDescriptionService : IDisposable
                                  Core.Services.ExoticColorService exoticColorService,
                                  Mod.GoalService? goalService = null,
                                  IInstanceSettingsClient? instanceSettings = null,
-                                 [FromKeyedServices("bazaar")] IConnectionMultiplexer eventsRedis = null)
+                                 [FromKeyedServices("bazaar")] IConnectionMultiplexer eventsRedis = null,
+                                 INpcApi npcApi = null)
     {
         this.craftsApi = craftsApi;
+        this.npcApi = npcApi;
         this.settingsService = settingsService;
         this.idConverter = idConverter;
         this.scopeFactory = scopeFactory;
@@ -861,9 +864,21 @@ public partial class ModDescriptionService : IDisposable
             {
                 var allCrafts = await craftsApi.GetAllAsync();
                 // The feed can include stale copies of the same item; keep its latest prices.
-                deserializedCache.Crafts = allCrafts.Where(c => c.CraftCost > 0)
+                var crafts = allCrafts.Where(c => c.CraftCost > 0)
                     .GroupBy(c => c.ItemId)
                     .ToDictionary(g => g.Key, g => g.MaxBy(c => c.LastUpdated));
+                try
+                {
+                    // An item without a recipe that an npc sells costs what the npc asks for it. Pets differ by rarity and level.
+                    foreach (var offer in await npcApi.GetAllReverseNpcFlipsAsync())
+                        if (offer.NpcBuyPrice > 0 && !NBT.IsPet(offer.ItemId))
+                            crafts.TryAdd(offer.ItemId, new() { ItemId = offer.ItemId, CraftCost = offer.NpcBuyPrice, BuyOrderCraftCost = offer.NpcBuyPrice });
+                }
+                catch (Exception e)
+                {
+                    logger.LogError(e, "failed to load npc prices");
+                }
+                deserializedCache.Crafts = crafts;
             });
             TryGet(async () =>
             {

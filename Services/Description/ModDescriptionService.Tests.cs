@@ -63,6 +63,7 @@ public class ModDescriptionServiceTests
     Mock<ISettingsApi> settingsApi;
     Mock<ISniperClient> sniperClient;
     Mock<ICraftsApi> craftsApi;
+    Mock<INpcApi> npcApi;
     Mock<IInstanceSettingsClient> instanceClient;
     Mock<IStateUpdateService> stateUpdates;
     bool originalDevMode;
@@ -86,12 +87,14 @@ public class ModDescriptionServiceTests
 
         sniperClient = new Mock<ISniperClient>();
         craftsApi = new Mock<ICraftsApi>();
+        npcApi = new Mock<INpcApi>();
+        npcApi.Setup(api => api.GetAllReverseNpcFlipsAsync(It.IsAny<int>(), It.IsAny<CancellationToken>())).ReturnsAsync([]);
 
         IItemsApi itemsApi = new Mock<IItemsApi>().Object;
         ItemSkinHandler itemSkinHandler = new ItemSkinHandler(itemsApi);
         service = new(craftsApi.Object, settingsService, Mock.Of<IdConverter>(), Mock.Of<IServiceScopeFactory>(),
                     Mock.Of<BazaarApi>(), playerNameService, Mock.Of<ILogger<ModDescriptionService>>(), Mock.Of<IConfiguration>(), stateUpdates.Object, sniperClient.Object,
-                    itemSkinHandler, new(null, null, null), null, null, null, null, null, instanceSettings: instanceClient.Object);
+                    itemSkinHandler, new(null, null, null), null, null, null, null, null, instanceSettings: instanceClient.Object, npcApi: npcApi.Object);
     }
 
     [TestCase("{}", null)]
@@ -959,6 +962,53 @@ public class ModDescriptionServiceTests
 
         Assert.That(result[20].Single().Value, Is.EqualTo(buyOrderPrices
             ? "§7clean craft: §e1,100,000 " : "§7clean craft: §e1,200,000 "));
+    }
+
+    [Test]
+    public async Task NpcPriceIsTheCraftCostOfItemsWithoutRecipe()
+    {
+        var inventory = GetMockInventory();
+        inventory.ChestName = "Inventory";
+        inventory.Settings = new DescriptionSetting { Fields = [[DescriptionField.CRAFT_COST]] };
+        craftsApi.Setup(api => api.GetAllAsync(It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { ItemId = "FEATHER_ARTIFACT", CraftCost = 2_000 }]);
+        npcApi.Setup(api => api.GetAllReverseNpcFlipsAsync(It.IsAny<int>(), It.IsAny<CancellationToken>())).ReturnsAsync(
+        [
+            new() { ItemId = "KISMET_FEATHER", NpcBuyPrice = 74_250 },
+            new() { ItemId = "FEATHER_ARTIFACT", NpcBuyPrice = 5 }, // has a recipe
+            new() { ItemId = "NO_PRICE_YET", NpcBuyPrice = 0 },
+            new() { ItemId = "PET_BLACK_CAT", NpcBuyPrice = 23_000_000 } // price depends on rarity and level
+        ]);
+        sniperClient.Setup(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
+            .Returns<IEnumerable<SaveAuction>, bool>((items, _) => Task.FromResult(items.Select(_ => new Coflnet.Sky.Sniper.Client.Model.PriceEstimate()).ToList()));
+
+        await service.GetModifications(inventory, "test", "");
+        Assert.That(() => service.DeserializedCache.Crafts.Keys, Is.EquivalentTo(new[] { "FEATHER_ARTIFACT", "KISMET_FEATHER" }).After(2000, 10));
+
+        var result = (await service.GetModifications(inventory, "test", "")).ToList();
+        Assert.That(result[20].Single().Value, Is.EqualTo("§7clean craft: §e74,250 "));
+        Assert.That(service.DeserializedCache.Crafts["FEATHER_ARTIFACT"].CraftCost, Is.EqualTo(2_000));
+        var cost = service.FullCraftCost(new SaveAuction { Tag = "KISMET_FEATHER" }, new()
+        {
+            allCrafts = service.DeserializedCache.Crafts,
+            itemPrices = new() { { "KISMET_FEATHER", 196_000 } }
+        });
+        Assert.That(cost.obtainPrice, Is.EqualTo(74_250), "the npc price and not the median is the base");
+        Assert.That(cost.craftPrice, Is.Not.Null, "no longer shown as not craftable");
+    }
+
+    [Test]
+    public async Task CraftsAreKeptWhenNpcPricesFail()
+    {
+        var inventory = GetMockInventory();
+        craftsApi.Setup(api => api.GetAllAsync(It.IsAny<int>(), It.IsAny<CancellationToken>()))
+            .ReturnsAsync([new() { ItemId = "FEATHER_ARTIFACT", CraftCost = 2_000 }]);
+        npcApi.Setup(api => api.GetAllReverseNpcFlipsAsync(It.IsAny<int>(), It.IsAny<CancellationToken>())).ThrowsAsync(new System.Net.Http.HttpRequestException());
+        sniperClient.Setup(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
+            .Returns<IEnumerable<SaveAuction>, bool>((items, _) => Task.FromResult(items.Select(_ => new Coflnet.Sky.Sniper.Client.Model.PriceEstimate()).ToList()));
+
+        await service.GetModifications(inventory, "test", "");
+        Assert.That(() => service.DeserializedCache.Crafts.Keys, Is.EquivalentTo(new[] { "FEATHER_ARTIFACT" }).After(2000, 10));
     }
 
     [Test]
