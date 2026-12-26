@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Coflnet.Payments.Client.Api;
 using Coflnet.Sky.Api.Models.Mod;
+using Coflnet.Sky.Api.Services.Tasks.Setups;
 using Coflnet.Sky.Commands.MC;
 using Coflnet.Sky.Commands.Shared;
 using Microsoft.Extensions.Logging;
@@ -175,7 +176,10 @@ public class TradeInfoDisplay(IConnectionMultiplexer eventsRedis = null) : ICust
             .BuildLine());
         if (lowballPrice > 0)
         {
-            var profit = itemBreakdown.Sum(b => FlipInstance.ProfitAfterFees(b.Selected.InputValue, b.Selected.Recommended));
+            var profit = itemBreakdown.Sum(b => data.bazaarPrices?.ContainsKey(
+                data.auctionRepresent?[b.Slot].auction?.Tag ?? data.Items[b.Slot]?.Tag ?? "") == true
+                ? (long)MarketTax.NetBazaar(b.Selected.InputValue) - b.Selected.Recommended
+                : FlipInstance.ProfitAfterFees(b.Selected.InputValue, b.Selected.Recommended));
             // the slowest item decides, Max skips the ones with unknown time
             var timeToSell = itemBreakdown.Max(b => GetTimeToSell(data.PriceEst[b.Slot]));
             extraInfo.Add(new($"{McColorCodes.GRAY}Est. profit after fees: {McColorCodes.WHITE}{ModDescriptionService.FormatPriceShort(profit)}"));
