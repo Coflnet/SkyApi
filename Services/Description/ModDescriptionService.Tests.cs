@@ -937,8 +937,6 @@ public class ModDescriptionServiceTests
     [Test]
     public async Task CustomFormatShowsTheSameValueAsTheLayout([Values] DescriptionField field)
     {
-        if (field == DescriptionField.PRICE_PAID)
-            Assert.Ignore("needs the auction database");
         var layout = await GetKismetLore(new() { Fields = [[field]] });
         var custom = await GetKismetLore(new() { Fields = [], CustomFormat = $"{{{field}}}" });
 
@@ -954,10 +952,12 @@ public class ModDescriptionServiceTests
 
     [TestCase(null, false)]
     [TestCase("paid {price_paid}", true)]
+    [TestCase("{FinderEstimates}", true)]
+    [TestCase("{SpentOnAhFees}", true)]
     [TestCase("PRICE_PAID {LBIN}", false)]
     public void CustomFormatLoadsTheDataOfItsPlaceholders(string format, bool expected)
     {
-        ModDescriptionService.UsesField(new() { Fields = [], CustomFormat = format }, DescriptionField.PRICE_PAID).Should().Be(expected);
+        ModDescriptionService.NeedsPriceData(new() { Fields = [], CustomFormat = format }).Should().Be(expected);
     }
 
     [TestCase(300, 2)]
@@ -976,6 +976,8 @@ public class ModDescriptionServiceTests
     private async Task<List<DescModification>> GetKismetLore(DescriptionSetting settings)
     {
         var inventory = GetMockInventory();
+        var kismet = NBT.File(Convert.FromBase64String(inventory.FullInventoryNbt)).RootTag["i"][20];
+        inventory.FullInventoryNbt = TwoSlotInventoryNbt("SKYBLOCK_MENU", first: (fNbt.Tags.NbtCompound)kismet.Clone());
         inventory.ChestName = "Inventory";
         inventory.Settings = settings;
         service.DeserializedCache.LastUpdate = DateTime.UtcNow;
@@ -990,7 +992,7 @@ public class ModDescriptionServiceTests
             }).ToList()));
 
         // saved settings are only loaded with a session id
-        return (await service.GetModifications(inventory, "test", settings == null ? "test" : "")).ElementAt(20).ToList();
+        return (await service.GetModifications(inventory, "test", settings == null ? "test" : "")).First().ToList();
     }
 
     [TestCase(false, false)]
