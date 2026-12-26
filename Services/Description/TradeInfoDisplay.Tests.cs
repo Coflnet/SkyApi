@@ -155,6 +155,7 @@ public class TradeInfoDisplayTests
             Median = 20_000_000, Volume = 2, AvgSellTime = 4320, ItemKey = "blade", MedianKey = "blade"
         });
         data.Items.AddRange([new Item { Tag = "BOW" }, new Item { Tag = "BAZAAR_ITEM" }]);
+        data.bazaarPrices = ImmutableDictionary<string, Coflnet.Sky.Bazaar.Client.Model.ItemPrice>.Empty.Add("BAZAAR_ITEM", new());
         data.PriceEst.AddRange([
             new() { Median = 50_000_000, Volume = 2, AvgSellTime = 90, ItemKey = "bow", MedianKey = "bow" },
             new() { Median = 20_000_000 }
@@ -163,7 +164,7 @@ public class TradeInfoDisplayTests
         new TradeInfoDisplay().Apply(data);
 
         ShouldShowEstimates(data, FlipInstance.ProfitAfterFees(20_000_000, 18_000_000)
-            + FlipInstance.ProfitAfterFees(50_000_000, 45_000_000) + FlipInstance.ProfitAfterFees(20_000_000, 16_600_000), "3d");
+            + FlipInstance.ProfitAfterFees(50_000_000, 45_000_000) + (19_750_000 - 16_600_000), "3d");
     }
 
     /// <summary>The estimates belong to the recommendation, which needs premium.</summary>
