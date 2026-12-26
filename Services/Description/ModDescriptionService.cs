@@ -991,10 +991,14 @@ public partial class ModDescriptionService : IDisposable
         }
     }
 
+    internal static bool NeedsPriceData(DescriptionSetting settings) =>
+        UsesField(settings, DescriptionField.PRICE_PAID)
+        || UsesField(settings, DescriptionField.FinderEstimates)
+        || UsesField(settings, DescriptionField.SpentOnAhFees);
 
     private async Task<ILookup<string, ListingSum>> GetPriceData(InventoryDataWithSettings inventory, string mcName, List<(SaveAuction auction, string[] desc)> auctionRepresent)
     {
-        if (!UsesField(inventory.Settings, DescriptionField.PRICE_PAID))
+        if (!NeedsPriceData(inventory.Settings))
             return Array.Empty<ListingSum>().ToLookup(a => "");
         var numericIds = auctionRepresent.Where(a => a.auction != null)
                 .Select(a => a.auction.FlatenedNBT?.GetValueOrDefault("uid")).Where(v => v != null)
