@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.RegularExpressions;
 using Coflnet.Payments.Client.Api;
 using Coflnet.Sky.Api.Models.Mod;
+using Coflnet.Sky.Api.Services.Tasks.Setups;
 using Coflnet.Sky.Commands.MC;
 using Coflnet.Sky.Commands.Shared;
 using Microsoft.Extensions.Logging;
@@ -173,6 +174,17 @@ public class TradeInfoDisplay(IConnectionMultiplexer eventsRedis = null) : ICust
         extraInfo.Add(new LoreBuilder()
             .AddText($"{McColorCodes.GRAY}SkyCofl recommended", breakdownHover, "/cofl set")
             .BuildLine());
+        if (lowballPrice > 0)
+        {
+            var profit = itemBreakdown.Sum(b => data.bazaarPrices?.ContainsKey(
+                data.auctionRepresent?[b.Slot].auction?.Tag ?? data.Items[b.Slot]?.Tag ?? "") == true
+                ? (long)MarketTax.NetBazaar(b.Selected.InputValue) - b.Selected.Recommended
+                : FlipInstance.ProfitAfterFees(b.Selected.InputValue, b.Selected.Recommended));
+            // the slowest item decides, Max skips the ones with unknown time
+            var timeToSell = itemBreakdown.Max(b => GetTimeToSell(data.PriceEst[b.Slot]));
+            extraInfo.Add(new($"{McColorCodes.GRAY}Est. profit after fees: {McColorCodes.WHITE}{ModDescriptionService.FormatPriceShort(profit)}"));
+            extraInfo.Add(new($"{McColorCodes.GRAY}Est. time to sell: {McColorCodes.WHITE}{(timeToSell == null ? "unknown" : ModDescriptionService.FormatTime(timeToSell.Value))}"));
+        }
         if (data.inventory.Settings.LowballMedUndercut == 0)
         {
             extraInfo.Add(new($"{McColorCodes.GRAY}Adjust median and lbin undercut"));
@@ -368,6 +380,15 @@ public class TradeInfoDisplay(IConnectionMultiplexer eventsRedis = null) : ICust
             && !string.IsNullOrEmpty(itemKey)
             && sourceKey.Replace("&comb", string.Empty) == itemKey;
     }
+
+    /// <summary>Same rules as the TimeToSell lore field. Null without known sales, e.g. for bazaar items.</summary>
+    private static TimeSpan? GetTimeToSell(Sniper.Client.Model.PriceEstimate price) => price switch
+    {
+        { Volume: 0 } => null,
+        { AvgSellTime: 0 } => TimeSpan.FromHours(24 / price.Volume),
+        { AvgSellTime: < 0 } => TimeSpan.FromDays(14), // overflowed in the sniper, the lore shows "about two weeks"
+        _ => TimeSpan.FromMinutes(price.AvgSellTime)
+    };
 
     /// <inheritdoc />
     public void Modify(ModDescriptionService.PreRequestContainer preRequest)
