@@ -4,6 +4,7 @@ using Coflnet.Sky.Api.Models.Mod;
 using Coflnet.Sky.Commands.MC;
 using Coflnet.Sky.Commands.Shared;
 using Coflnet.Sky.Core;
+using Coflnet.Sky.FlipTracker.Client.Api;
 using Coflnet.Sky.ModCommands.Client.Api;
 using Coflnet.Sky.Sniper.Client.Model;
 using Microsoft.EntityFrameworkCore;
@@ -95,6 +96,13 @@ public class ListPriceRecommend : ICustomModifier
         {
             suggestedPrice = priceInfo.Recommended.Value;
             priceSource = "Flip estimate";
+            // never above the estimate, the user may have capped it
+            if (priceInfo.IsFinderEstimate && baseline < suggestedPrice && (hasAiValue || priceEst.Volume > 0.5 && priceEst.MedianKey?.Replace("&comb", "") == priceEst.ItemKey))
+            {
+                // the estimate is from the time of purchase, only follow the market half way as it may recover until the item sells
+                suggestedPrice = (suggestedPrice + baseline) / 2;
+                priceSource = "Flip estimate and current market";
+            }
         }
         else if (priceInfo.LastListings.Count > 0)
         {
@@ -216,6 +224,8 @@ public class ListPriceRecommend : ICustomModifier
                 var itemUid = ModDescriptionService.GetUidFromString(targetAuction.FlatenedNBT?.GetValueOrDefault("uid"));
                 result.WasListedBefore = sameitemListings.Any(o => o.FlatenedNBT.GetValueOrDefault("uuid") == itemUuid);
             }
+            if (result.Recommended > 0 && !result.WasListedBefore && !result.WasChanged && likelyPurchase != null && likelyPurchase.Tag == targetAuction.Tag)
+                result.IsFinderEstimate = await IsFinderEstimate(DiHandler.GetService<ITrackerApi>(), result.Recommended.Value, likelyPurchase.UId);
             return JsonConvert.SerializeObject(result);
         });
         preRequest.ToLoad.Add(nameof(ListPriceRecommend), task);
@@ -248,6 +258,26 @@ public class ListPriceRecommend : ICustomModifier
     }
 
     /// <summary>
+    /// The stored price may also be one the user set with filters, only a price matching a finder estimate of the purchase is ours to adjust.
+    /// Users set round prices, those could match an estimate by coincidence.
+    /// </summary>
+    internal static async Task<bool> IsFinderEstimate(ITrackerApi trackerApi, long price, long auctionUid)
+    {
+        if (price % 100_000 == 0)
+            return false;
+        try
+        {
+            var flips = await trackerApi.GetFlipsOfAuctionBatchAsync([auctionUid]).WaitAsync(TimeSpan.FromMilliseconds(500));
+            return flips?.Any(f => f.TargetPrice == price) ?? false;
+        }
+        catch (Exception e)
+        {
+            DiHandler.GetService<ILogger<ListPriceRecommend>>().LogError(e, "failed to get finder estimates for {auctionUid}", auctionUid);
+            return false;
+        }
+    }
+
+    /// <summary>
     /// Holds information about pricing for an item.
     /// </summary>
     public class PriceInfo
@@ -256,6 +286,8 @@ public class ListPriceRecommend : ICustomModifier
         public List<long> LastListings { get; set; } = new();
         /// <summary>Gets or sets the recommended.</summary>
         public long? Recommended { get; set; }
+        /// <summary>Gets or sets whether <see cref="Recommended"/> is proven to come from a finder, not from a user filter.</summary>
+        public bool IsFinderEstimate { get; set; }
         /// <summary>Gets or sets the was changed.</summary>
         public bool WasChanged { get; set; }
         /// <summary>Gets or sets the was listed before.</summary>
