@@ -12,7 +12,8 @@ public class StartedAgoToEndsIn : ICustomModifier
     {
         if (data.itemListings.Count == 0)
             return;
-        if (data.inventory.Settings.DisableAuctionStartedTime)
+        if (data.inventory.Settings.DisableAuctionStartedTime
+            || !ModDescriptionService.UsesField(data.inventory.Settings, DescriptionField.PRICE_PAID))
             return; // user doesn't want this feature
         for (int i = 0; i < data.auctionRepresent.Count; i++)
         {

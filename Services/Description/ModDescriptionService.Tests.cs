@@ -330,6 +330,38 @@ public class ModDescriptionServiceTests
         data.mods[0].Single(m => m.Type == DescModification.ModType.HIGHLIGHT).Value.Should().Be(color);
     }
 
+    [TestCase("§8§l* §8Co-op Soulbound §8§l*", DescriptionField.MEDIAN, "§7Med: §b4,700,000 ", "§cCan't be put on the auction house")]
+    [TestCase("§8§l* §8Soulbound §8§l*", DescriptionField.MEDIAN, "§7Med: §b4,700,000 ", "§cCan't be put on the auction house")]
+    [TestCase("§8§l* §8Co-op Soulbound §8§l*", DescriptionField.TAG, "WITHER_LEGGINGS ")]
+    [TestCase("§8This item can be reforged!", DescriptionField.MEDIAN, "§7Med: §b4,700,000 ")]
+    public async Task SoulboundItemsAreMarkedAsNotAuctionableNextToAuctionPrices(string loreLine, DescriptionField field, params string[] expected)
+    {
+        SetupSignedOutUser();
+        sniperClient.Setup(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), default))
+            .Returns<IEnumerable<SaveAuction>, bool>((items, _) => Task.FromResult(items.Select(_ =>
+                new Coflnet.Sky.Sniper.Client.Model.PriceEstimate { Median = 4_700_000, MedianKey = "key", ItemKey = "key" }).ToList()));
+        service.DeserializedCache.LastUpdate = DateTime.UtcNow;
+        var leggings = new fNbt.Tags.NbtCompound {
+            new fNbt.Tags.NbtString("id", "minecraft:leather_leggings"), new fNbt.Tags.NbtByte("Count", 1),
+            new fNbt.Tags.NbtCompound("tag") {
+                new fNbt.Tags.NbtCompound("ExtraAttributes") { new fNbt.Tags.NbtString("id", "WITHER_LEGGINGS") },
+                new fNbt.Tags.NbtCompound("display") {
+                    new fNbt.Tags.NbtString("Name", "§6Shiny Wither Leggings"),
+                    new fNbt.Tags.NbtList("Lore") { new fNbt.Tags.NbtString(null, loreLine),
+                        new fNbt.Tags.NbtString(null, "§6§lSHINY LEGENDARY DUNGEON LEGGINGS") }
+                }
+            }
+        };
+        var inventory = new InventoryDataWithSettings {
+            ChestName = "Inventory", FullInventoryNbt = TwoSlotInventoryNbt("SKYBLOCK_MENU", first: leggings),
+            Settings = new DescriptionSetting { Fields = [[field]] }
+        };
+
+        var result = await service.GetModifications(inventory, "player", "");
+
+        result.First().Select(mod => mod.Value).Should().Equal(expected);
+    }
+
     private static string TwoSlotInventoryNbt(string itemId = "THEORETICAL_HOE_WHEAT_3", int bigAttributeLength = 0, fNbt.Tags.NbtCompound first = null)
     {
         var hoe = new fNbt.Tags.NbtCompound() {
@@ -920,6 +952,81 @@ public class ModDescriptionServiceTests
         Assert.That(cost.obtainPrice, Is.EqualTo(targetPrice));
     }
 
+    [TestCase(null)]
+    [TestCase(" ")]
+    [TestCase("§7price: §b{MEDIAN}", "§7price: §b1,234,567")]
+    [TestCase("median {median}\\nai {AiEstimate}", "median 1,234,567", "ai 2,000,000")]
+    [TestCase("for the museum", "for the museum")]
+    [TestCase("gems {GemValue}\\n{GemValue}/{LBIN}", "/~1,300,000 (estimate, no match found)")] // no gems on it
+    [TestCase("price {MEDAIN}", "price {MEDAIN}")]
+    public async Task CustomFormatAddsLinesBelowTheLayout(string format, params string[] expected)
+    {
+        var lore = await GetKismetLore(new() { Fields = [[DescriptionField.TAG]], CustomFormat = format });
+
+        lore.Select(l => l.Value).Should().Equal(["KISMET_FEATHER ", .. expected]);
+    }
+
+    [Test]
+    public async Task CustomFormatShowsTheSameValueAsTheLayout([Values] DescriptionField field)
+    {
+        var layout = await GetKismetLore(new() { Fields = [[field]] });
+        var custom = await GetKismetLore(new() { Fields = [], CustomFormat = $"{{{field}}}" });
+
+        // only the label and the colors are missing, a field the layout hides stays hidden
+        custom.Should().HaveSameCount(layout);
+        if (layout.Count == 0)
+            return;
+        var text = System.Text.RegularExpressions.Regex.Replace(layout.Single().Value, "§.", "").Trim();
+        text.Should().EndWith(custom.Single().Value);
+        if (text.Contains(": "))
+            custom.Single().Value.Should().NotStartWith(text.Split(": ")[0]);
+    }
+
+    [TestCase(null, false)]
+    [TestCase("paid {price_paid}", true)]
+    [TestCase("{FinderEstimates}", true)]
+    [TestCase("{SpentOnAhFees}", true)]
+    [TestCase("PRICE_PAID {LBIN}", false)]
+    public void CustomFormatLoadsTheDataOfItsPlaceholders(string format, bool expected)
+    {
+        ModDescriptionService.NeedsPriceData(new() { Fields = [], CustomFormat = format }).Should().Be(expected);
+    }
+
+    [TestCase(300, 2)]
+    [TestCase(301, 1)]
+    public async Task TooLongSavedCustomFormatIsIgnored(int length, int expectedLines)
+    {
+        SetupSignedOutUser();
+        instanceClient.Setup(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(InstanceSettingsResult.Found(
+            new() { Fields = [[DescriptionField.TAG]], CustomFormat = new string('a', length) }));
+
+        (await GetKismetLore(null)).Should().HaveCount(expectedLines);
+        var format = "{PRICE_PAID}".PadRight(length);
+        ModDescriptionService.UsesField(new() { Fields = [], CustomFormat = format }, DescriptionField.PRICE_PAID).Should().Be(length <= 300);
+    }
+
+    private async Task<List<DescModification>> GetKismetLore(DescriptionSetting settings)
+    {
+        var inventory = GetMockInventory();
+        var kismet = NBT.File(Convert.FromBase64String(inventory.FullInventoryNbt)).RootTag["i"][20];
+        inventory.FullInventoryNbt = TwoSlotInventoryNbt("SKYBLOCK_MENU", first: (fNbt.Tags.NbtCompound)kismet.Clone());
+        inventory.ChestName = "Inventory";
+        inventory.Settings = settings;
+        service.DeserializedCache.LastUpdate = DateTime.UtcNow;
+        service.DeserializedCache.BazaarItems = service.DeserializedCache.BazaarItems.SetItem("KISMET_FEATHER", new() { BuyPrice = 1_500_000, SellPrice = 1_400_000 });
+        service.DeserializedCache.NpcSellPrices["KISMET_FEATHER"] = 5;
+        service.DeserializedCache.Crafts["KISMET_FEATHER"] = new() { CraftCost = 1_600_000 };
+        sniperClient.Setup(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), It.IsAny<bool>()))
+            .Returns<IEnumerable<SaveAuction>, bool>((items, includeAi) => Task.FromResult(items.Select(_ => new Coflnet.Sky.Sniper.Client.Model.PriceEstimate
+            {
+                Median = 1_234_567, MedianKey = "key", ItemKey = "key", LbinKey = "lbin", Lbin = new() { Price = 1_300_000 },
+                SelfLearningEstimatedValue = includeAi ? 2_000_000 : 0
+            }).ToList()));
+
+        // saved settings are only loaded with a session id
+        return (await service.GetModifications(inventory, "test", settings == null ? "test" : "")).First().ToList();
+    }
+
     [TestCase(false, false)]
     [TestCase(false, true)]
     [TestCase(true, false)]
@@ -986,11 +1093,12 @@ public class ModDescriptionServiceTests
     [TestCase(5_000_000, 50_000_000, "item_key", "§7Est. listing fee: §e1M")] // the AI estimate goes first
     [TestCase(5_000_000, 0, null, null)] // bazaar items have a price but no key
     [TestCase(0, 0, "item_key", null)]
-    public async Task EstimatedAhFeeUsesTheRecommendedPrice(long median, double aiEstimate, string itemKey, string expected)
+    [TestCase(5_000_000, 50_000_000, "item_key", "fee 1M", "fee {EstimatedAhFee}")]
+    public async Task EstimatedAhFeeUsesTheRecommendedPrice(long median, double aiEstimate, string itemKey, string expected, string format = null)
     {
         var inventory = GetMockInventory();
         inventory.ChestName = "Inventory";
-        inventory.Settings = new DescriptionSetting { Fields = [[DescriptionField.EstimatedAhFee]] };
+        inventory.Settings = new DescriptionSetting { Fields = format == null ? [[DescriptionField.EstimatedAhFee]] : [], CustomFormat = format };
         // only answers if the AI estimate is requested
         sniperClient.Setup(s => s.GetInventoryPrices(It.IsAny<IEnumerable<SaveAuction>>(), true))
             .Returns<IEnumerable<SaveAuction>, bool>((items, _) => Task.FromResult(items.Select(_ =>

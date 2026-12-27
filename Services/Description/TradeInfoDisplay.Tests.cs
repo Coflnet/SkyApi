@@ -127,6 +127,60 @@ public class TradeInfoDisplayTests
             .Contain(ModDescriptionService.FormatPriceShort(expected)).And.NotContain("(-");
     }
 
+    /// <summary>Shows the profit at the recommended price and uses the volume when the sell time isn't known.</summary>
+    [TestCase(2f, 90, 18_000_000, "1.5h")]
+    [TestCase(2f, 0, 18_000_000, "12h")]
+    [TestCase(2f, -20_000, 18_000_000, "14d")]
+    [TestCase(0f, 0, 17_000_000, "unknown")]
+    public void RecommendationShowsProfitAndTimeToSell(float volume, int avgSellTime, long recommended, string timeToSell)
+    {
+        using var service = CreateModService();
+        var data = LowballTrade(service, new() { Fields = [], LowballMedUndercut = 10 }, new()
+        {
+            Median = 20_000_000, Volume = volume, AvgSellTime = avgSellTime, ItemKey = "blade", MedianKey = "blade"
+        });
+
+        new TradeInfoDisplay().Apply(data);
+
+        ShouldShowEstimates(data, FlipInstance.ProfitAfterFees(20_000_000, recommended), timeToSell);
+    }
+
+    /// <summary>Several items add up their profit, the slowest one with known sales decides about the time.</summary>
+    [Test]
+    public void RecommendationShowsTotalProfitAndSlowestItem()
+    {
+        using var service = CreateModService();
+        var data = LowballTrade(service, new() { Fields = [], LowballMedUndercut = 10 }, new()
+        {
+            Median = 20_000_000, Volume = 2, AvgSellTime = 4320, ItemKey = "blade", MedianKey = "blade"
+        });
+        data.Items.AddRange([new Item { Tag = "BOW" }, new Item { Tag = "BAZAAR_ITEM" }]);
+        data.bazaarPrices = ImmutableDictionary<string, Coflnet.Sky.Bazaar.Client.Model.ItemPrice>.Empty.Add("BAZAAR_ITEM", new());
+        data.PriceEst.AddRange([
+            new() { Median = 50_000_000, Volume = 2, AvgSellTime = 90, ItemKey = "bow", MedianKey = "bow" },
+            new() { Median = 20_000_000 }
+        ]);
+
+        new TradeInfoDisplay().Apply(data);
+
+        ShouldShowEstimates(data, FlipInstance.ProfitAfterFees(20_000_000, 18_000_000)
+            + FlipInstance.ProfitAfterFees(50_000_000, 45_000_000) + (19_750_000 - 16_600_000), "3d");
+    }
+
+    /// <summary>The estimates belong to the recommendation, which needs premium.</summary>
+    [Test]
+    public void EstimatesAreHiddenWithoutPremium()
+    {
+        using var service = CreateModService();
+        var data = LowballTrade(service, DescriptionSetting.Default, new() { Median = 20_000_000, Volume = 2, AvgSellTime = 90 });
+        data.accountInfo = new AccountInfo();
+
+        new TradeInfoDisplay().Apply(data);
+
+        data.mods.Last().Should().Contain(m => m.Value.Contains("With premium we will suggest"))
+            .And.NotContain(m => m.Value.Contains("Est. "));
+    }
+
     /// <summary>Applies lowball mode builds readable breakdown with ai estimate and settings commands.</summary>
     [Test]
     public void Apply_LowballMode_BuildsReadableBreakdownWithAiEstimateAndSettingsCommands()
@@ -231,6 +285,11 @@ public class TradeInfoDisplayTests
         accountInfo = new AccountInfo { Tier = AccountTier.PREMIUM, ExpiresAt = DateTime.UtcNow.AddDays(1) },
         modService = service
     };
+
+    private static void ShouldShowEstimates(DataContainer data, long profit, string timeToSell)
+        => data.mods.Last().Select(m => m.Value).Should().ContainInConsecutiveOrder(
+            $"{McColorCodes.GRAY}Est. profit after fees: {McColorCodes.WHITE}{ModDescriptionService.FormatPriceShort(profit)}",
+            $"{McColorCodes.GRAY}Est. time to sell: {McColorCodes.WHITE}{timeToSell}");
 
     private static string GetHoverByText(IEnumerable<DescModification> lines, string lineText)
         => GetComponentByText(lines, lineText)?.Hover ?? string.Empty;
