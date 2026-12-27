@@ -1,14 +1,17 @@
 using System.Collections.Generic;
 using System.Linq;
+using System.Net.Http;
 using System.Threading.Tasks;
 using AwesomeAssertions;
 using Coflnet.Sky.Api.Models.Mod;
 using Coflnet.Sky.Api.Services.Description;
 using Coflnet.Sky.Commands.Shared;
 using Coflnet.Sky.Core;
+using Coflnet.Sky.FlipTracker.Client.Api;
 using Coflnet.Sky.Sniper.Client.Model;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
+using Moq;
 using Newtonsoft.Json;
 using NUnit.Framework;
 
@@ -81,16 +84,23 @@ public class ListPriceRecommendTests
     }
 
     /// <summary>
-    /// The flip estimate is from the time of purchase, the current market value counts half when it is reliable
+    /// The flip estimate is from the time of purchase, the current market value counts half when it is reliable.
+    /// A stored price that isn't a finder estimate was set by the user and must not be changed.
     /// </summary>
-    [TestCase(5f, "a", 0, "starting bid: 9m", "Flip estimate and current market")]
-    [TestCase(5f, "a&comb", 0, "starting bid: 9m", "Flip estimate and current market")]
-    [TestCase(0.2f, "other", 6_000_000, "starting bid: 8m", "Flip estimate and current market")]
-    [TestCase(0.2f, "a", 0, "starting bid: 10m", "Flip estimate")]
-    [TestCase(5f, "other", 0, "starting bid: 10m", "Flip estimate")]
-    public void FlipEstimateIsBlendedWithReliableMarketValue(float volume, string medianKey, double aiValue, string expectedBid, string expectedSource)
+    [TestCase(5f, "a", 0, 10_000_010, "starting bid: 9m", "Flip estimate and current market")]
+    [TestCase(5f, "a&comb", 0, 10_000_010, "starting bid: 9m", "Flip estimate and current market")]
+    [TestCase(0.2f, "other", 6_000_000, 10_000_010, "starting bid: 8m", "Flip estimate and current market")]
+    [TestCase(0.2f, "a", 0, 10_000_010, "starting bid: 10m", "Flip estimate")]
+    [TestCase(5f, "other", 0, 10_000_010, "starting bid: 10m", "Flip estimate")]
+    [TestCase(5f, "a", 14_000_000, 10_000_010, "starting bid: 10m", "Flip estimate", TestName = "rising market does not exceed a price the user may have capped")]
+    [TestCase(5f, "a", 0, 12_000_000, "starting bid: 10m", "Flip estimate", TestName = "user set price stays untouched")]
+    [TestCase(5f, "a", 0, 0, "starting bid: 10m", "Flip estimate", TestName = "no finder estimate keeps the stored price")]
+    [TestCase(5f, "a", 0, null, "starting bid: 10m", "Flip estimate", TestName = "lookup failed keeps the stored price")]
+    public async Task FlipEstimateIsBlendedWithReliableMarketValue(float volume, string medianKey, double aiValue, int? finderTarget, string expectedBid, string expectedSource)
     {
-        var info = new ListPriceRecommend.PriceInfo { PurchasedTag = "RING", Recommended = 10_000_000 };
+        DiHandler.OverrideService<ILogger<ListPriceRecommend>, ILogger<ListPriceRecommend>>(NullLogger<ListPriceRecommend>.Instance);
+        var isEstimate = await ListPriceRecommend.IsFinderEstimate(TrackerWith(finderTarget), 10_000_010, 5);
+        var info = new ListPriceRecommend.PriceInfo { PurchasedTag = "RING", Recommended = 10_000_010, IsFinderEstimate = isEstimate };
         var data = CreateData(new PriceEstimate { Median = 8_000_000, Volume = volume, ItemKey = "a", MedianKey = medianKey, SelfLearningEstimatedValue = aiValue },
             JsonConvert.SerializeObject(info));
         data.auctionRepresent[13].auction.Tag = "RING";
@@ -100,6 +110,34 @@ public class ListPriceRecommendTests
         var display = data.mods.Last();
         display.Single(m => m.Type == DescModification.ModType.SUGGEST).Value.Should().Be(expectedBid);
         display.Select(m => m.Value).Should().Contain($"Based on: §f{expectedSource}§7");
+    }
+
+    [Test]
+    public async Task RoundPriceMayBeSetByTheUserAndIsNoProvenEstimate()
+    {
+        (await ListPriceRecommend.IsFinderEstimate(TrackerWith(10_000_000), 10_000_000, 5)).Should().BeFalse();
+    }
+
+    [Test]
+    public async Task SlowTrackerDoesNotHoldBackTheSuggestion()
+    {
+        DiHandler.OverrideService<ILogger<ListPriceRecommend>, ILogger<ListPriceRecommend>>(NullLogger<ListPriceRecommend>.Instance);
+        var tracker = new Mock<ITrackerApi>();
+        tracker.Setup(t => t.GetFlipsOfAuctionBatchAsync(It.IsAny<List<long>>(), 0, default)).Returns(new TaskCompletionSource<List<Coflnet.Sky.FlipTracker.Client.Model.Flip>>().Task);
+
+        (await ListPriceRecommend.IsFinderEstimate(tracker.Object, 10_000_010, 5).WaitAsync(System.TimeSpan.FromSeconds(5))).Should().BeFalse();
+    }
+
+    /// <summary>Tracker returning one estimate, none for 0 and failing for null</summary>
+    private static ITrackerApi TrackerWith(int? finderTarget)
+    {
+        var tracker = new Mock<ITrackerApi>();
+        var setup = tracker.Setup(t => t.GetFlipsOfAuctionBatchAsync(new List<long> { 5 }, 0, default));
+        if (finderTarget == null)
+            setup.ThrowsAsync(new HttpRequestException("tracker down"));
+        else
+            setup.ReturnsAsync(finderTarget == 0 ? [] : [new() { TargetPrice = finderTarget.Value }]);
+        return tracker.Object;
     }
 
     [TestCase("RING", false, false, 0.2f, "a")]
