@@ -9,7 +9,7 @@ ARG CACHEBUST=16
 RUN git init dev && git -C dev remote add origin https://github.com/Coflnet/HypixelSkyblock.git && git -C dev fetch --depth=1 origin ec399e2aabd84f695ee52536580658ea1106d7c5 && git -C dev checkout --detach FETCH_HEAD \
     && git clone --depth=1 https://github.com/Coflnet/SkyBackendForFrontend.git \
     && git clone --depth=1 https://github.com/Coflnet/SkyFilter.git
-ARG SHARED_GOALS_REVISION=0fdf579aac0bcd1e0c6ed4971794b0bb0948f617
+ARG SHARED_GOALS_REVISION=063ac3852ddd414ea6f07494338d0fbef20ee9ad
 RUN git -C /build/SkyBackendForFrontend fetch --depth=1 origin "$SHARED_GOALS_REVISION" \
     && git -C /build/SkyBackendForFrontend checkout --detach FETCH_HEAD
 WORKDIR /build/sky
