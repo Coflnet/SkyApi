@@ -51,7 +51,7 @@ public class AdvisorControllerTests
         config["JWT_SECRET"] = Guid.NewGuid().ToString();
         sessions = new TokenService(config, NullLogger<TokenService>.Instance);
         config["JWT_AUDIENCE"] = "other-app";
-        otherAudience = sessions.CreateToken("premium_plus");
+        otherAudience = sessions.CreateToken(1, "premium_plus");
         config["JWT_AUDIENCE"] = "website";
         var premium = new Mock<PremiumTierService>(null, null);
         premium.Setup(p => p.GetUserOrDefault(It.IsAny<ControllerBase>())).Returns((ControllerBase c) =>
@@ -74,7 +74,7 @@ public class AdvisorControllerTests
         }));
         client = host.GetTestClient();
         client.DefaultRequestHeaders.Add("X-ClientId", "cache-regression-test");
-        client.DefaultRequestHeaders.Add("GoogleToken", sessions.CreateToken("premium_plus"));
+        client.DefaultRequestHeaders.Add("GoogleToken", sessions.CreateToken(1, "premium_plus"));
     }
 
     [TearDown]
@@ -118,7 +118,7 @@ public class AdvisorControllerTests
     {
         client.DefaultRequestHeaders.Remove("GoogleToken");
         if (token != null)
-            client.DefaultRequestHeaders.Add("GoogleToken", token == "other-app" ? otherAudience : sessions.CreateToken(token));
+            client.DefaultRequestHeaders.Add("GoogleToken", token == "other-app" ? otherAudience : sessions.CreateToken(1, token));
         Assert.That((await client.GetAsync(Url)).StatusCode, Is.EqualTo(denied));
         var write = await client.PutAsJsonAsync(Preferences + "/forge" + Player, new { disabled = true });
         Assert.That(write.StatusCode, Is.EqualTo(denied), await write.Content.ReadAsStringAsync());
@@ -183,7 +183,7 @@ public class AdvisorControllerTests
     private void SignIn(string token)
     {
         client.DefaultRequestHeaders.Remove("GoogleToken");
-        client.DefaultRequestHeaders.Add("GoogleToken", sessions.CreateToken(token));
+        client.DefaultRequestHeaders.Add("GoogleToken", sessions.CreateToken(1, token));
     }
 
     [Test]
