@@ -34,12 +34,19 @@ public class GoogletokenServiceTests
         AssertRefused(InMemoryTokenService.TokenWithIds("abc"));
     }
 
+    [Test]
+    public void SessionOfADeletedAccountIsRefused()
+    {
+        AssertRefused(sessions.CreateToken(99, "gone@example.com"), "no longer exists");
+        AssertRefused(InMemoryTokenService.OldToken("gone@example.com"), "no longer exists");
+    }
+
     private GoogletokenService Service() => new(sessions, NullLogger<GoogletokenService>.Instance, null);
 
-    private void AssertRefused(string token)
+    private void AssertRefused(string token, string reason = "clearly belong to one account")
     {
         var error = Assert.ThrowsAsync<CoflnetException>(() => Service().GetUserWithToken(token));
         Assert.That(error.Slug, Is.EqualTo("invalid_token"));
-        Assert.That(error.Message, Does.Contain("clearly belong to one account"));
+        Assert.That(error.Message, Does.Contain(reason));
     }
 }
