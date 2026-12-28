@@ -152,7 +152,7 @@ public class TradeInfoDisplayTests
         data.mods[39].Select(m => m.Value).Should().Contain($"Receive value: {service.FormatNumber(ai)}")
             .And.NotContain(m => m.Contains("way more coins"));
         data.mods.Last().Select(m => m.Value).Should()
-            .Contain($"{McColorCodes.GRAY}Recommend: {McColorCodes.AQUA}{ModDescriptionService.FormatPriceShort(ai * 9 / 10)}")
+            .Contain($"{McColorCodes.GRAY}Recommend: {McColorCodes.AQUA}{service.FormatNumber(ai * 9 / 10)}")
             .And.Contain(AiValueLine(ai, median));
         GetHoverByText(data.mods.Last(), "SkyCofl recommended").Should().Contain("(ai)");
     }
@@ -172,7 +172,7 @@ public class TradeInfoDisplayTests
         new TradeInfoDisplay().Apply(data);
 
         data.mods.Last().Select(m => m.Value).Should()
-            .Contain($"{McColorCodes.GRAY}Recommend: {McColorCodes.AQUA}{ModDescriptionService.FormatPriceShort(27_000_000 + 45_000_000)}")
+            .Contain($"{McColorCodes.GRAY}Recommend: {McColorCodes.AQUA}{service.FormatNumber(27_000_000 + 45_000_000)}")
             .And.Contain(AiValueLine(30_000_000, 20_000_000));
     }
 
@@ -192,7 +192,23 @@ public class TradeInfoDisplayTests
         new TradeInfoDisplay().Apply(data);
 
         data.mods.Last().Select(m => m.Value).Should()
-            .Contain($"{McColorCodes.GRAY}Recommend: {McColorCodes.AQUA}{ModDescriptionService.FormatPriceShort(recommended)}");
+            .Contain($"{McColorCodes.GRAY}Recommend: {McColorCodes.AQUA}{service.FormatNumber(recommended)}");
+    }
+
+    /// <summary>The offer isn't rounded, rounding up would leave less than the fees and 1%.</summary>
+    [TestCase(false, "----------------: 1015590")]
+    [TestCase(true, "§7Recommend: §b1,015,590")]
+    public void RecommendedOfferIsExact(bool disableSuggestions, string expected)
+    {
+        using var service = CreateModService();
+        var data = LowballTrade(service, new() { Fields = [], LowballLbinUndercut = 0, DisableSuggestions = disableSuggestions }, new()
+        {
+            Median = 900_000, Volume = 2, ItemKey = "blade", MedianKey = "blade", SelfLearningEstimatedValue = 1_047_000
+        });
+
+        new TradeInfoDisplay().Apply(data);
+
+        data.mods.Last().Select(m => m.Value).Should().Contain(expected);
     }
 
     /// <summary>Shows the profit at the recommended price and uses the volume when the sell time isn't known.</summary>

@@ -180,10 +180,11 @@ public class TradeInfoDisplay(IConnectionMultiplexer eventsRedis = null) : ICust
             }
         }
         extraInfo.Add(new($"{McColorCodes.GREEN}For lowballing these {receiveCount} items we"));
+        // exact, the short format rounds up and would eat into the fee margin
         if (data.inventory.Settings.DisableSuggestions)
-            extraInfo.Add(new($"{McColorCodes.GRAY}Recommend: {McColorCodes.AQUA}{ModDescriptionService.FormatPriceShort(lowballPrice)}"));
+            extraInfo.Add(new($"{McColorCodes.GRAY}Recommend: {McColorCodes.AQUA}{data.modService.FormatNumber(lowballPrice)}"));
         else
-            extraInfo.Add(new(DescModification.ModType.SUGGEST, 0, $"----------------: " + ModDescriptionService.FormatPriceShort(lowballPrice).ToLower()));
+            extraInfo.Add(new(DescModification.ModType.SUGGEST, 0, $"----------------: {lowballPrice}"));
         var breakdownHover = BuildLowballBreakdownHover(showBreakdown ? itemBreakdown : [], lowballPrice, worstCaseLowballPrice,
             aiReceiveSum, receiveCount, showWorstCase, nonExactPct > 0, showBreakdown);
         extraInfo.Add(new LoreBuilder()
