@@ -22,7 +22,7 @@ public class BazaarInfoTests
     [Test]
     public void SelectCrafts_ExcludesCraftsAbovePurse_RankedByProfit()
     {
-        // profit ~= sellPrice*0.99 - craftCost - 2
+        // profit ~= sellPrice*0.9875 - craftCost - 1
         var crafts = new[]
         {
             Craft("A", craftCost: 100, sellPrice: 200), // profit ~96, affordable
@@ -35,6 +35,12 @@ public class BazaarInfoTests
 
         result.Select(c => c.Craft.ItemId).Should().Equal("C", "A", "D");
     }
+
+    /// <summary>A bazaar sale costs 1.25%, so a margin of 1.1% is a loss.</summary>
+    [Test]
+    public void SelectCrafts_SubtractsBazaarTax()
+        => BazaarInfo.SelectCrafts([Craft("A", 98_900, 100_000), Craft("B", 98_000, 100_000)], BazaarItems, purse: null, skip: 0)
+            .Should().ContainSingle().Which.Profit.Should().Be(749);
 
     /// <summary>With skip=3 the free tier still sees ranks 4-6 among the affordable entries.</summary>
     [Test]

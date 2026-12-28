@@ -8,6 +8,7 @@ using Coflnet.Sky.Bazaar.Flipper.Client.Api;
 using Coflnet.Sky.Bazaar.Flipper.Client.Model;
 using Coflnet.Sky.Commands.MC;
 using Coflnet.Sky.Commands.Shared;
+using Coflnet.Sky.Api.Services.Tasks.Setups;
 using Coflnet.Sky.Crafts.Client.Model;
 using Coflnet.Sky.Api.Services.Mod;
 using Microsoft.Extensions.DependencyInjection;
@@ -41,7 +42,7 @@ public class BazaarInfo : ICustomModifier
     {
         return crafts
                 .Where(c => c.CraftCost > 0 && bazaarItems.Contains(c.ItemId) && c.Type == "crafting")
-                .Select(c => new CraftCandidate(c, c.SellPrice - 1, (long)(c.SellPrice * 0.99 - c.CraftCost - 1)))
+                .Select(c => new CraftCandidate(c, c.SellPrice - 1, (long)(MarketTax.NetBazaar(c.SellPrice) - c.CraftCost - 1)))
                 .Where(c => c.Profit > 0)
                 .Where(c => purse == null || c.Craft.CraftCost <= purse)
                 .OrderByDescending(c => c.Profit)

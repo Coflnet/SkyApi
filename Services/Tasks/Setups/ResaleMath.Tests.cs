@@ -19,17 +19,11 @@ public class ResaleMathTests
     [TestCase(1_000_000d, 990_000)]
     [TestCase(1_000_001d, 1_000_001 - 10_000.01 - 1)]
     [TestCase(10_000_000d, 10_000_000 - 200_000 - 100_000)]
-    [TestCase(100_000_000d, 100_000_000 - 2_000_000 - 1_000_000)]
+    [TestCase(1_005_000d, 1_005_000 - 10_050 - 5_000)]
+    [TestCase(100_000_000d, 100_000_000 - 2_500_000 - 1_000_000)]
     [TestCase(100_000_001d, 100_000_001 - 2_500_000.025 - 1_000_000.01)]
     public void NetAh_AppliesTierBoundaries(double price, double expected)
-        => MarketTax.NetAh(price).Should().BeApproximately(expected, 0.5);
-
-    [Test]
-    public void AhCollectionTax_NeverTakesSellerBelowOneMillion()
-    {
-        MarketTax.AhCollectionTax(1_005_000).Should().BeApproximately(5_000, 0.01);
-        MarketTax.AhCollectionTax(1_000_000).Should().Be(0);
-    }
+        => MarketTax.NetAh(price, new DateTime(2026, 12, 28)).Should().BeApproximately(expected, 0.5);
 
     [Test]
     public void NetBazaar_TakesOnePointTwoFivePercent()
