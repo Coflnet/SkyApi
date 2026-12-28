@@ -196,14 +196,14 @@ public class TradeInfoDisplayTests
     }
 
     /// <summary>The offer isn't rounded, rounding up would leave less than the fees and 1%.</summary>
-    [TestCase(false, "----------------: 1015590")]
-    [TestCase(true, "§7Recommend: §b1,015,590")]
+    [TestCase(false, "----------------: 1009360")]
+    [TestCase(true, "§7Recommend: §b1,009,360")]
     public void RecommendedOfferIsExact(bool disableSuggestions, string expected)
     {
         using var service = CreateModService();
-        var data = LowballTrade(service, new() { Fields = [], LowballLbinUndercut = 0, DisableSuggestions = disableSuggestions }, new()
+        var data = LowballTrade(service, new() { Fields = [], LowballLbinUndercut = 10, DisableSuggestions = disableSuggestions }, new()
         {
-            Median = 900_000, Volume = 2, ItemKey = "blade", MedianKey = "blade", SelfLearningEstimatedValue = 1_047_000
+            Median = 900_000, Volume = 2, ItemKey = "blade", MedianKey = "blade", SelfLearningEstimatedValue = 1_147_000
         });
 
         new TradeInfoDisplay().Apply(data);
