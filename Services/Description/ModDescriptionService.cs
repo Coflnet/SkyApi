@@ -1959,7 +1959,7 @@ public partial class ModDescriptionService : IDisposable
             return;
         }
         var listing = data.itemListings[uid];
-        var sum = listing.Where(l => l.requestingUserIsSeller && l.highest == 0).Sum(l => (FlipInstance.GetFeeRateForStartingBid(l.StartingBid) - 1) * l.StartingBid / 100);
+        var sum = listing.Where(l => l.requestingUserIsSeller && l.highest == 0).Sum(l => FlipInstance.GetListingFeeRate(l.StartingBid) * l.StartingBid / 100);
         var latest = listing.Where(l => l.requestingUserIsSeller && l.highest == 0).OrderByDescending(l => l.start).Select(l => l.start).FirstOrDefault();
         var formated = latest == default ? "never" : $"{FormatTime(DateTime.UtcNow - latest)} ago";
         builder.Append($"{McColorCodes.GRAY}Spent on listing: {McColorCodes.YELLOW}{FormatPriceShort(sum)}{McColorCodes.GRAY} Last attempt {McColorCodes.BLUE}{formated}");
@@ -1970,7 +1970,7 @@ public partial class ModDescriptionService : IDisposable
         var listPrice = ListPriceRecommend.Baseline(price).price;
         if (listPrice <= 0 || price.ItemKey == null)
             return; // no price or only a bazaar price, which comes without a key
-        builder.Append($"{McColorCodes.GRAY}Est. listing fee: {McColorCodes.YELLOW}{FormatPriceShort(listPrice * MarketTax.AhCreationRate(listPrice))}");
+        builder.Append($"{McColorCodes.GRAY}Est. listing fee: {McColorCodes.YELLOW}{FormatPriceShort(listPrice * FlipInstance.GetListingFeeRate(listPrice) / 100)}");
     }
 
     private void AddGemValue(SaveAuction auction, StringBuilder builder, DataContainer data)

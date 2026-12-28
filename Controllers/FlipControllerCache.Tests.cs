@@ -83,8 +83,8 @@ public class FlipControllerCacheTests
         {
             ["PET_OCELOT_COMMON_0"] = 100,
             ["PET_OCELOT_COMMON_100"] = 10_000,
-            ["PET_SHEEP_LEGENDARY_0"] = 990_000,
-            ["PET_SHEEP_LEGENDARY_100"] = 1_069_300,
+            ["PET_SHEEP_LEGENDARY_0"] = 890_000, // below 1M, where Derpy does not raise the fee
+            ["PET_SHEEP_LEGENDARY_100"] = 969_300,
             // biggest foraging gain, but none is listed
             ["PET_MONKEY_LEGENDARY_0"] = 1_000,
             ["PET_MONKEY_LEGENDARY_100"] = 5_000_000,
@@ -105,7 +105,7 @@ public class FlipControllerCacheTests
         }, new()
         {
             ["PET_OCELOT_COMMON"] = (0x123456789abcdef0, 100),
-            ["PET_SHEEP_LEGENDARY"] = (0x0fedcba987654321, 1_000_000),
+            ["PET_SHEEP_LEGENDARY"] = (0x0fedcba987654321, 900_000),
             ["PET_GIRAFFE_COMMON"] = (0x1111111111111111, 150),
             ["PET_GOLDEN_DRAGON_LEGENDARY"] = (0x2222222222222222, 500_000_000),
             ["PET_OWL_LEGENDARY"] = (0x3333333333333333, 2_000),
@@ -134,7 +134,7 @@ public class FlipControllerCacheTests
                 CoinsPerExp: flip.Value<double>("coinsPerExp")));
             Assert.That(flips, Is.EqualTo(new[]
             {
-                ("PET_SHEEP", "ALCHEMY", "fedcba9876544321", 1_000_000L, 69_300L, 6_930L, 10d),
+                ("PET_SHEEP", "ALCHEMY", "fedcba9876544321", 900_000L, 69_300L, 6_930L, 10d),
                 ("PET_OCELOT", "FORAGING", "123456789abc4def0", 100L, 9_900L, 4_950L, 2d),
                 ("PET_OWL", "TAMING", "33333333333343333", 2_000L, 6_930L, 6_930L, 1d),
                 ("PET_SQUID", "FISHING", "44444444444444444", 1_000L, 3_000L, 0L, 0d)
@@ -147,8 +147,8 @@ public class FlipControllerCacheTests
                 ProfitPerDay: flip.Value<long>("profitPerDay")));
             Assert.That(trainings, Is.EqualTo(new[]
             {
-                // gains 47_914 after the auction fee
-                ("PET_SHEEP", "Ultra", 0.00462, 12_705L, 7_620_995L),
+                // gains 59_607 after the auction fee
+                ("PET_SHEEP", "Ultra", 0.00462, 12_705L, 10_151_948L),
                 // gains 9_800 after the fee, the slower and cheaper training leaves more per day
                 ("PET_OCELOT", "Light", 0.0198, 3_960L, 294_949L),
                 // the owl can not be trained
