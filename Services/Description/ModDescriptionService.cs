@@ -517,7 +517,8 @@ public partial class ModDescriptionService : IDisposable
     /// <returns></returns>
     public async Task<IEnumerable<IEnumerable<DescModification>>> GetModifications(InventoryDataWithSettings inventory, string mcName, string sessionId)
     {
-        ValidateLoreLayout(inventory.Settings?.Fields);
+        if (!IsValidLoreLayout(inventory.Settings?.Fields))
+            throw new CoflnetException("invalid_lore_layout", $"Lore layouts support up to {MaxLoreFields} lines and {MaxLoreFields} fields in total, with an array of fields for each line");
         using var activity = ActivitySource.StartActivity("description.modifications", ActivityKind.Internal);
         activity?.SetTag("description.chest_name", inventory.ChestName?.Truncate(MaxChestNameTagLength));
         if (mcName == "23jxhnny")
@@ -548,7 +549,7 @@ public partial class ModDescriptionService : IDisposable
                 result[highlight.SlotId] = [.. result[highlight.SlotId], new(DescModification.ModType.HIGHLIGHT, 0, highlight.HexColor)];
             }
         }
-        catch (Exception e) when (e is not CoflnetException { Slug: "invalid_lore_layout" })
+        catch (Exception e)
         {
             activity?.SetStatus(ActivityStatusCode.Error, e.Message);
             logger.LogError(e, "failed to compute descriptions");
@@ -559,25 +560,16 @@ public partial class ModDescriptionService : IDisposable
 
     private const int MaxLoreFields = 64;
 
-    private static void ValidateLoreLayout(List<List<DescriptionField>>? fields)
-    {
-        if (fields == null)
-            return;
+    private static bool IsValidLoreLayout(List<List<DescriptionField>>? fields) =>
+        fields == null || (fields.Count <= MaxLoreFields &&
+            fields.Sum(line => line?.Count ?? MaxLoreFields + 1L) <= MaxLoreFields);
 
-        // Bound both the outer loop and the total number of fields rendered per item.
-        if (fields.Count > MaxLoreFields ||
-            fields.Sum(line => line == null ? MaxLoreFields + 1L : line.Count) > MaxLoreFields)
-            throw new CoflnetException("invalid_lore_layout", $"Lore layouts support up to {MaxLoreFields} lines and {MaxLoreFields} fields in total, with an array of fields for each line");
-    }
-
-    /// <summary>
-    /// Saved layouts can exceed the limit, rejecting them would hide all lore from the user so the excess is cut off instead
-    /// </summary>
     private static DescriptionSetting TrimLoreLayout(DescriptionSetting settings)
     {
         var fields = settings.Fields;
-        if (fields == null || (fields.Count <= MaxLoreFields && fields.All(line => line != null) && fields.Sum(line => line.Count) <= MaxLoreFields))
+        if (IsValidLoreLayout(fields))
             return settings;
+
         var remaining = MaxLoreFields;
         var trimmed = new List<List<DescriptionField>>();
         foreach (var line in fields.Take(MaxLoreFields))
@@ -586,10 +578,9 @@ public partial class ModDescriptionService : IDisposable
             remaining -= kept.Count;
             trimmed.Add(kept);
         }
-        // the settings object is cached, don't modify it
-        var copy = JsonConvert.DeserializeObject<DescriptionSetting>(JsonConvert.SerializeObject(settings))!;
-        copy.Fields = trimmed;
-        return copy;
+        // SkyApi never saves these settings. Replace the list so concurrent readers see a complete layout.
+        settings.Fields = trimmed;
+        return settings;
     }
 
     private static void ApplyCustomSettings(InventoryDataWithSettings inventory, List<List<DescModification>> result)

@@ -692,7 +692,7 @@ public class ModDescriptionServiceTests
     }
 
     [Test]
-    public async Task OversizedSavedLoreLayoutIsTrimmedInsteadOfRejected()
+    public async Task OversizedSavedLoreLayoutIsTrimmedOnce()
     {
         SetupSignedOutUser();
         var saved = new DescriptionSetting
@@ -704,9 +704,27 @@ public class ModDescriptionServiceTests
 
         var inventory = await RequestAsSignedOut();
 
-        inventory.Settings.Fields.Select(line => line.Count).Should().Equal(40, 24);
+        var trimmed = inventory.Settings.Fields;
+        trimmed.Select(line => line.Count).Should().Equal(40, 24);
         inventory.Settings.Disabled.Should().BeTrue();
-        saved.Fields[1].Should().HaveCount(40);
+        Assert.That(inventory.Settings, Is.SameAs(saved));
+
+        var second = await RequestAsSignedOut();
+        Assert.That(second.Settings.Fields, Is.SameAs(trimmed));
+    }
+
+    [TestCase(1, 1)]
+    [TestCase(65, 64)]
+    public async Task SavedNullLoreLinesBecomeEmptyWithinLineLimit(int lines, int expectedLines)
+    {
+        SetupSignedOutUser();
+        var saved = new DescriptionSetting { Fields = Enumerable.Repeat<List<DescriptionField>>(null, lines).ToList(), Disabled = true };
+        instanceClient.Setup(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(InstanceSettingsResult.Found(saved));
+
+        var inventory = await RequestAsSignedOut();
+
+        inventory.Settings.Fields.Should().HaveCount(expectedLines).And.OnlyContain(line => line.Count == 0);
+        Assert.That(inventory.Settings, Is.SameAs(saved));
     }
 
     private void SetupBinding(string key, string json) =>
