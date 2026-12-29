@@ -54,10 +54,8 @@ public class GoogletokenService
             throw new CoflnetException("invalid_token", "Invalid or expired OAuth access token");
         }
         // high security mode is currently requiring a google login
-        if (!highSecurity && tokenService.TryGetEmailFromToken(token, out var email))
-        {
-            return await UserService.Instance.GetUserByEmail(email);
-        }
+        if (!highSecurity && tokenService.TryGetSession(token, out var session))
+            return await tokenService.GetSessionUser(session);
         var tokenData = await ValidateToken(token);
         if (tokenData.EmailVerified != true || string.IsNullOrWhiteSpace(tokenData.Email))
             throw new CoflnetException("invalid_token", "Sign in with a Google account that has a verified email address.");
