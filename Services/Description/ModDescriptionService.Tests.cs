@@ -723,6 +723,42 @@ public class ModDescriptionServiceTests
         instanceClient.Verify(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>()), Times.Once);
     }
 
+    [Test]
+    public async Task OversizedSavedLoreLayoutIsTrimmedOnce()
+    {
+        SetupSignedOutUser();
+        var saved = new DescriptionSetting
+        {
+            Fields = [Enumerable.Repeat(DescriptionField.TAG, 40).ToList(), Enumerable.Repeat(DescriptionField.LBIN, 40).ToList()],
+            Disabled = true
+        };
+        instanceClient.Setup(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(InstanceSettingsResult.Found(saved));
+
+        var inventory = await RequestAsSignedOut();
+
+        var trimmed = inventory.Settings.Fields;
+        trimmed.Select(line => line.Count).Should().Equal(40, 24);
+        inventory.Settings.Disabled.Should().BeTrue();
+        Assert.That(inventory.Settings, Is.SameAs(saved));
+
+        var second = await RequestAsSignedOut();
+        Assert.That(second.Settings.Fields, Is.SameAs(trimmed));
+    }
+
+    [TestCase(1, 1)]
+    [TestCase(65, 64)]
+    public async Task SavedNullLoreLinesBecomeEmptyWithinLineLimit(int lines, int expectedLines)
+    {
+        SetupSignedOutUser();
+        var saved = new DescriptionSetting { Fields = Enumerable.Repeat<List<DescriptionField>>(null, lines).ToList(), Disabled = true };
+        instanceClient.Setup(c => c.GetDescription(It.IsAny<string>(), It.IsAny<CancellationToken>())).ReturnsAsync(InstanceSettingsResult.Found(saved));
+
+        var inventory = await RequestAsSignedOut();
+
+        inventory.Settings.Fields.Should().HaveCount(expectedLines).And.OnlyContain(line => line.Count == 0);
+        Assert.That(inventory.Settings, Is.SameAs(saved));
+    }
+
     private void SetupBinding(string key, string json) =>
         settingsApi.Setup(api => api.GetSettingWithHttpInfoAsync(It.IsAny<string>(), key, It.IsAny<int>(), It.IsAny<CancellationToken>()))
             .ReturnsAsync(new Coflnet.Sky.Settings.Client.Client.ApiResponse<string>(System.Net.HttpStatusCode.OK, json));
