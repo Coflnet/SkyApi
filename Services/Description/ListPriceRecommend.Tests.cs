@@ -235,6 +235,7 @@ public class ListPriceRecommendTests
     {
         var settings = new DescriptionSetting { Fields = new() };
         Coflnet.Sky.Api.Services.ModDescriptionService.NeedsAiValues(settings, new ICustomModifier[] { new ListPriceRecommend() }).Should().BeTrue();
+        Coflnet.Sky.Api.Services.ModDescriptionService.NeedsAiValues(settings, new ICustomModifier[] { new TradeInfoDisplay() }).Should().BeTrue();
         Coflnet.Sky.Api.Services.ModDescriptionService.NeedsAiValues(settings, new ICustomModifier[0]).Should().BeFalse();
     }
 

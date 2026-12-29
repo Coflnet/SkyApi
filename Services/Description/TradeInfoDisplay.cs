@@ -32,11 +32,14 @@ public class TradeInfoDisplay(IConnectionMultiplexer eventsRedis = null) : ICust
         var lowballPrice = 0L;
         var worstCaseLowballPrice = 0L;
         long aiReceiveSum = 0L;
+        long? aiMedianSum = 0L; // null once an AI priced item has no median
         var settings = data.inventory.Settings;
         var showBreakdown = !settings.LowballHideBreakdown;
         var showWorstCase = !settings.LowballHideWorstCase;
         var nonExactPct = (int)settings.LowballNonExactExtraPct;
         var worstCasePct = (int)settings.LowballWorstCaseExtraPct;
+        // the median undercut is 0 by default, an lbin undercut of 100 only switches the lbin off
+        var aiUndercut = Math.Max(settings.LowballMedUndercut, settings.LowballLbinUndercut < 100 ? settings.LowballLbinUndercut : (byte)0);
         var itemBreakdown = new List<LowballItemBreakdown>();
         foreach (var sniperPrice in data.PriceEst)
         {
@@ -46,13 +49,15 @@ public class TradeInfoDisplay(IConnectionMultiplexer eventsRedis = null) : ICust
             var column = i % 9;
             long value = 0;
             var item = data.Items[i];
+            var aiVal = (long)(sniperPrice?.SelfLearningEstimatedValue ?? 0);
+            var sniperValue = aiVal > 0 ? aiVal : sniperPrice?.Median ?? 0;
             if (item?.ItemName is { } name && name.EndsWith(CoinSuffix, StringComparison.Ordinal))
             {
                 value = ParseCoinAmount(Regex.Replace(name[..^CoinSuffix.Length], "§.", string.Empty));
             }
-            else if (sniperPrice != null && sniperPrice.Median != 0)
+            else if (sniperValue != 0)
             {
-                value = sniperPrice.Median;
+                value = sniperValue;
             }
             else if (item?.Tag != null && (data.bazaarPrices?.TryGetValue(item.Tag, out var price) ?? false))
             {
@@ -61,7 +66,7 @@ public class TradeInfoDisplay(IConnectionMultiplexer eventsRedis = null) : ICust
             if (column < 4)
             {
                 sendSum += value;
-                if (sniperPrice?.Median > 0)
+                if (sniperValue > 0)
                     likelyLowballing = false;
             }
             else if (column > 4)
@@ -70,15 +75,24 @@ public class TradeInfoDisplay(IConnectionMultiplexer eventsRedis = null) : ICust
                 if (value > 0)
                     receiveCount++;
                 var volume = sniperPrice?.Volume ?? 0;
-                var aiVal = (long)(sniperPrice?.SelfLearningEstimatedValue ?? 0);
                 aiReceiveSum += aiVal;
-                var medianEstimate = GetAdjustedValueBreakdown(settings.LowballMedUndercut, sniperPrice?.Median ?? 0, volume,
-                    IsExactMatch(sniperPrice?.MedianKey, sniperPrice?.ItemKey), nonExactPct, showWorstCase ? worstCasePct : 0);
-                var lbinEstimate = GetAdjustedValueBreakdown(settings.LowballLbinUndercut, sniperPrice?.Lbin?.Price ?? 0, volume,
-                    IsExactMatch(sniperPrice?.LbinKey, sniperPrice?.ItemKey), nonExactPct, showWorstCase ? worstCasePct : 0);
+                var isBazaar = IsBazaar(data, i);
+                AdjustedValueEstimate Adjust(short undercut, long input, bool exact) => GetAdjustedValueBreakdown(
+                    undercut, input, volume, exact, nonExactPct, showWorstCase ? worstCasePct : 0, isBazaar);
+                var medianEstimate = Adjust(settings.LowballMedUndercut, sniperPrice?.Median ?? 0,
+                    IsExactMatch(sniperPrice?.MedianKey, sniperPrice?.ItemKey));
+                var lbinEstimate = Adjust(settings.LowballLbinUndercut, sniperPrice?.Lbin?.Price ?? 0,
+                    IsExactMatch(sniperPrice?.LbinKey, sniperPrice?.ItemKey));
 
-                var useLbin = lbinEstimate.Recommended > 0 && (medianEstimate.Recommended == 0 || lbinEstimate.Recommended < medianEstimate.Recommended);
+                var useLbin = lbinEstimate.Recommended > 0 && (medianEstimate.InputValue == 0 || lbinEstimate.Recommended < medianEstimate.Recommended);
+                var source = useLbin ? "lbin" : "median";
                 var selectedEstimate = useLbin ? lbinEstimate : medianEstimate;
+                // the model values the item itself, so no non-exact penalty and no cap by median or lbin
+                if (aiVal > 0)
+                {
+                    (source, selectedEstimate) = ("ai", Adjust(aiUndercut, aiVal, true));
+                    aiMedianSum += medianEstimate.InputValue > 0 ? medianEstimate.InputValue : null;
+                }
                 lowballPrice += selectedEstimate.Recommended;
                 worstCaseLowballPrice += selectedEstimate.WorstCase;
 
@@ -90,8 +104,9 @@ public class TradeInfoDisplay(IConnectionMultiplexer eventsRedis = null) : ICust
                         volume,
                         medianEstimate,
                         lbinEstimate,
-                        useLbin ? "lbin" : "median",
-                        aiVal));
+                        source,
+                        aiVal,
+                        selectedEstimate));
                 }
             }
         }
@@ -165,19 +180,22 @@ public class TradeInfoDisplay(IConnectionMultiplexer eventsRedis = null) : ICust
             }
         }
         extraInfo.Add(new($"{McColorCodes.GREEN}For lowballing these {receiveCount} items we"));
+        // exact, the short format rounds up and would eat into the fee margin
         if (data.inventory.Settings.DisableSuggestions)
-            extraInfo.Add(new($"{McColorCodes.GRAY}Recommend: {McColorCodes.AQUA}{ModDescriptionService.FormatPriceShort(lowballPrice)}"));
+            extraInfo.Add(new($"{McColorCodes.GRAY}Recommend: {McColorCodes.AQUA}{data.modService.FormatNumber(lowballPrice)}"));
         else
-            extraInfo.Add(new(DescModification.ModType.SUGGEST, 0, $"----------------: " + ModDescriptionService.FormatPriceShort(lowballPrice).ToLower()));
+            extraInfo.Add(new(DescModification.ModType.SUGGEST, 0, $"----------------: {lowballPrice}"));
         var breakdownHover = BuildLowballBreakdownHover(showBreakdown ? itemBreakdown : [], lowballPrice, worstCaseLowballPrice,
             aiReceiveSum, receiveCount, showWorstCase, nonExactPct > 0, showBreakdown);
         extraInfo.Add(new LoreBuilder()
             .AddText($"{McColorCodes.GRAY}SkyCofl recommended", breakdownHover, "/cofl set")
             .BuildLine());
+        if (aiReceiveSum > 0)
+            extraInfo.Add(new($"{McColorCodes.GRAY}AI value: {McColorCodes.AQUA}{ModDescriptionService.FormatPriceShort(aiReceiveSum)}"
+                + $"{McColorCodes.GRAY} | median {McColorCodes.WHITE}{(aiMedianSum is { } median ? ModDescriptionService.FormatPriceShort(median) : "unknown")}"));
         if (lowballPrice > 0)
         {
-            var profit = itemBreakdown.Sum(b => data.bazaarPrices?.ContainsKey(
-                data.auctionRepresent?[b.Slot].auction?.Tag ?? data.Items[b.Slot]?.Tag ?? "") == true
+            var profit = itemBreakdown.Sum(b => IsBazaar(data, b.Slot)
                 ? (long)MarketTax.NetBazaar(b.Selected.InputValue) - b.Selected.Recommended
                 : FlipInstance.ProfitAfterFees(b.Selected.InputValue, b.Selected.Recommended));
             // the slowest item decides, Max skips the ones with unknown time
@@ -199,7 +217,8 @@ public class TradeInfoDisplay(IConnectionMultiplexer eventsRedis = null) : ICust
             extraInfo.Add(new LoreBuilder()
                 .AddText($"{McColorCodes.GRAY}Undercut: med {medSetting}% / lbin {lbinSetting}%",
                     $"{McColorCodes.GRAY}Median undercut: {medSetting}%\n"
-                  + $"{McColorCodes.GRAY}LBIN undercut: {lbinSetting}%\n\n"
+                  + $"{McColorCodes.GRAY}LBIN undercut: {lbinSetting}%\n"
+                  + $"{McColorCodes.GRAY}AI undercut: {aiUndercut}%\n\n"
                   + $"{McColorCodes.GRAY}Adjust with:\n"
                   + $"{McColorCodes.GRAY}/cofl set medUndercut <value>\n"
                   + $"{McColorCodes.GRAY}/cofl set lbinUndercut <value>", "/cofl set").BuildLine());
@@ -241,6 +260,9 @@ public class TradeInfoDisplay(IConnectionMultiplexer eventsRedis = null) : ICust
                       + $"{McColorCodes.GRAY}To disable this display", "/cofl buy").BuildLine());
         }
     }
+
+    private static bool IsBazaar(DataContainer data, int slot) => data.bazaarPrices?.ContainsKey(
+        data.auctionRepresent?[slot].auction?.Tag ?? data.Items[slot]?.Tag ?? "") == true;
 
     private void LogRecommendation(DataContainer data, List<LowballItemBreakdown> items, long price)
     {
@@ -292,8 +314,6 @@ public class TradeInfoDisplay(IConnectionMultiplexer eventsRedis = null) : ICust
         if (itemBreakdown.Any(b => !b.Selected.ExactMatch))
         {
             hover.AppendLine($"{McColorCodes.DARK_GRAY}Some prices use similar items. Check their modifiers.");
-            if (aiReceiveSum == 0)
-                hover.AppendLine($"{McColorCodes.DARK_GRAY}Enable AI estimate: /cofl lore add AiEstimate");
         }
         hover.AppendLine();
 
@@ -318,8 +338,8 @@ public class TradeInfoDisplay(IConnectionMultiplexer eventsRedis = null) : ICust
             hover.AppendLine($"{McColorCodes.GRAY}  lbin {ModDescriptionService.FormatPriceShort(bd.Lbin.InputValue)}->{ModDescriptionService.FormatPriceShort(bd.Lbin.Recommended)} ({bd.Lbin.AppliedUndercut}%)");
             if (showWorstCase && chosen.WorstCase < chosen.Recommended)
                 hover.AppendLine($"{McColorCodes.GRAY}  worst {McColorCodes.YELLOW}{ModDescriptionService.FormatPriceShort(chosen.WorstCase)}");
-            if (bd.AiEstimate > 0)
-                hover.AppendLine($"{McColorCodes.GRAY}  AI    {McColorCodes.AQUA}{ModDescriptionService.FormatPriceShort(bd.AiEstimate)}");
+            if (bd.SelectedSource == "ai")
+                hover.AppendLine($"{McColorCodes.GRAY}  AI    {McColorCodes.AQUA}{ModDescriptionService.FormatPriceShort(chosen.InputValue)}->{ModDescriptionService.FormatPriceShort(chosen.Recommended)} ({chosen.AppliedUndercut}%)");
             hover.AppendLine();
         }
 
@@ -327,12 +347,13 @@ public class TradeInfoDisplay(IConnectionMultiplexer eventsRedis = null) : ICust
             hover.AppendLine($"{McColorCodes.GRAY}...and {itemBreakdown.Count - 6} more items");
 
         hover.AppendLine($"{McColorCodes.DARK_GRAY}Low vol (+3/+2%), price band (+/-2/3%), non-exact (+{(nonExactPenaltyEnabled ? "custom" : "0")}%)");
+        hover.AppendLine($"{McColorCodes.DARK_GRAY}Auction items: undercut at least AH fees + 1%");
         return hover.ToString().TrimEnd();
     }
 
     private static AdjustedValueEstimate GetAdjustedValueBreakdown(
         short underCutPercentage, long medLowballValue, float volume,
-        bool exactMatch, int nonExactPct, int worstCaseExtraPct)
+        bool exactMatch, int nonExactPct, int worstCaseExtraPct, bool isBazaar)
     {
         var appliedUndercut = (int)underCutPercentage;
         var valueBandAdjustment = 0;
@@ -363,12 +384,15 @@ public class TradeInfoDisplay(IConnectionMultiplexer eventsRedis = null) : ICust
             volumeAdjustment += 2;
         }
         var nonExactAdjustment = (!exactMatch && nonExactPct > 0) ? nonExactPct : 0;
-        appliedUndercut = Math.Max(0, appliedUndercut + nonExactAdjustment);
+        // auction items keep a margin over the fees paid when reselling
+        var minUndercut = isBazaar || medLowballValue <= 0 ? 0
+            : (int)Math.Ceiling(FlipInstance.GetFeeRateForStartingBid(medLowballValue) + 1);
+        appliedUndercut = Math.Min(100, Math.Max(minUndercut, appliedUndercut + nonExactAdjustment));
 
         var recommended = medLowballValue <= 0 ? 0L : (long)(medLowballValue * (100 - appliedUndercut) / 100.0);
         // worst-case: simulate volume dropping below 0.4 threshold when currently above it
         var worstCaseUndercut = appliedUndercut + (volume > 0.4f && worstCaseExtraPct > 0 ? worstCaseExtraPct : 0);
-        var worstCase = medLowballValue <= 0 ? 0L : (long)(medLowballValue * (100 - worstCaseUndercut) / 100.0);
+        var worstCase = medLowballValue <= 0 ? 0L : (long)(medLowballValue * (100 - Math.Min(100, worstCaseUndercut)) / 100.0);
 
         return new AdjustedValueEstimate(medLowballValue, recommended, worstCase, exactMatch, appliedUndercut,
             valueBandAdjustment, volumeAdjustment, nonExactAdjustment);
@@ -442,8 +466,6 @@ public class TradeInfoDisplay(IConnectionMultiplexer eventsRedis = null) : ICust
         AdjustedValueEstimate Median,
         AdjustedValueEstimate Lbin,
         string SelectedSource,
-        long AiEstimate)
-    {
-        public AdjustedValueEstimate Selected => SelectedSource == "lbin" ? Lbin : Median;
-    }
+        long AiEstimate,
+        AdjustedValueEstimate Selected);
 }

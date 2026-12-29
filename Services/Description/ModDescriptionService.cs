@@ -193,7 +193,7 @@ public partial class ModDescriptionService : IDisposable
     {
         return UsesField(settings, DescriptionField.AiEstimate)
             || UsesField(settings, DescriptionField.EstimatedAhFee)
-            || modifiers.Any(m => m is ListPriceRecommend);
+            || modifiers.Any(m => m is ListPriceRecommend or TradeInfoDisplay);
     }
 
     /// <summary>If the field is part of the layout or a placeholder in the custom format.</summary>
@@ -534,7 +534,8 @@ public partial class ModDescriptionService : IDisposable
     /// <returns></returns>
     public async Task<IEnumerable<IEnumerable<DescModification>>> GetModifications(InventoryDataWithSettings inventory, string mcName, string sessionId)
     {
-        ValidateLoreLayout(inventory.Settings?.Fields);
+        if (!IsValidLoreLayout(inventory.Settings?.Fields))
+            throw new CoflnetException("invalid_lore_layout", $"Lore layouts support up to {MaxLoreFields} lines and {MaxLoreFields} fields in total, with an array of fields for each line");
         using var activity = ActivitySource.StartActivity("description.modifications", ActivityKind.Internal);
         activity?.SetTag("description.chest_name", inventory.ChestName?.Truncate(MaxChestNameTagLength));
         if (mcName == "23jxhnny")
@@ -565,7 +566,7 @@ public partial class ModDescriptionService : IDisposable
                 result[highlight.SlotId] = [.. result[highlight.SlotId], new(DescModification.ModType.HIGHLIGHT, 0, highlight.HexColor)];
             }
         }
-        catch (Exception e) when (e is not CoflnetException { Slug: "invalid_lore_layout" })
+        catch (Exception e)
         {
             activity?.SetStatus(ActivityStatusCode.Error, e.Message);
             logger.LogError(e, "failed to compute descriptions");
@@ -576,15 +577,27 @@ public partial class ModDescriptionService : IDisposable
 
     private const int MaxLoreFields = 64;
 
-    private static void ValidateLoreLayout(List<List<DescriptionField>>? fields)
-    {
-        if (fields == null)
-            return;
+    private static bool IsValidLoreLayout(List<List<DescriptionField>>? fields) =>
+        fields == null || (fields.Count <= MaxLoreFields &&
+            fields.Sum(line => line?.Count ?? MaxLoreFields + 1L) <= MaxLoreFields);
 
-        // Bound both the outer loop and the total number of fields rendered per item.
-        if (fields.Count > MaxLoreFields ||
-            fields.Sum(line => line == null ? MaxLoreFields + 1L : line.Count) > MaxLoreFields)
-            throw new CoflnetException("invalid_lore_layout", $"Lore layouts support up to {MaxLoreFields} lines and {MaxLoreFields} fields in total, with an array of fields for each line");
+    private static DescriptionSetting TrimLoreLayout(DescriptionSetting settings)
+    {
+        var fields = settings.Fields;
+        if (IsValidLoreLayout(fields))
+            return settings;
+
+        var remaining = MaxLoreFields;
+        var trimmed = new List<List<DescriptionField>>();
+        foreach (var line in fields.Take(MaxLoreFields))
+        {
+            var kept = line?.Take(remaining).ToList() ?? [];
+            remaining -= kept.Count;
+            trimmed.Add(kept);
+        }
+        // SkyApi never saves these settings. Replace the list so concurrent readers see a complete layout.
+        settings.Fields = trimmed;
+        return settings;
     }
 
     private static void ApplyCustomSettings(InventoryDataWithSettings inventory, List<List<DescModification>> result)
@@ -691,8 +704,7 @@ public partial class ModDescriptionService : IDisposable
         var (userSettings, userInfoTask, boundUserId, lateUserId) = await GetSettingForConid(mcName, sessionId, inventory.Settings);
         if (inventory.Settings?.Fields == null)
         {
-            inventory.Settings = userSettings ?? DescriptionSetting.Default;
-            ValidateLoreLayout(inventory.Settings.Fields);
+            inventory.Settings = TrimLoreLayout(userSettings ?? DescriptionSetting.Default);
         }
         var pricesTask = inventory.Settings.Disabled ? null
             : GetPrices(auctionRepresent.Select(a => a.auction), NeedsAiValues(inventory.Settings, matchingModifiers.Select(m => m.Modifier)));
@@ -1959,7 +1971,7 @@ public partial class ModDescriptionService : IDisposable
             return;
         }
         var listing = data.itemListings[uid];
-        var sum = listing.Where(l => l.requestingUserIsSeller && l.highest == 0).Sum(l => (FlipInstance.GetFeeRateForStartingBid(l.StartingBid) - 1) * l.StartingBid / 100);
+        var sum = listing.Where(l => l.requestingUserIsSeller && l.highest == 0).Sum(l => FlipInstance.GetListingFeeRate(l.StartingBid) * l.StartingBid / 100);
         var latest = listing.Where(l => l.requestingUserIsSeller && l.highest == 0).OrderByDescending(l => l.start).Select(l => l.start).FirstOrDefault();
         var formated = latest == default ? "never" : $"{FormatTime(DateTime.UtcNow - latest)} ago";
         builder.Append($"{McColorCodes.GRAY}Spent on listing: {McColorCodes.YELLOW}{FormatPriceShort(sum)}{McColorCodes.GRAY} Last attempt {McColorCodes.BLUE}{formated}");
@@ -1970,7 +1982,7 @@ public partial class ModDescriptionService : IDisposable
         var listPrice = ListPriceRecommend.Baseline(price).price;
         if (listPrice <= 0 || price.ItemKey == null)
             return; // no price or only a bazaar price, which comes without a key
-        builder.Append($"{McColorCodes.GRAY}Est. listing fee: {McColorCodes.YELLOW}{FormatPriceShort(listPrice * MarketTax.AhCreationRate(listPrice))}");
+        builder.Append($"{McColorCodes.GRAY}Est. listing fee: {McColorCodes.YELLOW}{FormatPriceShort(listPrice * FlipInstance.GetListingFeeRate(listPrice) / 100)}");
     }
 
     private void AddGemValue(SaveAuction auction, StringBuilder builder, DataContainer data)

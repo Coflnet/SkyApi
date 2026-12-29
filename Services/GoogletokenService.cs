@@ -55,10 +55,7 @@ public class GoogletokenService
         }
         // high security mode is currently requiring a google login
         if (!highSecurity && tokenService.TryGetSession(token, out var session))
-        {
-            return await tokenService.GetSessionUser(session)
-                ?? throw new CoflnetException("invalid_token", "The account of this login no longer exists, please sign in again");
-        }
+            return await tokenService.GetSessionUser(session);
         var tokenData = await ValidateToken(token);
         if (tokenData.EmailVerified != true || string.IsNullOrWhiteSpace(tokenData.Email))
             throw new CoflnetException("invalid_token", "Sign in with a Google account that has a verified email address.");
