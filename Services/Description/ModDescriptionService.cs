@@ -193,7 +193,7 @@ public partial class ModDescriptionService : IDisposable
     {
         return UsesField(settings, DescriptionField.AiEstimate)
             || UsesField(settings, DescriptionField.EstimatedAhFee)
-            || modifiers.Any(m => m is ListPriceRecommend);
+            || modifiers.Any(m => m is ListPriceRecommend or TradeInfoDisplay);
     }
 
     /// <summary>If the field is part of the layout or a placeholder in the custom format.</summary>

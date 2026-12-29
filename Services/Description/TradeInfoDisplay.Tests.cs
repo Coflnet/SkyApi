@@ -96,14 +96,20 @@ public class TradeInfoDisplayTests
         quote.GetProperty("LbinAuctionId").GetInt64().Should().Be(42);
     }
 
-    /// <summary>Keep the original reference as a ceiling after combining price, volume and match adjustments.</summary>
-    [TestCase(151_000_000L, 180_000_000L, 20f, true, 10, "median", 0, 151_000_000L)]
-    [TestCase(1_500_000_000L, 1_200_000_000L, 2f, true, 0, "lbin", 0, 1_200_000_000L)]
-    [TestCase(150_000_000L, 0L, 1f, false, 10, "median", 3, 145_500_000L)]
-    [TestCase(133_262_657L, 72_000_000L, 0.216049f, false, 10, "lbin", 17, 59_760_000L)]
+    /// <summary>Combines price, volume and match adjustments but always keeps the auction fees and 1% as margin.</summary>
+    [TestCase(151_000_000L, 180_000_000L, 20f, true, 10, "median", 0, 5)]
+    [TestCase(50_000_000L, 0L, 20f, true, 10, "median", 0, 4)]
+    [TestCase(5_000_000L, 0L, 20f, true, 10, "median", 2, 3)]
+    [TestCase(1_500_000_000L, 1_200_000_000L, 2f, true, 0, "lbin", 0, 5)]
+    [TestCase(150_000_000L, 0L, 1f, false, 10, "median", 3, 5)]
+    [TestCase(133_262_657L, 72_000_000L, 0.216049f, false, 10, "lbin", 17, 4)]
     public void LowballDiscountCombinesAdjustmentsWithoutExceedingReference(
-        long median, long lbin, float volume, bool exact, byte lbinDiscount, string source, int undercut, long expected)
+        long median, long lbin, float volume, bool exact, byte lbinDiscount, string source, int discount, int feeMargin)
     {
+        var reference = source == "lbin" ? lbin : median;
+        var derpyFee = (int)FlipInstance.GetFeeRateForStartingBid(5_000_000) - 2;
+        var undercut = Math.Max(discount, feeMargin + derpyFee);
+        var expected = reference * (100 - undercut) / 100;
         using var service = CreateModService();
         var logger = new Mock<ILogger<ModDescriptionService>>();
         service.logger = logger.Object;
@@ -125,6 +131,84 @@ public class TradeInfoDisplayTests
         quote.GetProperty("Recommended").GetInt64().Should().Be(expected);
         GetHoverByText(data.mods.Last(), "SkyCofl recommended").Should()
             .Contain(ModDescriptionService.FormatPriceShort(expected)).And.NotContain("(-");
+    }
+
+    /// <summary>The AI value replaces median and lbin without a cap, also without a median, which stays visible.</summary>
+    [TestCase(30_000_000L, 20_000_000L)]
+    [TestCase(15_000_000L, 20_000_000L)]
+    [TestCase(30_000_000L, 0L)]
+    public void AiEstimateIsUsedUncappedAndShowsMedian(long ai, long median)
+    {
+        using var service = CreateModService();
+        var data = LowballTrade(service, new() { Fields = [], LowballLbinUndercut = 10, DisableSuggestions = true }, new()
+        {
+            Median = median, Lbin = new() { Price = 18_000_000 }, Volume = 2, ItemKey = "blade",
+            MedianKey = "similar", SelfLearningEstimatedValue = ai
+        });
+        data.Items[0] = new Item { ItemName = "§610M coins" };
+
+        new TradeInfoDisplay().Apply(data);
+
+        data.mods[39].Select(m => m.Value).Should().Contain($"Receive value: {service.FormatNumber(ai)}")
+            .And.NotContain(m => m.Contains("way more coins"));
+        data.mods.Last().Select(m => m.Value).Should()
+            .Contain($"{McColorCodes.GRAY}Recommend: {McColorCodes.AQUA}{service.FormatNumber(ai * 9 / 10)}")
+            .And.Contain(AiValueLine(ai, median));
+        GetHoverByText(data.mods.Last(), "SkyCofl recommended").Should().Contain("(ai)");
+    }
+
+    /// <summary>Only the item with an AI estimate uses it, the other one keeps its median and isn't part of the AI value.</summary>
+    [Test]
+    public void MixedTradeUsesAiOnlyWhereAvailable()
+    {
+        using var service = CreateModService();
+        var data = LowballTrade(service, new() { Fields = [], LowballMedUndercut = 10, DisableSuggestions = true }, new()
+        {
+            Median = 20_000_000, Volume = 2, ItemKey = "blade", MedianKey = "blade", SelfLearningEstimatedValue = 30_000_000
+        });
+        data.Items.Add(new Item { Tag = "BOW" });
+        data.PriceEst.Add(new() { Median = 50_000_000, Volume = 2, ItemKey = "bow", MedianKey = "bow" });
+
+        new TradeInfoDisplay().Apply(data);
+
+        data.mods.Last().Select(m => m.Value).Should()
+            .Contain($"{McColorCodes.GRAY}Recommend: {McColorCodes.AQUA}{service.FormatNumber(27_000_000 + 45_000_000)}")
+            .And.Contain(AiValueLine(30_000_000, 20_000_000));
+    }
+
+    /// <summary>Bazaar items have no auction fees to cover and an undercut near 100 doesn't switch to the higher lbin.</summary>
+    [TestCase(0, true, 407_800_000L)]
+    [TestCase(99, false, 0L)]
+    public void FeeMarginSkipsBazaarAndHighUndercutKeepsMedian(byte undercut, bool bazaar, long recommended)
+    {
+        using var service = CreateModService();
+        var data = LowballTrade(service, new() { Fields = [], LowballMedUndercut = undercut, DisableSuggestions = true }, new()
+        {
+            Median = bazaar ? 407_800_000 : 5_000_000, Lbin = new() { Price = bazaar ? 0 : 9_000_000 }, Volume = 2, ItemKey = "blade", MedianKey = "blade", LbinKey = "blade"
+        });
+        if (bazaar)
+            data.bazaarPrices = ImmutableDictionary<string, Coflnet.Sky.Bazaar.Client.Model.ItemPrice>.Empty.Add("BLADE", new());
+
+        new TradeInfoDisplay().Apply(data);
+
+        data.mods.Last().Select(m => m.Value).Should()
+            .Contain($"{McColorCodes.GRAY}Recommend: {McColorCodes.AQUA}{service.FormatNumber(recommended)}");
+    }
+
+    /// <summary>The offer isn't rounded, rounding up would leave less than the fees and 1%.</summary>
+    [TestCase(false, "----------------: 1009360")]
+    [TestCase(true, "§7Recommend: §b1,009,360")]
+    public void RecommendedOfferIsExact(bool disableSuggestions, string expected)
+    {
+        using var service = CreateModService();
+        var data = LowballTrade(service, new() { Fields = [], LowballLbinUndercut = 10, DisableSuggestions = disableSuggestions }, new()
+        {
+            Median = 900_000, Volume = 2, ItemKey = "blade", MedianKey = "blade", SelfLearningEstimatedValue = 1_147_000
+        });
+
+        new TradeInfoDisplay().Apply(data);
+
+        data.mods.Last().Select(m => m.Value).Should().Contain(expected);
     }
 
     /// <summary>Shows the profit at the recommended price and uses the volume when the sell time isn't known.</summary>
@@ -226,8 +310,7 @@ public class TradeInfoDisplayTests
             Median = 8_000_000,
             Volume = 0.3f,
             ItemKey = "FUZZY_BOW",
-            MedianKey = "SOME_OTHER_ITEM",
-            SelfLearningEstimatedValue = 2_000_000
+            MedianKey = "SOME_OTHER_ITEM"
         };
 
         var data = new DataContainer
@@ -261,7 +344,7 @@ public class TradeInfoDisplayTests
         recommendationHover.Should().Contain("Items valued: 2");
         recommendationHover.Should().Contain("Worst-case:");
         recommendationHover.Should().Contain("AI estimate:");
-        recommendationHover.Should().Contain(ModDescriptionService.FormatPriceShort(14_345_678));
+        recommendationHover.Should().Contain(ModDescriptionService.FormatPriceShort(12_345_678));
         recommendationHover.Should().Contain("Exact Blade");
         recommendationHover.Should().Contain("Fuzzy Bow");
         recommendationHover.Should().Contain("Some prices use similar items").And.NotContain("used AI");
@@ -285,6 +368,9 @@ public class TradeInfoDisplayTests
         accountInfo = new AccountInfo { Tier = AccountTier.PREMIUM, ExpiresAt = DateTime.UtcNow.AddDays(1) },
         modService = service
     };
+
+    private static string AiValueLine(long ai, long median)
+        => $"{McColorCodes.GRAY}AI value: {McColorCodes.AQUA}{ModDescriptionService.FormatPriceShort(ai)}{McColorCodes.GRAY} | median {McColorCodes.WHITE}{(median > 0 ? ModDescriptionService.FormatPriceShort(median) : "unknown")}";
 
     private static void ShouldShowEstimates(DataContainer data, long profit, string timeToSell)
         => data.mods.Last().Select(m => m.Value).Should().ContainInConsecutiveOrder(
