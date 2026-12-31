@@ -34,6 +34,10 @@ public class MinionSetupEvaluator
     private readonly MinionCalculator calculator;
     private readonly Dictionary<string, MinionCompaction> blockSteps = new();
     private readonly Dictionary<string, double> npcPrices;
+    private readonly Lazy<List<MinionProfitSetup>> bestSetups;
+
+    /// <summary>Computed once per market snapshot and only when the public ranking is requested.</summary>
+    public IReadOnlyList<MinionProfitSetup> BestSetups => bestSetups.Value;
 
     public MinionSetupEvaluator(IEnumerable<MinionService.Minion> minions, MinionMarket market)
     {
@@ -41,6 +45,54 @@ public class MinionSetupEvaluator
         this.market = market;
         npcPrices = this.minions.Values.SelectMany(m => m.Products).Where(p => p.Tag != null).GroupBy(p => p.Tag).ToDictionary(g => g.Key, g => g.First().NpcPrice);
         calculator = new MinionCalculator(WithBlockPrices(market.Prices), market.Experience, market.Compaction);
+        bestSetups = new(() => this.minions.Values.Where(m => !IsSlayer(m))
+            .Select(m => Setups(m).OrderByDescending(s => s.CoinsPerDay).ThenBy(s => s.SetupCost).FirstOrDefault())
+            .OfType<MinionProfitSetup>().OrderByDescending(s => s.CoinsPerDay).ThenBy(s => s.SetupCost).ToList());
+    }
+
+    private IEnumerable<MinionProfitSetup> Setups(MinionService.Minion minion)
+    {
+        var basis = calculator.Best(minion, new MinionQuery { AllowCompaction = false, Sell = MinionSellMode.InstaSell });
+        if (basis == null || basis.SetupCost <= 0)
+            yield break;
+
+        var fuels = MinionSetupData.Fuels.Where(f => f.Suggest && (f.OnlyFor == null || f.OnlyFor == minion.Name)
+            && Price(f.Tag) != null).Prepend(null).ToList();
+        // Shipping only affects overflow. The highest NPC share dominates every cheaper hopper for daily income.
+        var hopper = MinionSetupData.Hoppers.Where(h => Price(h.Tag) != null).MaxBy(h => h.NpcShare);
+        foreach (var slots in UpgradePairs(minion))
+        {
+            var cost = basis.SetupCost + slots.Sum(u => Price(u.Tag)!.Value);
+            var tags = slots.Select(u => u.Tag).ToList();
+            var names = slots.Select(u => u.Name).ToList();
+            foreach (var fuel in fuels)
+            {
+                var setup = new Setup(fuel?.Tag, tags, hopper?.Tag);
+                // A public top pick must be backed by bids. An asking price alone need never sell.
+                var result = Run(minion, basis.Tier, setup, MinionSetupValidator.DefaultAwayHours, MinionSellMode.InstaSell);
+                if (result == null || result.CoinsPerHour <= 0)
+                    continue;
+                var shipping = result.StorageLimited ? hopper : null;
+                var permanent = cost + (fuel?.Permanent == true ? Price(fuel.Tag)!.Value : 0)
+                    + (shipping == null ? 0 : Price(shipping.Tag)!.Value);
+                yield return new MinionProfitSetup(minion.Name, basis.Tier, Math.Round(result.CoinsPerHour * 24, 1),
+                    Math.Round(permanent, 1), !basis.FullyPriced, fuel?.Name, Math.Round(result.FuelCostPerDay, 1),
+                    names, shipping?.Name);
+            }
+        }
+    }
+
+    private IEnumerable<List<MinionUpgradeEffect>> UpgradePairs(MinionService.Minion minion)
+    {
+        var options = MinionSetupData.Upgrades.Where(u => u.Suggest && u.Applies(minion.Name, minion.Type)
+            && Price(u.Tag) != null).ToList();
+        yield return [];
+        for (int i = 0; i < options.Count; i++)
+        {
+            yield return [options[i]];
+            for (int j = options[i].Stackable ? i : i + 1; j < options.Count; j++)
+                yield return [options[i], options[j]];
+        }
     }
 
     /// <summary>
@@ -231,7 +283,7 @@ public class MinionSetupEvaluator
 
     // calculation
 
-    private Outcome? Run(MinionService.Minion minion, int tier, Setup setup, double away)
+    private Outcome? Run(MinionService.Minion minion, int tier, Setup setup, double away, MinionSellMode sell = MinionSellMode.SellOffer)
     {
         var fuel = MinionSetupData.Fuel(setup.Fuel);
         var upgrades = setup.Upgrades.Select(MinionSetupData.Upgrade).OfType<MinionUpgradeEffect>().ToList();
@@ -241,7 +293,7 @@ public class MinionSetupEvaluator
         {
             OfflineSeconds = away * 3600,
             Tier = tier,
-            Sell = MinionSellMode.SellOffer,
+            Sell = sell,
             SpeedBoost = (fuel?.SpeedFor(minion.Type) ?? 0) + upgradeSpeed,
             OutputMultiplier = fuel?.OutputMultiplier ?? 1,
             FuelCostPerDay = FuelCostPerDay(fuel, fuelPrice, away),
@@ -274,7 +326,7 @@ public class MinionSetupEvaluator
                 .ToDictionary(p => p.Tag, p => p.PerTime / seconds);
         }
         var outlook = calculator.EvaluateSetup(produced, tier, query, steps, fuel?.DurationHours * 3600 ?? double.PositiveInfinity, unfueled);
-        return outlook == null ? null : new Outcome(outlook.CoinsPerDay / 24, outlook.SecondsToFill / 3600, outlook.StorageLimited, fuelPrice == null);
+        return outlook == null ? null : new Outcome(outlook.CoinsPerDay / 24, outlook.SecondsToFill / 3600, outlook.StorageLimited, fuelPrice == null, query.FuelCostPerDay);
     }
 
     /// <summary>One item per visit, and an item that burns longer than the away time is not replaced at the next visit: <c>max(duration, away)</c>.</summary>
@@ -306,5 +358,5 @@ public class MinionSetupEvaluator
 
     private record Setup(string? Fuel, List<string> Upgrades, string? Shipping);
 
-    private record Outcome(double CoinsPerHour, double HoursToFill, bool StorageLimited, bool FuelUnpriced);
+    private record Outcome(double CoinsPerHour, double HoursToFill, bool StorageLimited, bool FuelUnpriced, double FuelCostPerDay);
 }

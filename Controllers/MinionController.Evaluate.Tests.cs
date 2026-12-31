@@ -34,6 +34,14 @@ public class MinionControllerEvaluateTests
     }
 
     [Test]
+    public async Task GetSetups_AnswersUnavailable503_WhenThereAreNoPrices()
+    {
+        var result = await WithFailingMarket().GetSetups();
+
+        result.Result.Should().BeOfType<ObjectResult>().Which.StatusCode.Should().Be(503);
+    }
+
+    [Test]
     public async Task GetBest_AnswersUnavailable503_WhenThereAreNoPrices()
     {
         var result = await WithFailingMarket().GetBest();

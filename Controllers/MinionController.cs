@@ -100,6 +100,23 @@ public class MinionController : ControllerBase
         return new MinionRankingResponse(ranked, readAt);
     }
 
+    /// <summary>Most profitable market setup per minion, collecting every 12 hours and selling instantly before tax.</summary>
+    [HttpGet("setups", Name = "GetMinionSetups")]
+    [ProducesResponseType(typeof(MinionSetupRanking), StatusCodes.Status200OK)]
+    [ProducesResponseType(typeof(string), StatusCodes.Status503ServiceUnavailable)]
+    public async Task<ActionResult<MinionSetupRanking>> GetSetups()
+    {
+        try
+        {
+            var (_, evaluator, readAt) = await market.Get(HttpContext.RequestAborted);
+            return new MinionSetupRanking(evaluator.BestSetups, MinionSetupValidator.DefaultAwayHours, readAt);
+        }
+        catch (MinionMarketUnavailableException)
+        {
+            return PricesUnavailable();
+        }
+    }
+
     private ObjectResult PricesUnavailable() => StatusCode(StatusCodes.Status503ServiceUnavailable, "minion prices are unavailable");
 
     private static MinionRanking Describe(MinionOutlook outlook) => new(
