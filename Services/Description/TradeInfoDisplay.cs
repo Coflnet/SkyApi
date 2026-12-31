@@ -346,7 +346,7 @@ public class TradeInfoDisplay(IConnectionMultiplexer eventsRedis = null) : ICust
         if (itemBreakdown.Count > 6)
             hover.AppendLine($"{McColorCodes.GRAY}...and {itemBreakdown.Count - 6} more items");
 
-        hover.AppendLine($"{McColorCodes.DARK_GRAY}Low vol (+3/+2%), price band (+/-2/3%), non-exact (+{(nonExactPenaltyEnabled ? "custom" : "0")}%)");
+        hover.AppendLine($"{McColorCodes.DARK_GRAY}Low vol (+3/+2%), price band (+/-2%), non-exact (+{(nonExactPenaltyEnabled ? "custom" : "0")}%)");
         hover.AppendLine($"{McColorCodes.DARK_GRAY}Auction items: undercut at least AH fees + 1%");
         return hover.ToString().TrimEnd();
     }
@@ -367,11 +367,6 @@ public class TradeInfoDisplay(IConnectionMultiplexer eventsRedis = null) : ICust
         {
             appliedUndercut -= 2;
             valueBandAdjustment -= 2;
-        }
-        if (medLowballValue > 1_000_000_000)
-        {
-            appliedUndercut -= 3;
-            valueBandAdjustment -= 3;
         }
         if (volume <= 1)
         {
