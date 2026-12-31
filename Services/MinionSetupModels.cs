@@ -4,6 +4,16 @@ using System.Collections.Generic;
 
 namespace Coflnet.Sky.Api.Services;
 
+/// <summary>Market setups ordered by daily instant-sale earnings after fuel costs and before tax, best first.</summary>
+public record MinionSetupRanking(IReadOnlyList<MinionProfitSetup> Setups, double AwayHours, DateTime GeneratedAt);
+
+/// <summary>
+/// Equipment names and net daily coins at the highest market-reachable tier. SetupCost covers crafting and
+/// permanent equipment only. CostIsFloor indicates missing ingredient prices. FuelCostPerDay is already deducted.
+/// </summary>
+public record MinionProfitSetup(string Name, int Tier, double CoinsPerDay, double SetupCost, bool CostIsFloor,
+    string? Fuel, double FuelCostPerDay, IReadOnlyList<string> Upgrades, string? Hopper);
+
 /// <summary>A batch of placed minion setups to evaluate.</summary>
 public class MinionSetupRequest
 {

@@ -40,6 +40,62 @@ public class MinionSetupEvaluatorTests
         => new([Minion("Wheat Minion", "Farming", "WHEAT", 1, storage: 6400)], Market([("WHEAT", 5, 4), .. extra]));
 
     [Test]
+    public void MoneySetupCombinesBothSlotsAndDeductsTemporaryFuelOnlyOnce()
+    {
+        var evaluator = WheatEvaluator(("HYPER_CATALYST", 1000, 900), ("MINION_EXPANDER", 10, 9),
+            ("ENCHANTED_HOPPER", 100, 90), ("FLYCATCHER_UPGRADE", 1, 1));
+
+        var best = evaluator.BestSetups.Single();
+
+        best.Tier.Should().Be(2);
+        best.Upgrades.Should().Equal("Minion Expander", "Minion Expander");
+        best.Hopper.Should().BeNull();
+        best.Fuel.Should().Be("Hyper Catalyst");
+        best.FuelCostPerDay.Should().Be(2000);
+        best.SetupCost.Should().Be(2 * 10 * 5 + 2 * 10);
+        // Six hours of 4x output followed by six hours without fuel, twice a day.
+        best.CoinsPerDay.Should().BeApproximately(86400 * 1.1 / 28 * 2.5 * 4 - 2000, 0.1);
+        evaluator.BestSetups.Should().BeSameAs(evaluator.BestSetups);
+    }
+
+    [Test]
+    public void MoneySetupAccountsForOverflowAndOnlySuggestsPricedCompatibleEquipment()
+    {
+        var evaluator = CoalEvaluator(64, ("BUDGET_HOPPER", 10, 9), ("ENCHANTED_HOPPER", 100, 90),
+            ("ENCHANTED_LAVA_BUCKET", 200, 190), ("PLASMA_BUCKET", 0, 30), ("BERBERIS_FUEL_INJECTOR", 1, 1));
+
+        var best = evaluator.BestSetups.Single();
+
+        best.Fuel.Should().Be("Enchanted Lava Bucket");
+        best.Upgrades.Should().BeEmpty();
+        best.Hopper.Should().Be("Enchanted Golden Hopper");
+        best.SetupCost.Should().Be(400);
+        best.CoinsPerDay.Should().BeApproximately(128 * 4 + (86400 * 1.25 / 28 - 128) * 0.7, 0.1);
+    }
+
+    [Test]
+    public void BidlessAskCannotWinThePublicRanking()
+    {
+        var evaluator = new MinionSetupEvaluator([Minion("Coal Minion", "Mining", "COAL", 1),
+            Minion("Wheat Minion", "Farming", "WHEAT", 1)], Market(("WHEAT", 10, 9), ("COAL", 5000000, 0)));
+
+        evaluator.BestSetups.First().Name.Should().Be("Wheat Minion");
+        evaluator.BestSetups.Last().CoinsPerDay.Should().Be(128);
+        Evaluate(evaluator, Setup("COAL_GENERATOR_1")).CoinsPerHour.Should().BeApproximately(64 * 5000000 / 12d, 0.01);
+    }
+
+    [Test]
+    public void MoneyRankingSkipsRestrictedMinionsAndTakesTheBestReachableTier()
+    {
+        var coal = Minion("Coal Minion", "Mining", "COAL", 1);
+        coal.Upgrade[1][0] = Cost("MISSING", 1);
+        var evaluator = new MinionSetupEvaluator([coal, Minion("Wheat Minion", "Farming", "WHEAT", 1),
+            Minion("Sven Minion", "Slayer", "WHEAT", 1)], Market(("WHEAT", 10, 9), ("COAL", 5, 4)));
+
+        evaluator.BestSetups.Select(m => (m.Name, m.Tier)).Should().Equal(("Wheat Minion", 2), ("Coal Minion", 1));
+    }
+
+    [Test]
     public void BaselineCoinsPerHour_IsWhatTheStorageCanSellBetweenVisits()
     {
         var result = Evaluate(CoalEvaluator(), Setup("COAL_GENERATOR_1"));
