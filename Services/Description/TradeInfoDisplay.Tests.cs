@@ -101,6 +101,7 @@ public class TradeInfoDisplayTests
     [TestCase(50_000_000L, 0L, 20f, true, 10, "median", 0, 4)]
     [TestCase(5_000_000L, 0L, 20f, true, 10, "median", 2, 3)]
     [TestCase(1_500_000_000L, 1_200_000_000L, 2f, true, 0, "lbin", 0, 5)]
+    [TestCase(1_500_000_000L, 1_200_000_000L, 2f, true, 10, "lbin", 8, 5)]
     [TestCase(150_000_000L, 0L, 1f, false, 10, "median", 3, 5)]
     [TestCase(133_262_657L, 72_000_000L, 0.216049f, false, 10, "lbin", 17, 4)]
     public void LowballDiscountCombinesAdjustmentsWithoutExceedingReference(
