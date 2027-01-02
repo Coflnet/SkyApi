@@ -1186,6 +1186,38 @@ public class ModDescriptionServiceTests
         cost.summary.Should().Be(expected);
     }
 
+    [TestCase("PET_ITEM_TIER_BOOST", Tier.LEGENDARY, "EPIC", 180)]
+    [TestCase("PET_ITEM_TIER_BOOST", Tier.EPIC, "RARE", 110)]
+    [TestCase("PET_ITEM_TIER_BOOST", Tier.EPIC, "EPIC", 180)] // rarity was read from nbt
+    [TestCase("PET_ITEM_TEST", Tier.LEGENDARY, "LEGENDARY", 251)]
+    public void FullCraftCost_TierBoostedPetUsesRealRarity(string heldItem, Tier displayed, string nbtTier, long expected)
+    {
+        var cost = service.FullCraftCost(new SaveAuction
+        {
+            Tag = "PET_ENDER_DRAGON",
+            ItemName = "[Lvl 100] Ender Dragon",
+            Tier = displayed,
+            ItemCreatedAt = DateTime.UtcNow,
+            FlatenedNBT = new() { { "tier", nbtTier }, { "heldItem", heldItem } }
+        }, new()
+        {
+            allCrafts = new(),
+            itemPrices = new()
+            {
+                { "PET_ENDER_DRAGON_RARE_100", 30 },
+                { "PET_ENDER_DRAGON_EPIC_100", 100 },
+                { "PET_ENDER_DRAGON_LEGENDARY_100", 250 }
+            },
+            bazaarPrices = new Dictionary<string, ItemPrice>
+            {
+                { "PET_ITEM_TIER_BOOST", new() { BuyPrice = 80, SellPrice = 80 } },
+                { "PET_ITEM_TEST", new() { BuyPrice = 1, SellPrice = 1 } }
+            }.ToImmutableDictionary(),
+            auctionRepresent = new()
+        });
+        cost.summary.Should().Be(expected);
+    }
+
     [Test]
     public void FullCraftCost_ModifierPriceFallsBackToSellPriceWhenNoSellOffers()
     {

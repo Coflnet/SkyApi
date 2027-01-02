@@ -1712,7 +1712,12 @@ public partial class ModDescriptionService : IDisposable
                     >= 92 => 90,
                     _ => 0
                 };
-                var key = $"{auction.Tag}_{auction.Tier}_{mapped}";
+                var tier = auction.Tier;
+                // tier boost raises the displayed rarity, the nbt keeps the real one
+                if (auction.FlatenedNBT?.GetValueOrDefault("heldItem") == "PET_ITEM_TIER_BOOST"
+                    && Enum.TryParse<Tier>(auction.FlatenedNBT.GetValueOrDefault("tier"), true, out var realTier))
+                    tier = realTier;
+                var key = $"{auction.Tag}_{tier}_{mapped}";
                 if (data.itemPrices.TryGetValue(key, out var price))
                     return price;
             }
